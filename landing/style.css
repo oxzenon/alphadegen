@@ -188,6 +188,13 @@ html{
   .nav-links {
     display: none;
   }
+
+  /* With nav-links hidden, push logo to the left edge and CTA buttons to the right */
+  .navbar {
+    justify-content: space-between;
+    gap: 16px;
+    padding: 6px 16px;
+  }
 }
 
 .ticker-wrapper {
@@ -1550,4 +1557,98 @@ footer {
 
 .logo-degen {
   color: var(--green-light); /* DEGEN in green */
+}
+
+/* ============================================================
+   Small phones (covers 360px target, also catches 375px/iPhone SE)
+   Placed at end-of-file so the existing 346/340 hero blocks
+   still win at very small widths (no selector overlap with this block).
+   ============================================================ */
+@media (max-width: 400px) {
+
+  /* Global safety */
+  html, body { overflow-x: hidden; }
+
+  /* Navbar / logo */
+  .navbar {
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+  }
+  .logo figure img { width: 70px; height: auto; }
+  .logo figcaption { font-size: 14px; }
+  .log-in, .app-btn { padding: .55em .7em; font-size: 13px; }
+
+  /* Hero preview — Live Alpha Feed: collapse to 3 columns
+     Keep: TOKEN (1), LIQUIDITY (4), SCORE (7)
+     Hide: CHAIN (2), AGE (3), VOLUME 24H (5), SMART MONEY (6) */
+  .right { padding: 0.8em; }
+  .feed-header,
+  .feed-row {
+    grid-template-columns: 2fr 1.1fr 0.7fr;
+    padding: 8px 10px;
+    font-size: 11px;
+  }
+  .feed-header span:nth-child(2),
+  .feed-header span:nth-child(3),
+  .feed-header span:nth-child(5),
+  .feed-header span:nth-child(6),
+  .feed-row > div:nth-child(2),
+  .feed-row > div:nth-child(3),
+  .feed-row > div:nth-child(5),
+  .feed-row > div:nth-child(6) {
+    display: none;
+  }
+
+  /* .scan stats strip → 2x2 wrap */
+  .scan {
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 0.8em;
+    justify-content: center;
+  }
+  .scan .modals {
+    flex: 1 1 calc(50% - 10px);
+    text-align: center;
+  }
+  .modals .num-2 { font-size: 17px; }
+
+  /* Features grid → single column */
+  #feature,
+  #Features { padding: 36px 12px; }
+  .features-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .feature-card { padding: 14px; }
+  .features-title { font-size: 22px; margin-bottom: 20px; }
+
+  /* Social proof — tighten outer padding & quote font */
+  .social-proof { padding: 24px 12px; }
+  .test-quote { font-size: 14px; }
+
+  /* CTA section — shrink padding, headline, button group, radar */
+  .cta-section { padding: 20px 12px; }
+  .cta-inner {
+    padding: 28px 16px;
+    gap: 20px;
+  }
+  .cta-text h2 { font-size: 22px; letter-spacing: -0.5px; }
+  .cta-actions { min-width: 0; width: 100%; }
+  .cta-radar { width: 90px; height: 90px; }
+  .ring-3 { width: 90px; height: 90px; }
+  .ring-2 { width: 60px; height: 60px; }
+  .ring-1 { width: 30px; height: 30px; }
+
+  /* Footer — single column, tighter padding & gap */
+  footer { padding: 30px 14px 16px; }
+  .footer-inner {
+    grid-template-columns: 1fr;
+    gap: 18px;
+    margin-bottom: 24px;
+  }
+  .footer-brand { grid-column: auto; }
+  .footer-brand p { max-width: 100%; }
+  .footer-prices { gap: 10px; flex-wrap: wrap; }
+  .footer-logo { font-size: 16px; }
 }
