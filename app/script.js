@@ -52,32 +52,29 @@ function recordTokenArrivals(items) {
 
 function updateSidebarStats(visibleItems) {
     const items = Array.isArray(visibleItems) ? visibleItems : [];
-    const totalEl  = document.getElementById('statTotal');
-    const highEl   = document.getElementById('statHigh');
-    const perMinEl = document.getElementById('statPerMin');
+    const totalEls  = document.querySelectorAll('[data-stat="total"]');
+    const highEls   = document.querySelectorAll('[data-stat="high"]');
+    const perMinEls = document.querySelectorAll('[data-stat="per-min"]');
+    const setText = (els, v) => els.forEach(el => el.textContent = v);
 
-    if (totalEl) totalEl.textContent = items.length;
+    setText(totalEls, items.length);
 
-    if (highEl) {
-        const high = items.filter(t => {
-            const lvl = String(t.convictionLevel || '').toUpperCase();
-            const score = Number(t.score || 0);
-            return lvl === 'HIGH' || lvl === 'ULTRA HIGH' || lvl === 'STRONG' || score >= 65;
-        }).length;
-        highEl.textContent = high;
+    const high = items.filter(t => {
+        const lvl = String(t.convictionLevel || '').toUpperCase();
+        const score = Number(t.score || 0);
+        return lvl === 'HIGH' || lvl === 'ULTRA HIGH' || lvl === 'STRONG' || score >= 65;
+    }).length;
+    setText(highEls, high);
+
+    // arrivals seen in the last 5 minutes / 5 = per-minute rate
+    const windowMs = 5 * 60 * 1000;
+    const cutoff = Date.now() - windowMs;
+    let arrivals = 0;
+    for (const ts of tokensFirstSeen.values()) {
+        if (ts >= cutoff) arrivals++;
     }
-
-    if (perMinEl) {
-        // arrivals seen in the last 5 minutes / 5 = per-minute rate
-        const windowMs = 5 * 60 * 1000;
-        const cutoff = Date.now() - windowMs;
-        let arrivals = 0;
-        for (const ts of tokensFirstSeen.values()) {
-            if (ts >= cutoff) arrivals++;
-        }
-        const perMin = arrivals / 5;
-        perMinEl.textContent = perMin >= 10 ? Math.round(perMin) : perMin.toFixed(1).replace(/\.0$/, '');
-    }
+    const perMin = arrivals / 5;
+    setText(perMinEls, perMin >= 10 ? Math.round(perMin) : perMin.toFixed(1).replace(/\.0$/, ''));
 }
 
 function applyFiltersAndRender() {

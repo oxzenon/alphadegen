@@ -24,17 +24,17 @@
         <div class="stats">
             <div class="stats-box">
                 <div class="stat-icon">〰 TOTAL</div>
-                <div class="stat-value" id="statTotal">0</div>
+                <div class="stat-value" id="statTotal" data-stat="total">0</div>
             </div>
 
             <div class="stats-box">
                      <div class="stat-icon">✦ HIGH</div>
-                    <div class="stat-value green" id="statHigh">0</div>
+                    <div class="stat-value green" id="statHigh" data-stat="high">0</div>
             </div>
 
             <div class="stats-box">
                      <div class="stat-icon">⊘/MIN</div>
-                    <div class="stat-value" id="statPerMin">0</div>
+                    <div class="stat-value" id="statPerMin" data-stat="per-min">0</div>
             </div>
         </div>
 
@@ -139,6 +139,22 @@
             <button class="pause-resume-btn">Pause</button>
         </div>
     </nav>
+
+    <!-- Mobile-only stats row (shown below navbar on small screens) -->
+    <div class="stats-mobile">
+        <div class="stats-box">
+            <div class="stat-value" data-stat="total">0</div>
+            <div class="stat-icon">TOTAL</div>
+        </div>
+        <div class="stats-box">
+            <div class="stat-value green" data-stat="high">0</div>
+            <div class="stat-icon">HIGH</div>
+        </div>
+        <div class="stats-box">
+            <div class="stat-value" data-stat="per-min">0</div>
+            <div class="stat-icon">Ø/MIN</div>
+        </div>
+    </div>
 
     <!-- Main content -->
      <div class="main-content">

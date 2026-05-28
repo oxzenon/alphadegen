@@ -2342,5 +2342,61 @@ body{
         left: 14px;
         color: var(--green-primary, #39FF88);
     }
+
+    /* Bordered card-style icon buttons to match the reference design */
+    .navbar .menuBtn,
+    .nav-mobile-search-btn,
+    .nav-mobile-back {
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.02);
+    }
+
+    .navbar .menuBtn:hover,
+    .nav-mobile-search-btn:hover,
+    .nav-mobile-back:hover {
+        background: rgba(57, 255, 136, 0.06);
+        border-color: rgba(57, 255, 136, 0.24);
+    }
+
+    /* Mobile-only stats row, sits directly below the navbar */
+    .stats-mobile {
+        display: flex;
+        gap: 8px;
+        justify-content: space-around;
+        align-items: center;
+        background: #15202F;
+        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-bottom: 1px solid #163040;
+        padding: 12px 16px;
+    }
+
+    .stats-mobile .stats-box {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        flex: 1;
+        min-width: 0;
+    }
+
+    .stats-mobile .stat-value {
+        font-size: 1.4rem;
+        font-weight: 700;
+        line-height: 1.1;
+        padding: 0;
+    }
+
+    .stats-mobile .stat-icon {
+        font-size: 0.7rem;
+        color: var(--text-muted, rgba(255, 255, 255, 0.6));
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        margin-top: 2px;
+    }
+}
+
+/* Mobile stats row is hidden on desktop */
+.stats-mobile {
+    display: none;
 }
 
