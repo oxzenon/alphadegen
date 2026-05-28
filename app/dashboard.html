@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AlphaDegens | A web3 hub where memecoin trader and web3 jobber meet.</title>
+    <link rel="icon" type="image/png" href="/img/alpha-icon.png">
+    <link rel="stylesheet"  type="text/css"   href="/app/style.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+</head>
+<body>
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+        <div class="logo">
+            <figure>
+                <img src="/img/logo.png" alt="AlphaDegen Logo">
+                <figcaption>Alpha<span>Degen</span>
+                    <br>
+                <P> DexScreener · Live</P>
+                </figcaption>
+            </figure>
+        </div>
+
+        <div class="stats">
+            <div class="stats-box">
+                <div class="stat-icon">〰 TOTAL</div>
+                <div class="stat-value" id="statTotal">0</div>
+            </div>
+
+            <div class="stats-box">
+                     <div class="stat-icon">✦ HIGH</div>
+                    <div class="stat-value green" id="statHigh">0</div>
+            </div>
+
+            <div class="stats-box">
+                     <div class="stat-icon">⊘/MIN</div>
+                    <div class="stat-value" id="statPerMin">0</div>
+            </div>
+        </div>
+
+        <div class="source">
+            <h4>DATA SOURCE</h4>
+           <div class="src-grid">
+             <button class="pump-btn">Pump.fun<P><small>Home of web3 jobbers</small></P></button>
+            <button class="dex-btn">DexScreener<P><small>Home of Degenerates</small></P></button>
+           </div>
+        </div>
+
+        <div class="socials">
+            <h4>Socials</h4>
+
+            <div class="toggle-row">
+
+            
+            <span>Has Twitter / X</span>
+
+            <label class="switch">
+                <input id="toggleTwitter" type="checkbox" />
+                <span class="slider"></span>
+            </label>
+            </div>
+
+
+            <div class="toggle-row">
+            <span>Has Telegram</span>
+
+            <label class="switch">
+                <input id="toggleTelegram" type="checkbox" />
+                <span class="slider"></span>
+            </label>
+            </div>
+
+            <div class="toggle-row">
+            <span>Has Website</span>
+
+            <label class="switch">
+                <input id="toggleWebsite" type="checkbox" checked />
+                <span class="slider"></span>
+            </label>
+            </div>
+        </div>
+
+
+        <div class="quality">
+            <h4>QUALITY</h4>
+
+            <div class="tggle-row">
+                <span>New (Last 5 min )</span>
+
+                <label class="switch-2">
+                    <input id="toggleNew" type="checkbox" checked />
+                    <span class="slider-2"></span>
+                </label>
+            </div>
+
+            <div class="tggle-row">
+                <span>Hide spam</span>
+
+                <label class="switch-2">
+                    <input id="toggleHideSpam" type="checkbox" checked />
+                    <span class="slider-2"></span>
+                </label>
+
+            </div>
+        </div>
+
+        
+    </aside>
+
+    <!-- Navbar -->
+    <nav class="navbar" id="navbar">
+        <button class="menuBtn" id="menuBtn">☰</button>
+        <button class="nav-mobile-back" id="navMobileBack" aria-label="Close search">
+            <i class="fa-solid fa-arrow-left"></i>
+        </button>
+
+        <!-- Mobile-only logo (center) -->
+        <div class="nav-mobile-logo" aria-hidden="true">
+            <img src="/img/logo.png" alt="AlphaDegen" style="height: 32px; width: auto;">
+            <div class="nav-mobile-logo-text">
+                <strong>Alpha<span>Degen</span></strong>
+                <small>DexScreener · Live</small>
+            </div>
+        </div>
+
+        <!-- search bar -->
+        <div class="search">
+            <span class="search-icon">🔍</span>
+            <input type="text" placeholder="Search tokens..." id="navSearchInput" />
+        </div>
+
+        <!-- Mobile-only search trigger (right) -->
+        <button class="nav-mobile-search-btn" id="navMobileSearchBtn" aria-label="Open search">
+            <i class="fa-solid fa-magnifying-glass"></i>
+        </button>
+
+        <div class="button">
+            <span class="refresh-timer" style="color: var(--text-muted); font-size: 0.85rem; margin-right: 12px;">Next refresh: 30s</span>
+            <button class="pause-resume-btn">Pause</button>
+        </div>
+    </nav>
+
+    <!-- Main content -->
+     <div class="main-content">
+
+     </div>
+
+    <!-- FLOAT AI BUTTON -->
+
+<div class="ai-bot" id="aiBot" aria-label="Alpha assistant">
+    <i class="fa-solid fa-robot" aria-hidden="true"></i>
+</div>
+
+<!-- AI POPUP -->
+
+<div class="ai-popup" id="aiPopup">
+
+    <div class="ai-header">
+        <div class="ai-header-title">
+            <h3>Alpha Agent</h3>
+            <span class="ai-tagline">Compact crypto assistant</span>
+        </div>
+
+        <button id="closeAi">✕</button>
+    </div>
+
+    <div class="ai-body">
+        <div class="ai-welcome-card">
+            <div class="ai-avatar">
+                <i class="fa-solid fa-robot"></i>
+            </div>
+            <div class="ai-welcome-text">
+                <strong>What can I help with?</strong>
+                <p>Tap a prompt or ask a quick question.</p>
+            </div>
+        </div>
+
+        <div class="suggestion-chips"></div>
+    </div>
+
+    <div class="ai-input">
+        <input type="text" id="aiText" placeholder="Ask a quick question..." />
+        <button id="sendAi" aria-label="Send">
+            <i class="fa-solid fa-paper-plane"></i>
+        </button>
+    </div>
+
+</div>
+     <script src="/app/script.js"></script>
+</body>
+</html>

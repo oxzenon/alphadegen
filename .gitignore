@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Env files (commit .env.example only)
+.env
+.env.local
+.env.*.local
+*.env
+
+# Runtime user/account data
+data/users.json
+backend/backend/storage/users.json
+
+# Generated / cached storage (large files, model artifacts, uploads)
+storage/
+backend/backend/storage/
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Build output
+dist/
+build/
+.cache/
+
+# Misc
+*.bak
+*.tmp
+tmp_*

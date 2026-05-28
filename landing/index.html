@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AlphaDegens | Home of web3 jobbers and degenerates</title>
+    <link rel="icon" type="image/png" href="/img/alpha-icon.png">
+    <link rel="stylesheet" type="text/css" href="/landing/style.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
+</head>
+<body>
+    <nav class="navbar">
+        <div class="logo">
+            <figure>
+                <img src="/img/logo.png">
+                <figcaption>Alpha <span>Degen</span></figcaption>
+            </figure>
+        </div>
+
+        <div class="nav-links">
+            <a href="#feature">Features</a>
+            <a href="#Home">Home</a>
+            <a href="#Scanner">Scanner</a>
+            <a href="#Leader-board">Leaderboard</a>
+            <a href="#Docs">Docs</a>
+        </div>
+
+        <div class="cta-buttons">
+            <button class="log-in">Login</button>
+            <button class="app-btn">Launch App</button>
+        </div>
+    </nav>
+    <div class="ticker-wrapper">
+        <span class="live-badge"><span class="live-dot" aria-hidden="true"></span>LIVE</span>
+        <div class="ticker-track" id="ticker-track">
+        <span class="loading">Loading live data...</span>
+    </div>
+    </div> 
+
+
+
+    <section id="Home">
+        <div class="grid">
+            <div class="left">
+                <h4>REAL-TIME MEMECOIN INTELLIGENCE</h4>
+
+                <div class="left-content">
+                    <h1>Find Memcoin <span>Alpha</span> Before Everyone Else</h1>
+                    <P>Track smart wallet, detect trending memecoins, analyze liquidity
+                        movements, and discover early opportunities across solana chain. All in one place, for free.
+                    </P>
+
+                    <div class="buttons">
+                        <button class="app-2-btn auth-trigger">Launch Terminal</button>
+                         <button class="scanner-btn">View Scanner</button>
+                    </div>
+
+
+            </div> 
+                </div>
+
+                <div class="right">
+                    <div class="right-header">
+                        <div class="head-logo">
+                            <h3>Alpha Terminal</h3>
+                        <p>Real-time market intelligence</p>
+                        </div>
+                    </div>
+
+                    <div class="right-head-btn">
+                            <button class="overview-btn active">Overview</button>
+                            <button class="pair-btn">New pairs</button>
+                            <button class="gain-btn">Top Gainers</button>
+                            <button class="smart-btn">Smart Money</button>
+                            <button class="watch-btn">Watchlist</button>
+                    </div>
+
+                    <div class="token-card">
+                        <div class="cards">
+                            <div class="desc">Tokens Scanned</div><div class="num">24,382 <span>24H</span></div>
+                        </div>
+
+                         <div class="cards">
+                            <div class="desc">Smart Wallets</div><div class="num">5,721 <span>24H</span></div>
+                        </div>
+
+                         <div class="cards">
+                            <div class="desc">Liquidity Tracked</div><div class="num">$82.4M<span>24H</span></div>
+                        </div>
+
+                         <div class="cards">
+                            <div class="desc">Alerts Triggered </div><div class="num">143 <span>24H</span></div>
+                        </div>
+                    </div>
+
+             <div class="live-feed">
+                  <div class="live-feed-head">
+                    Live Alpha Feed
+                  </div>
+
+                  <div class="feed-nav">
+                    <div class="feed-header">
+                      <span>TOKEN</span>
+                      <span>CHAIN</span>
+                      <span>AGE</span>
+                      <span>LIQUIDITY</span>
+                      <span>VOLUME 24H</span>
+                      <span>SMART MONEY</span>
+                      <span>SCORE</span>
+                    </div>
+                    <div class="feed-rows" id="af-rows"></div>
+                  </div>
+                </div>
+                                        
+            </div>
+        </div>
+    </section>
+
+
+    <div class="scan">
+        <div class="modals">
+            <div class="num-2">1.2M+</div><div class="desc-2">Wallet tracked</div>
+        </div>
+
+          <div class="modals">
+            <div class="num-2">40k+</div><div class="desc-2">Token Scanned Daily</div>
+          </div>
+
+          <div class="modals">
+            <div class="num-2">24/7</div><div class="desc-2">Real-Time Scanning</div>
+          </div>
+
+            <div class="modals">
+             <div class="num-2">99.9%</div><div class="desc-2">Uptime</div>
+           </div>
+
+    </div>
+
+   <section id="feature">
+        <div class="features-label">— FEATURES —</div>
+        <h2 class="features-title">Everything a Degen Needs</h2>
+        <div class="features-grid">
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-wallet"></i></div>
+            <div class="feature-info">
+              <h4>Smart Wallet Tracking</h4>
+              <p>Track profitable wallets before the crowd notices.</p>
+            </div>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-magnifying-glass-chart"></i></div>
+            <div class="feature-info">
+              <h4>Memecoin Scanner</h4>
+              <p>Detect newly launched tokens across multiple chains.</p>
+            </div>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-fish-fins"></i></div>
+            <div class="feature-info">
+              <h4>Whale Alerts</h4>
+              <p>Get notified when large wallets buy or sell.</p>
+            </div>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-shield-halved"></i></div>
+            <div class="feature-info">
+              <h4>Rug Risk Detection</h4>
+              <p>Analyze contract safety and suspicious activity.</p>
+            </div>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-comments"></i></div>
+            <div class="feature-info">
+              <h4>Social Sentiment Engine</h4>
+              <p>Track hype velocity across X and Telegram.</p>
+            </div>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-robot"></i></div>
+            <div class="feature-info">
+              <h4>AI Alpha Signals</h4>
+              <p>AI-generated insights based on wallet behavior and momentum.</p>
+            </div>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-fire-flame-curved"></i></div>
+            <div class="feature-info">
+              <h4>Trending Narratives</h4>
+              <p>Monitor narrative rotations before they trend publicly.</p>
+            </div>
+          </div>
+          <div class="feature-card">
+            <div class="feature-icon"><i class="fa-solid fa-terminal"></i></div>
+            <div class="feature-info">
+              <h4>Degen Terminal</h4>
+              <p>A complete intelligence dashboard for memecoin hunters.</p>
+            </div>
+          </div>
+        </div>
+</section>
+        <section class="social-proof">
+                <div class="social-grid">
+
+                  <!-- Results -->
+                  <div class="results-card">
+                    <div class="results-label">Real Results From Smart Degens</div>
+                    <div class="result-item">
+                      <div class="ri-avatar"><i class="fa-solid fa-frog"></i></div>
+                      <div class="ri-info">
+                        <div class="ri-pct">+2,340%</div>
+                        <div class="ri-name">$FROG</div>
+                        <div class="ri-tag">Early Signal</div>
+                      </div>
+                      <svg class="sparkline" viewBox="0 0 80 32" fill="none">
+                        <polyline points="0,30 15,24 30,18 45,10 62,5 80,2" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round"/>
+                      </svg>
+                    </div>
+                    <div class="result-item">
+                      <div class="ri-avatar"><i class="fa-solid fa-dog"></i></div>
+                      <div class="ri-info">
+                        <div class="ri-pct">+1,870%</div>
+                        <div class="ri-name">$DOGRUG</div>
+                        <div class="ri-tag">Early Signal</div>
+                      </div>
+                      <svg class="sparkline" viewBox="0 0 80 32" fill="none">
+                        <polyline points="0,30 20,26 35,18 50,10 65,5 80,1" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round"/>
+                      </svg>
+                    </div>
+                    <div class="result-item">
+                      <div class="ri-avatar"><i class="fa-solid fa-paw"></i></div>
+                      <div class="ri-info">
+                        <div class="ri-pct">+945%</div>
+                        <div class="ri-name">$PEPEAI</div>
+                        <div class="ri-tag">Early Signal</div>
+                      </div>
+                      <svg class="sparkline" viewBox="0 0 80 32" fill="none">
+                        <polyline points="0,30 25,28 40,20 55,12 70,7 80,4" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round"/>
+                      </svg>
+                    </div>
+                  </div>
+
+                  <!-- Testimonial -->
+                  <div class="testimonial-card">
+                    <div class="test-label">Degens Are Already Winning</div>
+                    <div class="test-quote" id="test-quote">"Caught two 20x plays before CT started talking about them."</div>
+                    <div class="test-author">
+                      <div class="test-avatar"><i class="fa-solid fa-circle-user"></i></div>
+                      <div class="test-handle" id="test-handle">@cryptoviking</div>
+                    </div>
+                    <div class="test-dots">
+                      <div class="test-dot active" onclick="goQuote(0)"></div>
+                      <div class="test-dot" onclick="goQuote(1)"></div>
+                      <div class="test-dot" onclick="goQuote(2)"></div>
+                    </div>
+                  </div>
+
+                  <!-- Live Transactions -->
+                  <div class="live-card">
+                    <div class="results-label">Live Transactions</div>
+                    <div id="live-txs">
+                      <div class="live-tx">
+                        <div class="live-tx-avatar"><i class="fa-solid fa-fish"></i></div>
+                        <div class="live-tx-body">Whale 7xC…b9e bought $187K of <span class="live-tx-coin">$FROG</span></div>
+                        <div class="live-tx-time">2s ago</div>
+                      </div>
+                      <div class="live-tx">
+                        <div class="live-tx-avatar"><i class="fa-solid fa-brain"></i></div>
+                        <div class="live-tx-body">Smart Wallet bought $45K of <span class="live-tx-coin">$MOCHI</span></div>
+                        <div class="live-tx-time">5s ago</div>
+                      </div>
+                      <div class="live-tx">
+                        <div class="live-tx-avatar"><i class="fa-solid fa-fish"></i></div>
+                        <div class="live-tx-body">Whale 3xA…9f2 sold $210K of <span class="live-tx-coin">$DOGRUG</span></div>
+                        <div class="live-tx-time">8s ago</div>
+                      </div>
+                      <div class="live-tx">
+                        <div class="live-tx-avatar"><i class="fa-solid fa-brain"></i></div>
+                        <div class="live-tx-body">Smart Wallet bought $78K of <span class="live-tx-coin">$PEPEAI</span></div>
+                        <div class="live-tx-time">11s ago</div>
+                      </div>
+                    </div>
+                    <button class="view-all-btn">View All Live Activity</button>
+                  </div>
+
+                </div>
+</section>
+
+      <section class="cta-section" id="Scanner">
+          <div class="cta-inner">
+
+            <div class="cta-radar">
+              <div class="radar-ring ring-1"></div>
+              <div class="radar-ring ring-2"></div>
+              <div class="radar-ring ring-3"></div>
+              <div class="radar-sweep"></div>
+            </div>
+
+            <div class="cta-text">
+              <h2>Stop Chasing Pumps.<br>Start Finding <span class="cta-accent">Alpha</span> First.</h2>
+              <p>Join thousands of degens using Alpha Degen to discover the next 100x memecoin.</p>
+            </div>
+
+            <div class="cta-actions">
+              <button class="cta-btn-primary">
+                <i class="fa-solid fa-bolt"></i> Launch App
+              </button>
+              <button class="cta-btn-outline">
+                <i class="fa-solid fa-envelope"></i> Join Waitlist
+              </button>
+            </div>
+
+          </div>
+</section>
+
+        <footer>
+                <div class="footer-inner">
+
+                  <div class="footer-brand">
+                  <div class="footer-logo">
+                      <img src="/img/logo.png" alt="Alpha Degen" class="footer-logo-img" />
+                      <span><span class="logo-alpha">ALPHA</span> <span class="logo-degen">DEGEN</span></span>
+                    </div>
+                    <p>The intelligence terminal for memecoin hunters. Real-time data, smart money tracking, and alpha discovery.</p>
+                    <div class="footer-socials">
+                      <a href="#"><i class="fa-brands fa-x-twitter"></i></a>
+                      <a href="#"><i class="fa-brands fa-telegram"></i></a>
+                      <a href="#"><i class="fa-brands fa-discord"></i></a>
+                      <a href="#"><i class="fa-brands fa-youtube"></i></a>
+                    </div>
+                  </div>
+
+                  <div class="footer-col">
+                    <h4>Product</h4>
+                    <a href="#">Features</a>
+                    <a href="#">Scanner</a>
+                    <a href="#">Smart Money</a>
+                    <a href="#">Leaderboard</a>
+                    <a href="#">Roadmap</a>
+                  </div>
+
+                  <div class="footer-col">
+                    <h4>Resources</h4>
+                    <a href="#">Docs</a>
+                    <a href="#">API</a>
+                    <a href="#">Guides</a>
+                    <a href="#">Blog</a>
+                  </div>
+
+                  <div class="footer-col">
+                    <h4>Community</h4>
+                    <a href="#">X (Twitter)</a>
+                    <a href="#">Telegram</a>
+                    <a href="#">Discord</a>
+                  </div>
+
+                  <div class="footer-col">
+                    <h4>Legal</h4>
+                    <a href="#">Privacy Policy</a>
+                    <a href="#">Terms of Service</a>
+                    <a href="#">Disclaimer</a>
+                  </div>
+
+                </div>
+
+                <div class="footer-bottom">
+                  <div class="footer-copy">© 2026 Alpha Degen. All rights reserved.</div>
+                  <div class="footer-online">
+                    <span class="online-dot"></span> 1,243 degens online
+                  </div>
+                  <div class="footer-prices">
+                    <span>$SOL <strong id="sol-price">$171.24</strong> <span id="sol-change" class="price-up">+3.42%</span></span>
+                  </div>
+                </div>
+</footer>
+
+
+
+    <div class="modal-overlay" id="authModal" aria-hidden="true">
+      <div class="auth-modal" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+        <button class="modal-close" id="authClose" aria-label="Close sign up dialog">×</button>
+        <div class="auth-modal-header">
+          <h2 id="authTitle">Welcome to AlphaDegens</h2>
+          <p>Sign up or sign in to access the terminal.</p>
+        </div>
+        <div class="auth-tabs" role="tablist">
+          <button class="auth-tab active" data-tab="signup" role="tab" aria-selected="true">Sign Up</button>
+          <button class="auth-tab" data-tab="signin" role="tab" aria-selected="false">Sign In</button>
+        </div>
+        <div class="auth-status" id="authStatus" aria-live="polite"></div>
+        <div class="auth-panels">
+          <div class="auth-panel auth-signup active" data-panel="signup">
+            <label>
+              Email address
+              <input type="email" placeholder="you@example.com" aria-label="Email address">
+            </label>
+            <label>
+              Password
+              <input type="password" placeholder="Create a password" aria-label="Password">
+            </label>
+            <button class="auth-submit">Create account</button>
+          </div>
+          <div class="auth-panel auth-signin" data-panel="signin">
+            <label>
+              Email address
+              <input type="email" placeholder="you@example.com" aria-label="Email address">
+            </label>
+            <label>
+              Password
+              <input type="password" placeholder="Password" aria-label="Password">
+            </label>
+            <button class="auth-submit">Sign in</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="/landing/script.js"></script>
+    <script>
+      const rightButtons = document.querySelectorAll('.right-head-btn button');
+      rightButtons.forEach((button) => {
+        button.addEventListener('click', () => {
+          rightButtons.forEach((btn) => btn.classList.remove('active'));
+          button.classList.add('active');
+        });
+      });
+    </script>
+</body>
+</html>

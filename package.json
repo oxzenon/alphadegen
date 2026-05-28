@@ -1,0 +1,11 @@
+{
+  "name": "alphadegen-2",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node start-dev.js",
+    "backend:dev": "cd backend && npm run dev",
+    "start": "cd backend && npm start",
+    "install-backend": "cd backend && npm install"
+  }
+}
