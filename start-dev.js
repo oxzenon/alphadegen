@@ -98,7 +98,25 @@ function openSystemBrowser(url) {
   });
 }
 
+async function startProduction() {
+  const app = require(path.join(backendDir, 'server.js'));
+  const port = Number(process.env.PORT) || 3000;
+
+  app.use((req, res, next) => {
+    if (req.url.startsWith('/api') || req.url.startsWith('/auth')) return next();
+    serveStatic(req, res);
+  });
+
+  app.listen(port, () => {
+    console.log(`AlphaDegen running on port ${port} (single-process)`);
+  });
+}
+
 async function start() {
+  if (process.env.NODE_ENV === 'production') {
+    return startProduction();
+  }
+
   try {
     const frontendPort = process.env.FRONTEND_PORT ? Number(process.env.FRONTEND_PORT) : await getFreePort();
     const backendPort = process.env.BACKEND_PORT ? Number(process.env.BACKEND_PORT) : await getFreePort();

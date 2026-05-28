@@ -4,8 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "node start-dev.js",
-    "backend:dev": "cd backend && npm run dev",
-    "start": "cd backend && npm start",
-    "install-backend": "cd backend && npm install"
+    "backend:dev": "cd backend/backend && npm run dev",
+    "start": "NODE_ENV=production node --max-old-space-size=400 start-dev.js",
+    "install-backend": "cd backend/backend && npm install"
   }
 }

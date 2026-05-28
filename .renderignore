@@ -1,0 +1,6 @@
+training/
+data/
+storage/
+*.bat
+*.bak
+docs/

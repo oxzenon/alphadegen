@@ -1,7 +1,6 @@
 const express = require('express');
 const bodyParser = require('body-parser');
 const cors = require('cors');
-const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -10,6 +9,21 @@ require('dotenv').config();
 const fetch = require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
+
+let _multer;
+function getMulter() {
+  if (!_multer) _multer = require('multer');
+  return _multer;
+}
+let _uploadInstance;
+function lazyUpload(field) {
+  return (req, res, next) => {
+    if (!_uploadInstance) {
+      _uploadInstance = getMulter()({ dest: path.join(STORAGE, 'uploads/') });
+    }
+    return _uploadInstance.single(field)(req, res, next);
+  };
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -337,7 +351,7 @@ const STORAGE = path.join(__dirname, 'storage');
 if (!fs.existsSync(STORAGE)) fs.mkdirSync(STORAGE, { recursive: true });
 
 // file upload setup for wallet files
-const upload = multer({ dest: path.join(STORAGE, 'uploads/') });
+// multer is lazy-loaded via lazyUpload() — see top of file
 
 // GET server status
 app.get('/api/status', (req, res) => {
@@ -431,7 +445,7 @@ app.get('/api/tokens', (req, res) => {
 });
 
 // Upload wallet file (multipart form-data, field name: wallets)
-app.post('/api/upload-wallet', upload.single('wallets'), (req, res) => {
+app.post('/api/upload-wallet', lazyUpload('wallets'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'no file uploaded' });
   const dest = path.join(STORAGE, 'wallets-' + Date.now() + path.extname(req.file.originalname || '.txt'));
   fs.rename(req.file.path, dest, (err) => {
@@ -1132,7 +1146,11 @@ app.get('/api/auth/verify', (req, res) => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-app.listen(PORT, () => {
-  console.log(`Backend server listening on port ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Backend server listening on port ${PORT}`);
+  });
+}
+
+module.exports = app;
 
