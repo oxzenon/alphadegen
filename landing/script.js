@@ -6,9 +6,13 @@ const authPanels = document.querySelectorAll('.auth-panel');
 const authStatus = document.getElementById('authStatus');
 const authSubmitButtons = document.querySelectorAll('.auth-submit');
 
+let isAuthenticated = false;
+
 function setAuthStatus(message, isSuccess) {
   authStatus.textContent = message;
-  authStatus.className = isSuccess ? 'auth-status success' : 'auth-status error';
+  authStatus.className = message
+    ? (isSuccess ? 'auth-status success' : 'auth-status error')
+    : 'auth-status';
 }
 
 function openAuthModal() {
@@ -19,14 +23,31 @@ function openAuthModal() {
 function closeAuthModal() {
   authModal.classList.remove('open');
   document.body.classList.remove('modal-open');
+  setAuthStatus('', true);
 }
 
 authTriggers.forEach((button) => {
   button.addEventListener('click', (event) => {
     event.preventDefault();
-    openAuthModal();
+    if (isAuthenticated) {
+      window.location.href = '/dashboard';
+    } else {
+      openAuthModal();
+    }
   });
 });
+
+(async function verifySession() {
+  try {
+    const res = await fetch('/api/auth/verify', { credentials: 'same-origin' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.authenticated) {
+        isAuthenticated = true;
+      }
+    }
+  } catch (_) {}
+})();
 
 authClose.addEventListener('click', closeAuthModal);
 authModal.addEventListener('click', (event) => {

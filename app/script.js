@@ -96,10 +96,30 @@ function bindSidebarFilters() {
 
 const menuBtn = document.getElementById("menuBtn");
 const sidebar = document.getElementById("sidebar");
+const sidebarOverlay = document.getElementById("sidebarOverlay");
+
+function openSidebar() {
+    sidebar.classList.add("active");
+    if (sidebarOverlay) sidebarOverlay.classList.add("active");
+}
+
+function closeSidebar() {
+    sidebar.classList.remove("active");
+    if (sidebarOverlay) sidebarOverlay.classList.remove("active");
+}
 
 menuBtn.addEventListener("click", () => {
-    sidebar.classList.toggle("active");
+    if (sidebar.classList.contains("active")) {
+        closeSidebar();
+    } else {
+        openSidebar();
+    }
 });
+
+// Close sidebar when clicking on overlay
+if (sidebarOverlay) {
+    sidebarOverlay.addEventListener("click", closeSidebar);
+}
 
 // MOBILE NAVBAR SEARCH TOGGLE (YouTube-style)
 const navbarEl = document.getElementById("navbar");
@@ -525,16 +545,32 @@ function renderTokens(items){
             btnWebsite.style.pointerEvents = 'none';
         }
         
-        // Copy CA button
-        const btnCopy = document.createElement('button'); 
-        btnCopy.className = 'btn btn-sm'; 
+        // Copy CA button — copy the full token mint (baseTokenAddress), not the pool/pair address
+        const fullCa = it.baseTokenAddress || it.pairAddress || '';
+        const btnCopy = document.createElement('button');
+        btnCopy.className = 'btn btn-sm';
+        btnCopy.dataset.ca = fullCa;
         btnCopy.innerHTML = '<i class="fa-solid fa-clipboard"></i> Copy CA';
-        btnCopy.addEventListener('click', () => { 
-            const ca = it.pairAddress || it.baseTokenAddress || '';
-            if(ca && navigator.clipboard) {
-                navigator.clipboard.writeText(ca);
+        btnCopy.addEventListener('click', async () => {
+            const ca = btnCopy.dataset.ca;
+            if (!ca) return;
+            try {
+                if (navigator.clipboard && window.isSecureContext) {
+                    await navigator.clipboard.writeText(ca);
+                } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = ca;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    document.body.removeChild(ta);
+                }
                 btnCopy.innerHTML = '<i class="fa-solid fa-check"></i> Copied!';
                 setTimeout(() => { btnCopy.innerHTML = '<i class="fa-solid fa-clipboard"></i> Copy CA'; }, 2000);
+            } catch (e) {
+                console.error('Copy CA failed', e);
             }
         });
 
@@ -569,7 +605,7 @@ const suggestionPrompts = [
     'Show me fresh Solana launches',
     'What has the best conviction right now?',
     'Explain the ALPHA framework',
-    'How do I spot a honeypot?',
+    'How do I spot a honeypot?'
 ];
 
 // Detect a contract address (Solana base58 or EVM 0x) in user text
@@ -626,6 +662,13 @@ function createChatBubble(role, text = '') {
 
 function appendMessage(role, text, extras = {}) {
     const bubble = createChatBubble(role, text);
+
+    // Hide empty state when first message is sent
+    const emptyState = aiBody.querySelector('.ai-empty-state');
+    if (emptyState) {
+        emptyState.classList.add('hidden');
+    }
+
     aiBody.appendChild(bubble);
     scrollChatToBottom(true);
     conversation.push({ role, text, timestamp: Date.now(), ...extras });
@@ -785,6 +828,7 @@ function renderConversation() {
     aiBody.innerHTML = '';
 
     if (conversation.length > 0) {
+        // Hide empty state when conversation exists
         conversation.forEach(item => {
             if (item.role === 'assistant') {
                 // Reasoning block
@@ -813,27 +857,19 @@ function renderConversation() {
                 aiBody.appendChild(createAiTokenCards(item.tokens));
             }
         });
+
+        // Add suggestion chips after conversation
+        const chipsContainer = document.createElement('div');
+        chipsContainer.className = 'suggestion-chips';
+        aiBody.appendChild(chipsContainer);
+        renderSuggestionChips(chipsContainer);
     } else {
-        const welcomeCard = document.createElement('div');
-        welcomeCard.className = 'ai-welcome-card';
-        welcomeCard.innerHTML = `
-            <div class="ai-avatar"><i class="fa-solid fa-robot"></i></div>
-            <div class="ai-welcome-text">
-                <strong>AlphaDegen AI</strong>
-                <p>Paste a contract address for a deep conviction breakdown, or ask about trending tokens, rug signals, and degen strategy.</p>
-                <p style="font-size:0.78rem;color:var(--text-muted);margin-top:6px;">Uses the ALPHA framework + conviction engine on live DexScreener data.</p>
-            </div>
-        `;
-        aiBody.appendChild(welcomeCard);
+        // Show empty state only when no conversation
+        const emptyState = aiBody.querySelector('.ai-empty-state');
+        if (emptyState) {
+            emptyState.classList.remove('hidden');
+        }
     }
-
-    const existing = aiBody.querySelector('.suggestion-chips');
-    if (existing) existing.remove();
-
-    const chipsContainer = document.createElement('div');
-    chipsContainer.className = 'suggestion-chips';
-    aiBody.appendChild(chipsContainer);
-    renderSuggestionChips(chipsContainer);
 }
 
 function parseApiResponse(data) {
@@ -943,7 +979,10 @@ async function sendMessage() {
 aiBot.addEventListener("click", () => {
     aiPopup.classList.toggle("active");
     if (aiPopup.classList.contains('active')) {
-        setTimeout(scrollChatToBottom, 120);
+        setTimeout(() => {
+            scrollChatToBottom();
+            aiText.focus();
+        }, 120);
     }
 });
 
@@ -985,6 +1024,16 @@ aiText.addEventListener("input", () => {
 
 function initializeChat() {
     renderConversation();
+
+    // Add event listeners for quick action buttons
+    const quickActionButtons = document.querySelectorAll('.quick-action-btn');
+    quickActionButtons.forEach(btn => {
+        btn.addEventListener('click', () => {
+            const prompt = btn.getAttribute('data-prompt') || btn.textContent;
+            aiText.value = prompt;
+            sendMessage();
+        });
+    });
 }
 
 if (document.readyState === 'loading') {

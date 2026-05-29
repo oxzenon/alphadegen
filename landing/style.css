@@ -582,6 +582,37 @@ html{
   margin-top: 0.5rem;
 }
 
+.auth-status {
+  min-height: 1.2em;
+  margin: 0.85rem 0 0.25rem;
+  padding: 0.7rem 0.9rem;
+  border-radius: 8px;
+  font-size: 0.92rem;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  display: none;
+  text-align: center;
+}
+
+.auth-status:not(:empty) {
+  display: block;
+}
+
+.auth-status.error {
+  background: rgba(244, 67, 54, 0.18);
+  border: 1px solid #f44336;
+  color: #ff5252 !important;
+  text-shadow: 0 0 8px rgba(244, 67, 54, 0.35);
+}
+
+.auth-status.success {
+  background: rgba(0, 230, 118, 0.18);
+  border: 1px solid #00e676;
+  color: #00e676 !important;
+  text-shadow: 0 0 8px rgba(0, 230, 118, 0.35);
+}
+
 body.modal-open {
   overflow: hidden;
 }
