@@ -17,19 +17,10 @@
     "dotenv": "^17.4.2",
     "express": "^4.18.2",
     "multer": "^1.4.5-lts.1",
-    "node-fetch": "^2.6.7"
+    "node-fetch": "^2.6.7",
+    "nodemailer": "^6.9.14"
   },
   "devDependencies": {
     "nodemon": "^2.0.22"
   }
-}
-"dependencies": {
-  "body-parser": "^1.20.2",
-  "cors": "^2.8.5",
-  "cross-env": "^7.0.3",
-  "dotenv": "^17.4.2",
-  "express": "^4.18.2",
-  "multer": "^1.4.5-lts.1",
-  "node-fetch": "^2.6.7",
-  "nodemailer": "^6.9.14"
 }
