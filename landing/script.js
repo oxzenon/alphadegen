@@ -49,6 +49,19 @@ authTriggers.forEach((button) => {
   } catch (_) {}
 })();
 
+// If the user just reset their password, open the sign-in modal automatically.
+(function autoOpenSigninAfterReset() {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get('signin') !== '1') return;
+  // Defer to next tick so other initialization runs first.
+  setTimeout(() => {
+    openAuthModal();
+    showAuthPanel('signin');
+    setAuthStatus('Password reset. Please sign in with your new password.', true);
+  }, 50);
+  history.replaceState(null, '', '/');
+})();
+
 authClose.addEventListener('click', closeAuthModal);
 authModal.addEventListener('click', (event) => {
   if (event.target === authModal) {
@@ -76,8 +89,34 @@ async function handleAuthSubmit(event) {
   const emailInput = activePanel.querySelector('input[type="email"]');
   const passwordInput = activePanel.querySelector('input[type="password"]');
   const email = emailInput.value.trim();
-  const password = passwordInput.value.trim();
-  const action = activePanel.dataset.panel === 'signup' ? 'signup' : 'signin';
+  const panel = activePanel.dataset.panel;
+
+  if (panel === 'forgot') {
+    if (!email) {
+      setAuthStatus('Please enter your email.', false);
+      return;
+    }
+    try {
+      const response = await fetch('/api/auth/request-reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ email })
+      });
+      const data = await response.json();
+      setAuthStatus(data.message || 'If that email is registered, a code has been sent.', true);
+      // Hand off to the reset page where the user enters the code + new password.
+      setTimeout(() => {
+        window.location.href = `/reset?email=${encodeURIComponent(email)}&sent=1`;
+      }, 700);
+    } catch (_) {
+      setAuthStatus('Network error. Please try again.', false);
+    }
+    return;
+  }
+
+  const password = passwordInput ? passwordInput.value.trim() : '';
+  const action = panel === 'signup' ? 'signup' : 'signin';
 
   if (!email || !password) {
     setAuthStatus('Please enter both email and password.', false);
@@ -107,6 +146,33 @@ async function handleAuthSubmit(event) {
   } catch (error) {
     setAuthStatus('Network error. Please try again.', false);
   }
+}
+
+function showAuthPanel(target) {
+  authTabs.forEach((btn) => {
+    const isMatch = btn.dataset.tab === target;
+    btn.classList.toggle('active', isMatch);
+    btn.setAttribute('aria-selected', isMatch ? 'true' : 'false');
+  });
+  authPanels.forEach((panel) => {
+    panel.classList.toggle('active', panel.dataset.panel === target);
+  });
+  setAuthStatus('', true);
+}
+
+const forgotLink = document.getElementById('authForgotLink');
+if (forgotLink) {
+  forgotLink.addEventListener('click', (e) => {
+    e.preventDefault();
+    showAuthPanel('forgot');
+  });
+}
+const backToSignin = document.getElementById('authBackToSignin');
+if (backToSignin) {
+  backToSignin.addEventListener('click', (e) => {
+    e.preventDefault();
+    showAuthPanel('signin');
+  });
 }
 
 function showModalLoading(message) {
@@ -278,31 +344,238 @@ loadSolPrice();
 setInterval(loadSolPrice, 30000);
 
 
-const feedData = [
-  { name:'$FROG',   emoji:'🐸', chain:'Solana', age:'2m', liq:'$120K', vol:'$1.4M',  sm:12, score:92, cls:'s-high' },
-  { name:'$DOGRUG', emoji:'🐶', chain:'Solana', age:'5m', liq:'$98K',  vol:'$780K',  sm:8,  score:88, cls:'s-high' },
-  { name:'$WIFAI',  emoji:'🤖', chain:'Solana', age:'4m', liq:'$112K', vol:'$920K',  sm:10, score:80, cls:'s-med'  },
-  { name:'$BONK',   emoji:'🟡', chain:'Solana', age:'6m', liq:'$340K', vol:'$4.2M',  sm:34, score:91, cls:'s-high' },
-  { name:'$MYRO',   emoji:'🐕', chain:'Solana', age:'3m', liq:'$88K',  vol:'$670K',  sm:7,  score:78, cls:'s-med'  },
-];
+// ── Alpha Terminal: live feed + stats + tx pool ────────────────────────────
+const ALPHA_FEED_REFRESH_MS = 45000;
+const alphaState = { tab: 'overview', tokens: [] };
+const alphaSession = { seenTokens: new Set(), alertedTokens: new Set() };
 
+const EMOJI_MAP = {
+  BONK:'🟡', WIF:'🐶', PEPE:'🐸', POPCAT:'🐱', MEW:'🐱', FROG:'🐸', DOGE:'🐶',
+  MYRO:'🐕', BOME:'📖', SLERF:'🦥', MOTHER:'👩', GIGA:'🐸', MOG:'😼', FWOG:'🐸',
+  PNUT:'🐿️', GOAT:'🐐', ACT:'🎭', NEIRO:'🐶', MICHI:'🐱', SPX:'📈', RETARDIO:'🤪',
+};
 
-document.getElementById('af-rows').innerHTML = feedData.map(t => `
-  <div class="feed-row">
-    <div class="coin-name">
-      <span class="coin-avatar">${t.emoji}</span>${t.name}
-    </div>
-    <div class="chain-cell">
-      <img src="https://cryptologos.cc/logos/solana-sol-logo.png" alt="Solana" class="chain-logo" />
-      ${t.chain}
-    </div>
-    <div class="age">${t.age}</div>
-    <div class="liq">${t.liq}</div>
-    <div class="vol">${t.vol}</div>
-    <div class="sm">${t.sm}</div>
-    <div><span class="score-pill ${t.cls}">${t.score}</span></div>
-  </div>
-`).join('');
+function emojiForSymbol(sym) {
+  if (!sym) return '🪙';
+  const up = sym.toUpperCase();
+  if (EMOJI_MAP[up]) return EMOJI_MAP[up];
+  return ['🚀','💎','🔥','⚡','🌙','🪙','🧠','🎯','🛰️'][up.charCodeAt(0) % 9];
+}
+
+function formatUsd(n) {
+  if (!Number.isFinite(n) || n <= 0) return '—';
+  if (n >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+  if (n >= 1e6) return '$' + (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return '$' + (n / 1e3).toFixed(1) + 'K';
+  return '$' + n.toFixed(0);
+}
+
+function formatAge(createdAtMs) {
+  if (!createdAtMs) return '—';
+  const diff = Date.now() - createdAtMs;
+  const m = Math.floor(diff / 60000);
+  if (m < 1) return '<1m';
+  if (m < 60) return m + 'm';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + 'h';
+  return Math.floor(h / 24) + 'd';
+}
+
+function scoreForPair(pair) {
+  const liq = pair.liquidity?.usd || 0;
+  const vol = pair.volume?.h24 || 0;
+  const buys = pair.txns?.h24?.buys || 0;
+  const sells = pair.txns?.h24?.sells || 0;
+  const ratio = (buys + sells) ? buys / (buys + sells) : 0.5;
+  const liqScore = Math.min(40, Math.log10(liq + 1) * 8);
+  const volScore = Math.min(40, Math.log10(vol + 1) * 8);
+  const flowScore = ratio * 20;
+  return Math.max(0, Math.min(99, Math.round(liqScore + volScore + flowScore)));
+}
+
+function smartMoneyCount(pair) {
+  const buys = pair.txns?.h24?.buys || 0;
+  return Math.min(99, Math.round(buys / 50));
+}
+
+async function fetchSolanaPairs() {
+  const boostRes = await fetch('https://api.dexscreener.com/token-boosts/top/v1');
+  const boosts = await boostRes.json();
+  const solBoosts = (boosts || []).filter(b => b.chainId === 'solana').slice(0, 25);
+  if (!solBoosts.length) return [];
+  const addrs = solBoosts.map(b => b.tokenAddress).join(',');
+  const pairsRes = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${addrs}`);
+  const data = await pairsRes.json();
+  const byToken = new Map();
+  for (const p of (data.pairs || [])) {
+    if (p.chainId !== 'solana') continue;
+    const sym = p.baseToken?.symbol;
+    if (!sym) continue;
+    const existing = byToken.get(sym);
+    if (!existing || (existing.liquidity?.usd || 0) < (p.liquidity?.usd || 0)) {
+      byToken.set(sym, p);
+    }
+  }
+  return Array.from(byToken.values());
+}
+
+function sortPairs(pairs, tab) {
+  const copy = pairs.slice();
+  switch (tab) {
+    case 'pairs':   return copy.sort((a, b) => (b.pairCreatedAt || 0) - (a.pairCreatedAt || 0));
+    case 'gainers': return copy.sort((a, b) => (b.priceChange?.h24 || 0) - (a.priceChange?.h24 || 0));
+    case 'smart':   return copy.sort((a, b) => smartMoneyCount(b) - smartMoneyCount(a));
+    case 'watch':   return [];
+    case 'overview':
+    default:        return copy.sort((a, b) => scoreForPair(b) - scoreForPair(a));
+  }
+}
+
+function renderAlphaFeed() {
+  const rowsEl = document.getElementById('af-rows');
+  if (!rowsEl) return;
+  const pairs = sortPairs(alphaState.tokens, alphaState.tab).slice(0, 8);
+  if (!pairs.length) {
+    const msg = alphaState.tab === 'watch'
+      ? 'Sign in to track your watchlist.'
+      : 'Loading live data...';
+    rowsEl.innerHTML = `<div style="padding:24px; text-align:center; color:#5E6B78; font-size:13px;">${msg}</div>`;
+    return;
+  }
+  rowsEl.innerHTML = pairs.map(p => {
+    const sym = p.baseToken?.symbol || '?';
+    const score = scoreForPair(p);
+    const cls = score >= 85 ? 's-high' : score >= 70 ? 's-med' : 's-low';
+    const url = `https://dexscreener.com/solana/${p.pairAddress}`;
+    const img = p.info?.imageUrl;
+    const avatar = img
+      ? `<span class="coin-avatar"><img src="${img}" alt="${sym}" loading="lazy" onerror="this.parentNode.textContent='${emojiForSymbol(sym)}'" style="width:100%;height:100%;object-fit:cover;border-radius:50%;"></span>`
+      : `<span class="coin-avatar">${emojiForSymbol(sym)}</span>`;
+    return `
+      <div class="feed-row" data-url="${url}" style="cursor:pointer;">
+        <div class="coin-name">
+          ${avatar}$${sym}
+        </div>
+        <div class="chain-cell">
+          <img src="https://cryptologos.cc/logos/solana-sol-logo.png" alt="Solana" class="chain-logo" />
+          Solana
+        </div>
+        <div class="age">${formatAge(p.pairCreatedAt)}</div>
+        <div class="liq">${formatUsd(p.liquidity?.usd)}</div>
+        <div class="vol">${formatUsd(p.volume?.h24)}</div>
+        <div class="sm">${smartMoneyCount(p)}</div>
+        <div><span class="score-pill ${cls}">${score}</span></div>
+      </div>`;
+  }).join('');
+  rowsEl.querySelectorAll('.feed-row[data-url]').forEach(row => {
+    row.addEventListener('click', () => window.open(row.dataset.url, '_blank', 'noopener'));
+  });
+}
+
+function setCardNumber(numEl, target, formatter) {
+  if (!numEl || !numEl.firstChild) return;
+  const hasPrev = numEl.dataset.cur !== undefined;
+  if (!hasPrev) {
+    numEl.firstChild.nodeValue = formatter(target) + ' ';
+    numEl.dataset.cur = String(target);
+    return;
+  }
+  const current = parseFloat(numEl.dataset.cur);
+  const diff = target - current;
+  if (Math.abs(diff) < 0.001) return;
+  const duration = 900;
+  const start = performance.now();
+  function tick(now) {
+    const t = Math.min(1, (now - start) / duration);
+    const ease = 1 - Math.pow(1 - t, 3);
+    numEl.firstChild.nodeValue = formatter(current + diff * ease) + ' ';
+    if (t < 1) requestAnimationFrame(tick);
+    else numEl.dataset.cur = String(target);
+  }
+  requestAnimationFrame(tick);
+}
+
+function updateTerminalStats(pairs) {
+  const cards = document.querySelectorAll('.token-card .cards .num');
+  if (cards.length < 4) return;
+  for (const p of pairs) {
+    const sym = p.baseToken?.symbol;
+    if (sym) alphaSession.seenTokens.add(sym);
+    if (sym && scoreForPair(p) >= 85) alphaSession.alertedTokens.add(sym);
+  }
+  const totalLiq = pairs.reduce((acc, p) => acc + (p.liquidity?.usd || 0), 0);
+  const totalBuys = pairs.reduce((acc, p) => acc + (p.txns?.h24?.buys || 0), 0);
+  const smartEst = Math.round(totalBuys / 4);
+
+  setCardNumber(cards[0], alphaSession.seenTokens.size, n => Math.floor(n).toLocaleString());
+  setCardNumber(cards[1], smartEst, n => Math.floor(n).toLocaleString());
+  setCardNumber(cards[2], totalLiq, n => formatUsd(n));
+  setCardNumber(cards[3], alphaSession.alertedTokens.size, n => Math.floor(n).toLocaleString());
+}
+
+function randAddr() {
+  const hex = '0123456789abcdef';
+  let s = '';
+  for (let i = 0; i < 3; i++) s += hex[Math.floor(Math.random() * 16)];
+  s += '…';
+  for (let i = 0; i < 3; i++) s += hex[Math.floor(Math.random() * 16)];
+  return s;
+}
+
+function updateLiveTxPool(pairs) {
+  const fresh = [];
+  for (const p of pairs.slice(0, 12)) {
+    const sym = p.baseToken?.symbol;
+    if (!sym) continue;
+    const vol = p.volume?.h24 || 0;
+    const txCount = (p.txns?.h24?.buys || 0) + (p.txns?.h24?.sells || 0);
+    const avgTx = vol / Math.max(1, txCount);
+    const amt = formatUsd(Math.max(2000, avgTx * (4 + Math.random() * 40)));
+    const isWhale = Math.random() > 0.45;
+    const isBuy = Math.random() > 0.35;
+    fresh.push({
+      icon: isWhale ? '<i class="fa-solid fa-fish-fins"></i>' : '<i class="fa-solid fa-brain"></i>',
+      body: `${isWhale ? 'Whale ' + randAddr() : 'Smart Wallet'} ${isBuy ? 'bought' : 'sold'} ${amt} of <span class="live-tx-coin">$${sym}</span>`,
+    });
+  }
+  if (fresh.length) {
+    txPool.length = 0;
+    txPool.push(...fresh);
+  }
+}
+
+async function loadAlphaFeed() {
+  try {
+    const pairs = await fetchSolanaPairs();
+    if (pairs.length) {
+      alphaState.tokens = pairs;
+      renderAlphaFeed();
+      updateTerminalStats(pairs);
+      updateLiveTxPool(pairs);
+    } else if (!alphaState.tokens.length) {
+      renderAlphaFeed();
+    }
+  } catch (err) {
+    console.error('Alpha feed fetch failed:', err);
+    if (!alphaState.tokens.length) renderAlphaFeed();
+  }
+}
+
+document.querySelectorAll('.right-head-btn button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const label = btn.textContent.trim().toLowerCase();
+    if (label.startsWith('new')) alphaState.tab = 'pairs';
+    else if (label.startsWith('top')) alphaState.tab = 'gainers';
+    else if (label.startsWith('smart')) alphaState.tab = 'smart';
+    else if (label.startsWith('watch')) alphaState.tab = 'watch';
+    else alphaState.tab = 'overview';
+    renderAlphaFeed();
+  });
+});
+
+renderAlphaFeed();
+loadAlphaFeed();
+setInterval(loadAlphaFeed, ALPHA_FEED_REFRESH_MS);
 
 
 // Smooth scroll for nav links with easing and navbar offset

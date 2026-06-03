@@ -613,6 +613,26 @@ html{
   text-shadow: 0 0 8px rgba(0, 230, 118, 0.35);
 }
 
+.auth-forgot {
+  display: inline-block;
+  margin-top: 0.85rem;
+  font-size: 0.85rem;
+  color: var(--green-primary);
+  text-decoration: none;
+  opacity: 0.85;
+}
+
+.auth-forgot:hover {
+  opacity: 1;
+  text-decoration: underline;
+}
+
+.auth-forgot-hint {
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  margin: 0 0 0.85rem;
+}
+
 body.modal-open {
   overflow: hidden;
 }

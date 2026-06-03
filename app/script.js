@@ -1,6 +1,32 @@
 let fetchedTokens = [];
 // Track when each token id was first seen, to compute arrival rate (Ø/MIN)
 const tokensFirstSeen = new Map();
+
+// ── Auth gate: verify session, surface user, wire logout ─────────────────────
+(async function authGate() {
+    try {
+        const res = await fetch('/api/auth/verify', { credentials: 'same-origin' });
+        if (!res.ok) { window.location.href = '/'; return; }
+        const data = await res.json();
+        if (!data || !data.authenticated) { window.location.href = '/'; return; }
+
+        const pill = document.getElementById('userPill');
+        const emailEl = document.getElementById('userPillEmail');
+        if (pill && emailEl) {
+            emailEl.textContent = data.email;
+            pill.hidden = false;
+        }
+    } catch (_) {
+        window.location.href = '/';
+    }
+})();
+
+document.getElementById('logoutBtn')?.addEventListener('click', async () => {
+    try {
+        await fetch('/api/auth/signout', { method: 'POST', credentials: 'same-origin' });
+    } catch (_) {}
+    window.location.href = '/';
+});
 const toggleTwitter = document.getElementById('toggleTwitter');
 const toggleTelegram = document.getElementById('toggleTelegram');
 const toggleWebsite = document.getElementById('toggleWebsite');
@@ -189,6 +215,8 @@ function startAutoRefresh() {
     autoRefreshInterval = setInterval(() => {
         if (!isPaused) {
             const active = (function(){ try{ return localStorage.getItem('alpha_data_source') || 'dex'; }catch(e){return 'dex';} })();
+            // Skip auto-refresh for X Job Scanner — Apify credits are limited; user refreshes manually.
+            if (active === 'xjob') return;
             console.log('Auto-refreshing tokens from:', active);
             secondsUntilRefresh = 30; // Reset countdown
             fetchTokens(active, true); // true = silent refresh (no loading spinner)
@@ -224,19 +252,22 @@ if (pauseBtn) {
     });
 }
 
-// DATA SOURCE SWITCHING (pump.fun <-> DexScreener)
+// DATA SOURCE SWITCHING (pump.fun <-> DexScreener <-> X Job Scanner)
 const pumpBtn = document.querySelector('.pump-btn');
 const dexBtn = document.querySelector('.dex-btn');
+const xjobBtn = document.querySelector('.xjob-btn');
 
 function applySourceActive(src){
     if(pumpBtn) pumpBtn.classList.toggle('active', src === 'pump');
     if(dexBtn) dexBtn.classList.toggle('active', src === 'dex');
+    if(xjobBtn) xjobBtn.classList.toggle('active', src === 'xjob');
     try { localStorage.setItem('alpha_data_source', src); } catch(e) {}
     // notify other parts of the app
     window.dispatchEvent(new CustomEvent('alpha:sourceChanged', { detail: { source: src } }));
 }
 
 function fetchTokens(src, silent = false) {
+    if (src === 'xjob') { fetchJobs(silent); return; }
     if (!silent) {
         // Show loading state
         const main = document.querySelector('.main-content');
@@ -324,6 +355,7 @@ function showError(title, details) {
 
 if(pumpBtn) pumpBtn.addEventListener('click', () => setSource('pump'));
 if(dexBtn) dexBtn.addEventListener('click', () => setSource('dex'));
+if(xjobBtn) xjobBtn.addEventListener('click', () => setSource('xjob'));
 
 // initialize from storage (default to dex since it works out of the box)
 const saved = (function(){ try{ return localStorage.getItem('alpha_data_source'); }catch(e){return null;} })();
@@ -598,6 +630,65 @@ const sendAi = document.getElementById("sendAi");
 const aiText = document.getElementById("aiText");
 const aiBody = document.querySelector(".ai-body");
 
+// ── AI PANEL OPEN / CLOSE ──────────────────────────────────────
+function isAiDesktop() { return window.innerWidth > 1024; }
+
+function openAiPanel() {
+    // 1. Show panel
+    aiPopup.classList.add("active");
+    document.body.classList.add("ai-panel-open");
+
+    // 2. Hide FAB (CSS handles it via body.ai-panel-open, JS is backup)
+    aiBot.style.opacity = "0";
+    aiBot.style.pointerEvents = "none";
+
+    // 3. Tablet + mobile: add backdrop (desktop: overlay only, no layout shift)
+    if (!isAiDesktop()) {
+        let bd = document.getElementById("aiBackdrop");
+        if (!bd) {
+            bd = document.createElement("div");
+            bd.id = "aiBackdrop";
+            bd.addEventListener("click", closeAiPanel);
+            document.body.appendChild(bd);
+        }
+        bd.offsetHeight; // force reflow
+        bd.classList.add("active");
+    }
+}
+
+function closeAiPanel() {
+    // 1. Hide panel
+    aiPopup.classList.remove("active");
+    document.body.classList.remove("ai-panel-open");
+
+    // 2. Remove backdrop
+    const bd = document.getElementById("aiBackdrop");
+    if (bd) {
+        bd.classList.remove("active");
+        setTimeout(() => { if (bd.parentNode) bd.parentNode.removeChild(bd); }, 300);
+    }
+
+    // 3. Restore FAB after slide-out completes
+    setTimeout(() => {
+        aiBot.style.opacity = "";
+        aiBot.style.pointerEvents = "";
+    }, 310);
+}
+
+// Bind open/close
+aiBot.addEventListener("click", openAiPanel);
+closeAi.addEventListener("click", closeAiPanel);
+
+// Re-evaluate on resize: drop backdrop on desktop, the panel always overlays
+window.addEventListener("resize", () => {
+    if (!document.body.classList.contains("ai-panel-open")) return;
+    if (isAiDesktop()) {
+        const bd = document.getElementById("aiBackdrop");
+        if (bd) { bd.classList.remove("active"); setTimeout(() => { if (bd.parentNode) bd.parentNode.removeChild(bd); }, 300); }
+    }
+});
+// ── END AI PANEL OPEN / CLOSE ──────────────────────────────────
+
 const conversationKey = 'alphaDegenChatHistory';
 const conversation = loadConversationHistory();
 
@@ -612,6 +703,12 @@ const suggestionPrompts = [
 function detectContractAddress(text) {
     const ethMatch = text.match(/\b(0x[a-fA-F0-9]{40})\b/);
     if (ethMatch) return ethMatch[1];
+    // TON friendly form (48 chars, base64url, EQ/UQ prefix)
+    const tonFriendlyMatch = text.match(/\b([EU]Q[A-Za-z0-9_-]{46})\b/);
+    if (tonFriendlyMatch) return tonFriendlyMatch[1];
+    // TON raw form (workchain:hash)
+    const tonRawMatch = text.match(/\b(0:[a-fA-F0-9]{64})\b/);
+    if (tonRawMatch) return tonRawMatch[1];
     const solMatch = text.match(/\b([1-9A-HJ-NP-Za-km-z]{32,44})\b/);
     if (solMatch) return solMatch[1];
     return null;
@@ -749,6 +846,54 @@ function createTokenCard(token) {
       </div>
     `;
 
+    // On-chain research panel (Rugcheck + Jupiter) — shown only when enrichment ran
+    const sources = Array.isArray(token.enrichmentSources) ? token.enrichmentSources : [];
+    if (sources.length > 0) {
+        const research = document.createElement('div');
+        research.style.cssText = 'margin-top:12px;padding:12px;background:var(--bg-input);border:1px solid var(--border-color);border-radius:8px;';
+
+        const tier = (token.jupiterTier || 'unlisted').toLowerCase();
+        const tierColor = tier === 'strict' ? '#00e676' : tier === 'community' ? '#ffeb3b' : '#ff9800';
+        const tierBg    = tier === 'strict' ? 'rgba(0, 230, 118, 0.15)' : tier === 'community' ? 'rgba(255, 235, 59, 0.12)' : 'rgba(255, 152, 0, 0.15)';
+
+        const yesNo = (v) => v === true ? { txt: 'YES', color: '#00e676' }
+                         : v === false ? { txt: 'NO',  color: '#ff5722' }
+                         : { txt: '—', color: 'var(--text-muted)' };
+        const lp = yesNo(token.lpLocked);
+        const ren = yesNo(token.contractRenounced);
+
+        const devPct = (token.devWalletPct != null && Number(token.devWalletPct) > 0)
+            ? `${Number(token.devWalletPct).toFixed(1)}%` : '—';
+        const topHolder = (token.topHolderShare != null && Number(token.topHolderShare) > 0)
+            ? `${Number(token.topHolderShare).toFixed(1)}%` : '—';
+        const insiders = (token.insiderWallets != null && Number(token.insiderWallets) > 0)
+            ? Number(token.insiderWallets) : null;
+        const rugScore = token.rugcheckScore != null ? Number(token.rugcheckScore) : null;
+
+        let html = `
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+            <div style="font-size:0.78rem;font-weight:700;color:var(--text-secondary);letter-spacing:0.04em;">ON-CHAIN RESEARCH</div>
+            <span style="display:inline-flex;align-items:center;padding:3px 10px;border-radius:999px;font-size:0.7rem;font-weight:700;letter-spacing:0.04em;background:${tierBg};border:1px solid ${tierColor};color:${tierColor};">JUPITER · ${tier.toUpperCase()}</span>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;font-size:0.82rem;">
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--text-muted);">LP Locked</span><span style="color:${lp.color};font-weight:700;">${lp.txt}</span></div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--text-muted);">Renounced</span><span style="color:${ren.color};font-weight:700;">${ren.txt}</span></div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--text-muted);">Dev Wallet</span><span style="color:var(--text-secondary);font-weight:700;">${devPct}</span></div>
+            <div style="display:flex;justify-content:space-between;"><span style="color:var(--text-muted);">Top Holder</span><span style="color:var(--text-secondary);font-weight:700;">${topHolder}</span></div>`;
+        if (insiders != null) {
+            html += `<div style="display:flex;justify-content:space-between;"><span style="color:var(--text-muted);">Insiders</span><span style="color:#ff9800;font-weight:700;">${insiders}</span></div>`;
+        }
+        if (rugScore != null) {
+            html += `<div style="display:flex;justify-content:space-between;"><span style="color:var(--text-muted);">Rugcheck</span><span style="color:var(--text-secondary);font-weight:700;">${rugScore}</span></div>`;
+        }
+        html += `
+          </div>
+          <div style="margin-top:10px;font-size:0.7rem;color:var(--text-muted);letter-spacing:0.02em;">via ${sources.join(' + ')}</div>
+        `;
+        research.innerHTML = html;
+        card.appendChild(research);
+    }
+
     // Conviction flag badges (whale trap, wash trading, unprotected pool, dev share)
     const flags = Array.isArray(token.convictionFlags) ? token.convictionFlags : [];
     if (flags.length > 0) {
@@ -830,6 +975,7 @@ function renderConversation() {
     if (conversation.length > 0) {
         // Hide empty state when conversation exists
         conversation.forEach(item => {
+            let verdictBadge = null;
             if (item.role === 'assistant') {
                 // Reasoning block
                 if (item.reasoning) {
@@ -844,14 +990,16 @@ function renderConversation() {
                 const verdictMatch = (item.text || '').match(/\b(STRONG SETUP|MODERATE|WEAK|AVOID)\b/i);
                 if (verdictMatch) {
                     const verdict = verdictMatch[1].toUpperCase();
-                    const colors = { 'STRONG SETUP': '#00e676', 'MODERATE': '#ffeb3b', 'WEAK': '#ff9800', 'AVOID': '#f44336' };
-                    const badge = document.createElement('div');
-                    badge.style.cssText = `display:inline-block;padding:4px 12px;border-radius:20px;font-weight:700;font-size:0.8rem;margin:4px 0;background:rgba(0,0,0,0.3);border:1px solid ${colors[verdict]||'#888'};color:${colors[verdict]||'#888'}`;
-                    badge.textContent = verdict;
-                    aiBody.appendChild(badge);
+                    const verdictClassMap = { 'STRONG SETUP': 'high', 'MODERATE': 'moderate', 'WEAK': 'low', 'AVOID': 'bearish' };
+                    verdictBadge = document.createElement('div');
+                    verdictBadge.className = `conviction-chip ${verdictClassMap[verdict] || ''}`;
+                    verdictBadge.textContent = verdict;
                 }
             }
             const bubble = createChatBubble(item.role === 'assistant' ? 'assistant' : 'user', item.text);
+            if (item.role === 'assistant' && typeof verdictBadge !== 'undefined' && verdictBadge) {
+                bubble.appendChild(verdictBadge);
+            }
             aiBody.appendChild(bubble);
             if (item.role === 'assistant' && Array.isArray(item.tokens) && item.tokens.length > 0) {
                 aiBody.appendChild(createAiTokenCards(item.tokens));
@@ -883,7 +1031,30 @@ function parseApiResponse(data) {
 
 async function fetchAiResponse(message) {
     const ca = detectContractAddress(message);
-    const payload = { message, contractAddress: ca || undefined };
+    const currentSource = (function(){ try{ return localStorage.getItem('alpha_data_source') || 'dex'; }catch(e){return 'dex';} })();
+    const mode = currentSource === 'xjob' ? 'jobber' : 'degen';
+    const payload = { message, contractAddress: ca || undefined, mode };
+
+    if (mode === 'jobber') {
+        const ctx = {};
+        try {
+            if (typeof getJobberSkills === 'function') ctx.skills = getJobberSkills();
+        } catch (_) {}
+        try {
+            if (Array.isArray(window.lastJobItems) && window.lastJobItems.length) {
+                ctx.recentPosts = window.lastJobItems.slice(0, 5).map(p => ({
+                    handle: p.handle, dmOpen: p.dmOpen,
+                    text: (p.text || '').slice(0, 220),
+                }));
+            } else if (typeof lastJobItems !== 'undefined' && Array.isArray(lastJobItems) && lastJobItems.length) {
+                ctx.recentPosts = lastJobItems.slice(0, 5).map(p => ({
+                    handle: p.handle, dmOpen: p.dmOpen,
+                    text: (p.text || '').slice(0, 220),
+                }));
+            }
+        } catch (_) {}
+        payload.context = ctx;
+    }
 
     const res = await fetch('/api/ai', {
         method: 'POST',
@@ -954,41 +1125,114 @@ function typeAssistantMessage(bubble, text) {
     });
 }
 
-async function sendMessage() {
-    const message = aiText.value.trim();
-    if (!message) return;
-
-    appendMessage('user', message);
-    aiText.value = '';
-    aiText.focus();
-
-    const typing = addTypingIndicator();
-
-    try {
-        const response = await fetchAiResponse(message);
-        removeTypingIndicator(typing);
-        renderAiResponse(response);
-    } catch (err) {
-        removeTypingIndicator(typing);
-        appendMessage('assistant', `Live AI analysis unavailable: ${err.message}`);
-    }
+function resetAiInput() {
+    const sendBtn = document.getElementById('sendAi');
+    const inputEl = document.getElementById('aiText');
+    if (sendBtn) sendBtn.disabled = false;
+    if (inputEl) inputEl.disabled = false;
 }
 
-/* OPEN / CLOSE POPUP */
+async function sendMessage() {
+    // ── 1. Validate ──────────────────────────────────────────
+    const message = aiText.value.trim();
+    if (!message) return;
+    const originalMessage = message;
 
-aiBot.addEventListener("click", () => {
-    aiPopup.classList.toggle("active");
-    if (aiPopup.classList.contains('active')) {
-        setTimeout(() => {
-            scrollChatToBottom();
-            aiText.focus();
-        }, 120);
+    // ── 2. Lock input ─────────────────────────────────────────
+    const sendBtn = document.getElementById('sendAi');
+    if (sendBtn) sendBtn.disabled = true;
+    if (aiText) aiText.disabled = true;
+
+    // ── 3. Render user message ────────────────────────────────
+    appendMessage('user', message);
+    aiText.value = '';
+
+    // Remove CA hint if present
+    const caHint = document.getElementById('caDetectHint');
+    if (caHint) caHint.remove();
+
+    // ── 4. Show typing indicator inside .ai-body ──────────────
+    const typingEl = addTypingIndicator();
+
+    // ── 5. Loading messages ───────────────────────────────────
+    const loadingMessages = [
+        'Firing up Alpha AI...',
+        'Pulling on-chain data...',
+        'Running conviction engine...',
+        'Almost there, degen...'
+    ];
+
+    // ── 6. Update .ai-tagline (inside popup header) ───────────
+    const taglineEl = document.querySelector('.ai-tagline');
+    if (taglineEl) taglineEl.textContent = loadingMessages[0];
+
+    // ── 7. Cycle loading messages every 3 seconds ─────────────
+    let msgIndex = 0;
+    const cycleInterval = setInterval(() => {
+        msgIndex = (msgIndex + 1) % loadingMessages.length;
+        const tl = document.querySelector('.ai-tagline');
+        if (tl) tl.textContent = loadingMessages[msgIndex];
+    }, 3000);
+
+    // ── 8. 15 second — cold start warning ────────────────────
+    const coldStartTimeout = setTimeout(() => {
+        clearInterval(cycleInterval);
+        const tl = document.querySelector('.ai-tagline');
+        if (tl) tl.textContent =
+            'Server warming up — Render cold start. Hang tight...';
+    }, 15000);
+
+    // ── 9. 45 seconds — retry option ──────────────────────────
+    const longWaitTimeout = setTimeout(() => {
+        const tl = document.querySelector('.ai-tagline');
+        if (tl) tl.textContent =
+            'Taking longer than usual. You can retry or wait...';
+
+        if (typingEl) {
+            const retryBtn = document.createElement('button');
+            retryBtn.className = 'btn';
+            retryBtn.style.cssText =
+                'margin-top: 10px; display: block; font-size: 0.85rem;';
+            retryBtn.textContent = 'Retry';
+            retryBtn.addEventListener('click', () => {
+                clearInterval(cycleInterval);
+                clearTimeout(coldStartTimeout);
+                clearTimeout(longWaitTimeout);
+                removeTypingIndicator(typingEl);
+                resetAiInput();
+                const tl2 = document.querySelector('.ai-tagline');
+                if (tl2) tl2.textContent = 'Ready to assist';
+                aiText.value = originalMessage;
+                sendMessage();
+            });
+            typingEl.appendChild(retryBtn);
+            scrollChatToBottom(true);
+        }
+    }, 45000);
+
+    // ── 10. Cleanup ───────────────────────────────────────────
+    function cleanup() {
+        clearInterval(cycleInterval);
+        clearTimeout(coldStartTimeout);
+        clearTimeout(longWaitTimeout);
+        removeTypingIndicator(typingEl);
+        const tl = document.querySelector('.ai-tagline');
+        if (tl) tl.textContent = 'Ready to assist';
+        resetAiInput();
     }
-});
 
-closeAi.addEventListener("click", () => {
-    aiPopup.classList.remove("active");
-});
+    // ── 11. API call ──────────────────────────────────────────
+    try {
+        const response = await fetchAiResponse(message);
+        cleanup();
+        renderAiResponse(response);
+    } catch (err) {
+        cleanup();
+        appendMessage('assistant',
+            `Alpha AI is offline: ${err.message}. Try again in a moment.`
+        );
+    }
+}
 
 /* BUTTON CLICK */
 
@@ -1011,9 +1255,10 @@ aiText.addEventListener("input", () => {
         if (!caHint) {
             const hint = document.createElement('div');
             hint.id = 'caDetectHint';
-            hint.style.cssText = 'font-size:0.75rem;color:var(--green-primary);padding:4px 8px;background:rgba(0,230,118,0.08);border-radius:6px;margin-top:4px;display:flex;align-items:center;gap:6px;';
+            hint.style.cssText = 'font-size:0.78rem;color:var(--green-primary);padding:8px 16px;background:rgba(0,230,118,0.08);border-top:1px solid rgba(57,255,136,0.12);display:flex;align-items:center;gap:8px;flex-shrink:0;';
             hint.innerHTML = `<i class="fa-solid fa-magnifying-glass-dollar"></i> Contract detected — press Enter for deep analysis`;
-            aiText.parentNode.appendChild(hint);
+            const inputBar = aiText.parentNode;
+            inputBar.parentNode.insertBefore(hint, inputBar);
         }
     } else if (caHint) {
         caHint.remove();
@@ -1095,6 +1340,703 @@ function renderSuggestionChips(container) {
         
         chipsContainer.appendChild(chip);
     });
-    
+
     scrollChatToBottom(true);
 }
+
+// ── X JOB SCANNER (Jobber Mode) ─────────────────────────────────────────────
+const DEFAULT_JOBBER_SKILLS = ['Community Manager', 'Shiller', 'Meme Creator', 'Moderator'];
+
+function getJobberSkills() {
+    try {
+        const raw = localStorage.getItem('alpha_jobber_skills');
+        if (!raw) return [...DEFAULT_JOBBER_SKILLS];
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length) return parsed.filter(s => typeof s === 'string' && s.trim());
+    } catch (_) {}
+    return [...DEFAULT_JOBBER_SKILLS];
+}
+function setJobberSkills(arr) {
+    try { localStorage.setItem('alpha_jobber_skills', JSON.stringify(arr)); } catch (_) {}
+}
+
+let lastJobItems = [];
+
+function escapeJobHtml(s) {
+    return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function jobTimeAgo(iso) {
+    if (!iso) return 'just now';
+    const t = typeof iso === 'number' ? iso : Date.parse(iso);
+    if (!t || isNaN(t)) return 'recent';
+    const diffMin = Math.max(0, Math.floor((Date.now() - t) / 60000));
+    if (diffMin < 1) return 'just now';
+    if (diffMin < 60) return diffMin + 'm ago';
+    const h = Math.floor(diffMin / 60);
+    if (h < 24) return h + 'h ago';
+    const d = Math.floor(h / 24);
+    return d + 'd ago';
+}
+
+function updateJobberStats(items) {
+    const list = Array.isArray(items) ? items : [];
+    const total = list.length;
+    const open = list.filter(j => j.dmOpen === true).length;
+    const totalEls = document.querySelectorAll('[data-stat="total"]');
+    const highEls = document.querySelectorAll('[data-stat="high"]');
+    const perMinEls = document.querySelectorAll('[data-stat="per-min"]');
+    totalEls.forEach(el => el.textContent = total);
+    highEls.forEach(el => el.textContent = open);
+    // arrivals-per-minute proxy: how many in last 5 min
+    const cutoff = Date.now() - 5 * 60 * 1000;
+    const recent = list.filter(j => {
+        const t = j.postedAt ? Date.parse(j.postedAt) : 0;
+        return t && t >= cutoff;
+    }).length;
+    const perMin = (recent / 5);
+    perMinEls.forEach(el => el.textContent = perMin >= 10 ? Math.round(perMin) : perMin.toFixed(1).replace(/\.0$/, ''));
+}
+
+function fetchJobs(silent = false) {
+    const main = document.querySelector('.main-content');
+    if (!silent && main) {
+        main.innerHTML = `
+            <div class="loading-container">
+                <div class="loading-spinner"></div>
+                <div>Scanning X for live hiring posts…</div>
+            </div>`;
+    }
+    fetch('/api/x-scan', { credentials: 'same-origin' })
+        .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
+        .then(({ ok, status, data }) => {
+            if (!ok || !data || data.ok === false) {
+                const msg = (data && (data.error || data.message)) || `HTTP ${status}`;
+                if (main) main.innerHTML = `
+                    <div class="error-container">
+                        <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
+                        <div class="error-title">X Job Scanner unavailable</div>
+                        <div class="error-details">${escapeJobHtml(msg)}</div>
+                        <div style="margin-top: 18px; color: var(--text-muted); font-size: 0.9rem;">Set <code style="color: var(--green-primary);">APIFY_API_TOKEN</code> in <code style="color: var(--green-primary);">backend/backend/.env</code> and restart the server.</div>
+                    </div>`;
+                return;
+            }
+            const items = Array.isArray(data.items) ? data.items : [];
+            lastJobItems = items;
+            try { window.lastJobItems = items; } catch (_) {}
+            renderJobs(items);
+            updateJobberStats(items);
+        })
+        .catch(err => {
+            console.error('x-scan fetch failed', err);
+            if (main) main.innerHTML = `
+                <div class="error-container">
+                    <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
+                    <div class="error-title">Failed to reach X Job Scanner</div>
+                    <div class="error-details">${escapeJobHtml(err.message || 'network error')}</div>
+                </div>`;
+        });
+}
+
+function renderJobs(items) {
+    const main = document.querySelector('.main-content');
+    if (!main) return;
+    main.innerHTML = '';
+
+    const header = document.createElement('div');
+    header.className = 'jobber-header';
+    header.innerHTML = `
+        <div class="jobber-header-title">
+            <i class="fa-brands fa-x-twitter"></i>
+            <span>X Job Scanner</span>
+            <small>${items.length} live posts · cached 10m</small>
+        </div>
+        <div class="jobber-header-actions">
+            <button class="jobber-skills-btn" id="jobberSkillsBtn">
+                <i class="fa-solid fa-user-gear"></i> My skills
+            </button>
+            <button class="jobber-refresh-btn" id="jobberRefreshBtn">
+                <i class="fa-solid fa-rotate"></i> Refresh
+            </button>
+        </div>`;
+    main.appendChild(header);
+
+    if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'jobber-empty';
+        empty.innerHTML = `
+            <div class="ai-empty-icon">✦</div>
+            <h4>No hiring posts found</h4>
+            <p>The scanner is live but no fresh posts match the default tags. Click Refresh in a few minutes.</p>`;
+        main.appendChild(empty);
+    } else {
+        const grid = document.createElement('div');
+        grid.className = 'jobs-grid';
+        items.forEach(j => grid.appendChild(buildJobCard(j)));
+        main.appendChild(grid);
+    }
+
+    document.getElementById('jobberRefreshBtn')?.addEventListener('click', () => fetchJobs(false));
+    document.getElementById('jobberSkillsBtn')?.addEventListener('click', openSkillsEditor);
+}
+
+function buildJobCard(j) {
+    const card = document.createElement('div');
+    card.className = 'job-card';
+
+    const avatar = j.avatar
+        ? `<img src="${escapeJobHtml(j.avatar)}" alt="${escapeJobHtml(j.handle)}" class="job-avatar" onerror="this.outerHTML='<div class=&quot;job-avatar job-avatar-fallback&quot;>${(j.handle||'?').charAt(0).toUpperCase()}</div>'">`
+        : `<div class="job-avatar job-avatar-fallback">${escapeJobHtml((j.handle || '?').charAt(0).toUpperCase())}</div>`;
+
+    const dmBadge = j.dmOpen === true
+        ? '<span class="job-dm-badge job-dm-open">🟢 DM Open</span>'
+        : j.dmOpen === false
+            ? '<span class="job-dm-badge job-dm-locked">🔴 DM Locked</span>'
+            : '<span class="job-dm-badge job-dm-unknown">⚪ DM Unknown</span>';
+
+    const truncated = (j.text || '').length > 240 ? (j.text.slice(0, 240) + '…') : (j.text || '');
+    const tags = Array.isArray(j.hashtags) ? j.hashtags.slice(0, 6) : [];
+
+    card.innerHTML = `
+        <div class="job-card-head">
+            ${avatar}
+            <div class="job-card-handle">
+                <div class="job-card-name">${escapeJobHtml(j.displayName || j.handle)}</div>
+                <div class="job-card-handle-row">
+                    <a href="https://x.com/${encodeURIComponent(j.handle)}" target="_blank" rel="noopener">@${escapeJobHtml(j.handle)}</a>
+                    <span class="job-card-time">${escapeJobHtml(jobTimeAgo(j.postedAt))}</span>
+                </div>
+            </div>
+            ${dmBadge}
+        </div>
+        <div class="job-card-text">${escapeJobHtml(truncated)}</div>
+        <div class="job-card-tags">
+            ${tags.map(t => `<span class="job-tag">${escapeJobHtml(t)}</span>`).join('')}
+        </div>
+        <div class="job-card-actions">
+            <a class="job-btn job-btn-secondary" href="${escapeJobHtml(j.url)}" target="_blank" rel="noopener">
+                <i class="fa-solid fa-up-right-from-square"></i> View Post
+            </a>
+            <button class="job-btn job-btn-analyze" type="button">
+                <i class="fa-solid fa-magnifying-glass-chart"></i> Analyze Project
+            </button>
+            <button class="job-btn job-btn-pitch" type="button">
+                <i class="fa-solid fa-paper-plane"></i> Generate Pitch
+            </button>
+        </div>`;
+
+    card.querySelector('.job-btn-analyze')?.addEventListener('click', () => runDevResearch(j));
+    card.querySelector('.job-btn-pitch')?.addEventListener('click', () => runPitchFlow(j));
+    return card;
+}
+
+function openSkillsEditor() {
+    const current = getJobberSkills();
+    const next = prompt(
+        'Your jobber skills (comma-separated). These get sent to the AI to match against project gaps.\n\nExamples: Community Manager, Shiller, Meme Creator, Moderator, Twitter Spaces host, Telegram raid leader',
+        current.join(', ')
+    );
+    if (next === null) return;
+    const cleaned = next.split(',').map(s => s.trim()).filter(Boolean);
+    if (cleaned.length) {
+        setJobberSkills(cleaned);
+        appendAiSystemNote(`Skills updated: ${cleaned.join(', ')}`);
+    }
+}
+
+// ── AI panel extension for jobber mode ──────────────────────────────────────
+function openAiPanelIfClosed() {
+    if (typeof aiPopup !== 'undefined' && aiPopup && !aiPopup.classList.contains('active')) {
+        try { openAiPanel(); } catch (_) {
+            aiPopup.classList.add('active');
+            if (typeof aiBot !== 'undefined' && aiBot) {
+                aiBot.style.opacity = '0';
+                aiBot.style.pointerEvents = 'none';
+            }
+        }
+    }
+}
+
+function clearAiEmpty() {
+    if (!aiBody) return;
+    const empty = aiBody.querySelector('.ai-empty-state');
+    if (empty) empty.remove();
+}
+
+function appendAiSystemNote(text) {
+    openAiPanelIfClosed();
+    clearAiEmpty();
+    if (!aiBody) return;
+    const note = document.createElement('div');
+    note.className = 'ai-message ai-message-system';
+    note.textContent = text;
+    aiBody.appendChild(note);
+    scrollChatToBottom(true);
+}
+
+function appendJobberCard(html) {
+    openAiPanelIfClosed();
+    clearAiEmpty();
+    if (!aiBody) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'jobber-ai-card';
+    wrap.innerHTML = html;
+    aiBody.appendChild(wrap);
+    scrollChatToBottom(true);
+    return wrap;
+}
+
+function appendJobberLoading(label) {
+    openAiPanelIfClosed();
+    clearAiEmpty();
+    if (!aiBody) return null;
+    const wrap = document.createElement('div');
+    wrap.className = 'jobber-ai-card jobber-ai-loading';
+    wrap.innerHTML = `<div class="jobber-loading-row"><div class="loading-spinner small"></div><span>${escapeJobHtml(label)}</span></div>`;
+    aiBody.appendChild(wrap);
+    scrollChatToBottom(true);
+    return wrap;
+}
+
+async function runDevResearch(post) {
+    const loader = appendJobberLoading(`Researching @${post.handle}…`);
+    try {
+        const r = await fetch('/api/dev-research', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ handle: post.handle }),
+        });
+        const data = await r.json();
+        if (loader && loader.parentNode) loader.parentNode.removeChild(loader);
+        if (!r.ok || data.ok === false) {
+            appendAiSystemNote(`Dev research failed: ${data.error || ('HTTP ' + r.status)}`);
+            return null;
+        }
+        appendJobberCard(renderDevResearchHtml(post, data));
+        return data;
+    } catch (err) {
+        if (loader && loader.parentNode) loader.parentNode.removeChild(loader);
+        appendAiSystemNote(`Dev research failed: ${err.message || err}`);
+        return null;
+    }
+}
+
+function renderDevResearchHtml(post, dev) {
+    const rating = (dev.score && dev.score.rating) || 'Unknown';
+    const ratingClass = rating === 'Reliable' ? 'rating-reliable'
+        : rating === 'Risky' ? 'rating-risky' : 'rating-unknown';
+    const launches = Array.isArray(dev.launches) ? dev.launches : [];
+
+    const rows = launches.slice(0, 8).map(l => {
+        const launched = l.launchedAt ? new Date(l.launchedAt).toISOString().slice(0, 10) : '—';
+        const mc = l.currentMarketCap ? '$' + Math.round(l.currentMarketCap).toLocaleString() : '—';
+        const statusBadge = l.status === 'active' ? '🟢 active'
+            : l.status === 'fading' ? '🟡 fading' : '🔴 rugged';
+        const link = l.dexUrl ? `<a href="${escapeJobHtml(l.dexUrl)}" target="_blank" rel="noopener">${escapeJobHtml(l.symbol)}</a>` : escapeJobHtml(l.symbol);
+        return `<tr>
+            <td>${link}</td>
+            <td>${escapeJobHtml(l.name)}</td>
+            <td>${launched}</td>
+            <td>${mc}</td>
+            <td>${statusBadge}</td>
+        </tr>`;
+    }).join('');
+
+    const tableHtml = launches.length
+        ? `<table class="dev-launch-table">
+            <thead><tr><th>Symbol</th><th>Name</th><th>Launched</th><th>MC (now)</th><th>Status</th></tr></thead>
+            <tbody>${rows}</tbody>
+           </table>`
+        : `<div class="dev-no-launches">No verifiable launches on DexScreener for @${escapeJobHtml(post.handle)}.</div>`;
+
+    return `
+        <div class="jobber-ai-head">
+            <i class="fa-solid fa-magnifying-glass-chart"></i>
+            <span>Dev Research · @${escapeJobHtml(post.handle)}</span>
+            <span class="dev-rating ${ratingClass}">${escapeJobHtml(rating)}</span>
+        </div>
+        <div class="dev-rating-reason">${escapeJobHtml((dev.score && dev.score.reason) || '')}</div>
+        ${tableHtml}
+        <div class="dev-research-foot">
+            <button class="job-btn job-btn-pitch jobber-followup-pitch" data-handle="${escapeJobHtml(post.handle)}" type="button">
+                <i class="fa-solid fa-paper-plane"></i> Generate Pitch with this data
+            </button>
+        </div>`;
+}
+
+async function runPitchFlow(post) {
+    // Step 1: dev research (or reuse what we just rendered — for simplicity, refetch; cached server-side).
+    const loader = appendJobberLoading(`Building pitch for @${post.handle}…`);
+    let dev = null;
+    try {
+        const r = await fetch('/api/dev-research', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ handle: post.handle }),
+        });
+        const data = await r.json();
+        if (r.ok && data.ok !== false) dev = data;
+    } catch (_) { /* keep going with null dev */ }
+
+    try {
+        const pitchRes = await fetch('/api/jobber-pitch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({
+                post: {
+                    handle: post.handle,
+                    text: post.text,
+                    hashtags: post.hashtags || [],
+                },
+                dev,
+                skills: getJobberSkills(),
+                dmOpen: post.dmOpen === true,
+            }),
+        });
+        const pitch = await pitchRes.json();
+        if (loader && loader.parentNode) loader.parentNode.removeChild(loader);
+        if (!pitchRes.ok || pitch.ok === false) {
+            appendAiSystemNote(`Pitch failed: ${pitch.error || ('HTTP ' + pitchRes.status)}`);
+            return;
+        }
+        appendJobberCard(renderPitchHtml(post, dev, pitch));
+    } catch (err) {
+        if (loader && loader.parentNode) loader.parentNode.removeChild(loader);
+        appendAiSystemNote(`Pitch failed: ${err.message || err}`);
+    }
+}
+
+function renderPitchHtml(post, dev, pitch) {
+    const opp = pitch.opportunity || 'WARM';
+    const oppClass = opp === 'HOT' ? 'opp-hot' : opp === 'COLD' ? 'opp-cold' : 'opp-warm';
+    const gaps = Array.isArray(pitch.gaps) ? pitch.gaps : [];
+    const devRating = (dev && dev.score && dev.score.rating) || 'Unknown';
+
+    const dmBlock = pitch.dmAvailable
+        ? `<div class="pitch-block pitch-dm-active">
+             <div class="pitch-block-head"><i class="fa-solid fa-envelope-open-text"></i> DM Pitch <span class="pitch-recommended">recommended (DM open)</span></div>
+             <div class="pitch-block-body" id="pitchDmText">${escapeJobHtml(pitch.dmPitch || '')}</div>
+             <button class="pitch-copy-btn" data-copy="dm">Copy DM</button>
+           </div>`
+        : `<div class="pitch-block pitch-dm-muted">
+             <div class="pitch-block-head"><i class="fa-solid fa-envelope-circle-check"></i> DM Pitch <span class="pitch-muted-tag">DM locked — use reply</span></div>
+             <div class="pitch-block-body" id="pitchDmText">${escapeJobHtml(pitch.dmPitch || '')}</div>
+             <button class="pitch-copy-btn" data-copy="dm">Copy DM</button>
+           </div>`;
+
+    const replyBlock = !pitch.dmAvailable
+        ? `<div class="pitch-block pitch-reply-active">
+             <div class="pitch-block-head"><i class="fa-solid fa-comment-dots"></i> Public Reply <span class="pitch-recommended">recommended (DM locked)</span></div>
+             <div class="pitch-block-body" id="pitchReplyText">${escapeJobHtml(pitch.replyPitch || '')}</div>
+             <button class="pitch-copy-btn" data-copy="reply">Copy Reply</button>
+           </div>`
+        : `<div class="pitch-block pitch-reply-muted">
+             <div class="pitch-block-head"><i class="fa-solid fa-comment-dots"></i> Public Reply <span class="pitch-muted-tag">optional</span></div>
+             <div class="pitch-block-body" id="pitchReplyText">${escapeJobHtml(pitch.replyPitch || '')}</div>
+             <button class="pitch-copy-btn" data-copy="reply">Copy Reply</button>
+           </div>`;
+
+    return `
+        <div class="jobber-ai-head">
+            <i class="fa-solid fa-paper-plane"></i>
+            <span>Pitch · @${escapeJobHtml(post.handle)}</span>
+            <span class="opp-badge ${oppClass}">${escapeJobHtml(opp)}</span>
+        </div>
+        <div class="pitch-summary">
+            <div class="pitch-summary-row"><strong>Why ${escapeJobHtml(opp)}:</strong> ${escapeJobHtml(pitch.opportunityReason || '')}</div>
+            <div class="pitch-summary-row"><strong>Dev rating:</strong> ${escapeJobHtml(devRating)}</div>
+            ${gaps.length ? `<div class="pitch-summary-row"><strong>Gaps:</strong> ${gaps.map(g => `<span class="pitch-gap">${escapeJobHtml(g)}</span>`).join(' ')}</div>` : ''}
+        </div>
+        ${dmBlock}
+        ${replyBlock}`;
+}
+
+// Delegated handlers for copy buttons & follow-up pitch button (inside AI panel)
+document.addEventListener('click', (e) => {
+    const copyBtn = e.target.closest('.pitch-copy-btn');
+    if (copyBtn) {
+        const which = copyBtn.getAttribute('data-copy');
+        const block = copyBtn.closest('.pitch-block');
+        const body = block?.querySelector('.pitch-block-body');
+        const text = body?.textContent || '';
+        if (text && navigator.clipboard) {
+            navigator.clipboard.writeText(text).then(() => {
+                const orig = copyBtn.textContent;
+                copyBtn.textContent = 'Copied ✓';
+                setTimeout(() => { copyBtn.textContent = orig; }, 1400);
+            }).catch(() => {
+                copyBtn.textContent = 'Copy failed';
+            });
+        }
+        return;
+    }
+    const followup = e.target.closest('.jobber-followup-pitch');
+    if (followup) {
+        const handle = followup.getAttribute('data-handle');
+        const post = lastJobItems.find(p => p.handle === handle);
+        if (post) runPitchFlow(post);
+    }
+});
+
+// React to data source switches — restore stats when leaving jobber mode
+window.addEventListener('alpha:sourceChanged', (e) => {
+    const src = e?.detail?.source;
+    if (src && src !== 'xjob') {
+        // back to token stats view; let normal flow repopulate
+        try { updateSidebarStats(applySidebarFilters(fetchedTokens)); } catch (_) {}
+    }
+    try { applyAiPanelMode(src); } catch (_) {}
+});
+
+// ── AI panel mode (degen vs jobber) ───────────────────────────────────────
+const AI_MODES = {
+    degen: {
+        tagline: 'Ready to assist',
+        placeholder: 'Ask anything or paste a CA...',
+        emptyTitle: 'What can I help with?',
+        emptyText: 'Drop a CA, ask about a token, or track whale activity',
+        emptyIcon: '✦',
+        chips: [
+            { label: 'Scan a token', prompt: 'Scan a token' },
+            { label: 'Top whales', prompt: 'Top whales' },
+            { label: 'Explain conviction score', prompt: 'Explain conviction score' },
+            { label: 'Market vibe', prompt: 'Market vibe' },
+        ],
+    },
+    jobber: {
+        tagline: 'jobber mode · live',
+        placeholder: 'ask me anything — pitches, posts, vibe checks...',
+        emptyTitle: 'yo, what we working with?',
+        emptyText: 'paste a job post, ask which one to pitch, or get a DM written',
+        emptyIcon: '💼',
+        chips: [
+            { label: 'which post should I pitch?', prompt: 'which of these posts is worth pitching right now?' },
+            { label: 'write me a DM', prompt: 'help me write a DM pitch for the top post' },
+            { label: 'spot the red flags', prompt: 'which of these posts look sketchy and why?' },
+            { label: 'rate negotiation tips', prompt: 'how do I negotiate rate without sounding desperate?' },
+        ],
+    },
+};
+
+function applyAiPanelMode(src) {
+    const mode = src === 'xjob' ? 'jobber' : 'degen';
+    const cfg = AI_MODES[mode];
+    if (!cfg) return;
+
+    try { document.body.classList.toggle('ai-mode-jobber', mode === 'jobber'); } catch (_) {}
+
+    const tl = document.querySelector('.ai-tagline');
+    if (tl) tl.textContent = cfg.tagline;
+
+    const input = document.getElementById('aiText');
+    if (input) input.placeholder = cfg.placeholder;
+
+    // Only swap the empty-state UI when it's currently showing (no active chat content)
+    const empty = aiBody && aiBody.querySelector('.ai-empty-state');
+    if (empty) {
+        const iconEl = empty.querySelector('.ai-empty-icon');
+        if (iconEl) iconEl.textContent = cfg.emptyIcon;
+        const titleEl = empty.querySelector('h4');
+        if (titleEl) titleEl.textContent = cfg.emptyTitle;
+        const textEl = empty.querySelector('p');
+        if (textEl) textEl.textContent = cfg.emptyText;
+        const chipsWrap = empty.querySelector('.ai-quick-actions');
+        if (chipsWrap) {
+            chipsWrap.innerHTML = '';
+            cfg.chips.forEach(c => {
+                const btn = document.createElement('button');
+                btn.className = 'quick-action-btn';
+                btn.setAttribute('data-prompt', c.prompt);
+                btn.textContent = c.label;
+                btn.addEventListener('click', () => {
+                    const ti = document.getElementById('aiText');
+                    if (ti) ti.value = c.prompt;
+                    try { sendMessage(); } catch (_) {}
+                });
+                chipsWrap.appendChild(btn);
+            });
+        }
+    }
+}
+
+// Initial sync on page load
+try {
+    const initSrc = (function(){ try{ return localStorage.getItem('alpha_data_source') || 'dex'; }catch(e){return 'dex';} })();
+    applyAiPanelMode(initSrc);
+} catch (_) {}
+
+/* ============================================================ */
+/* ============ Step 6 — Bottom nav: click → setSource() ====== */
+/* Reuses existing setSource() / applySourceActive() — no rewrite. */
+/* ============================================================ */
+
+(function () {
+    const bottomNav = document.getElementById('bottomNav');
+    if (!bottomNav) return;
+
+    const tabs = bottomNav.querySelectorAll('.bottom-nav-tab');
+
+    function syncBottomNavActive(src) {
+        tabs.forEach(tab => {
+            tab.classList.toggle('active', tab.getAttribute('data-source') === src);
+        });
+    }
+
+    tabs.forEach(tab => {
+        tab.addEventListener('click', () => {
+            const src = tab.getAttribute('data-source');
+            if (!src) return;
+            try {
+                if (typeof setSource === 'function') setSource(src);
+            } catch (err) {
+                console.warn('bottom-nav setSource failed', err);
+            }
+        });
+    });
+
+    // Stay in sync with any source change (sidebar, programmatic, etc.)
+    window.addEventListener('alpha:sourceChanged', (e) => {
+        const src = e && e.detail && e.detail.source;
+        if (src) syncBottomNavActive(src);
+    });
+})();
+
+/* ============================================================ */
+/* ============ Step 7 — Filter bottom sheet open/close ======= */
+/* Filter icon opens it. X / overlay / Esc closes it. Sheet     */
+/* toggles mirror sidebar toggles so existing filter logic is   */
+/* reused, not rewritten. Skill chips wire to getJobberSkills/  */
+/* setJobberSkills.                                             */
+/* ============================================================ */
+
+(function () {
+    const trigger  = document.getElementById('navMobileFilterBtn');
+    const sheet    = document.getElementById('filterSheet');
+    const overlay  = document.getElementById('filterSheetOverlay');
+    const closeBtn = document.getElementById('filterSheetClose');
+    const chipsWrap = document.getElementById('fsSkillsChips');
+    if (!sheet || !overlay) return; // page without mobile markup
+
+    const pairs = [
+        { sheet: 'fsToggleTwitter',  sidebar: 'toggleTwitter'  },
+        { sheet: 'fsToggleTelegram', sidebar: 'toggleTelegram' },
+        { sheet: 'fsToggleWebsite',  sidebar: 'toggleWebsite'  },
+    ];
+
+    function syncSheetTogglesFromSidebar() {
+        pairs.forEach(p => {
+            const sb = document.getElementById(p.sidebar);
+            const fs = document.getElementById(p.sheet);
+            if (sb && fs) fs.checked = !!sb.checked;
+        });
+    }
+
+    function syncSkillChips() {
+        if (!chipsWrap) return;
+        let current = [];
+        try {
+            if (typeof getJobberSkills === 'function') current = getJobberSkills() || [];
+        } catch (_) {}
+        const set = new Set(current.map(s => String(s).toLowerCase()));
+        chipsWrap.querySelectorAll('.fs-skill-chip').forEach(chip => {
+            const skill = chip.getAttribute('data-skill') || '';
+            chip.classList.toggle('active', set.has(skill.toLowerCase()));
+        });
+    }
+
+    function openSheet() {
+        syncSheetTogglesFromSidebar();
+        syncSkillChips();
+        sheet.setAttribute('aria-hidden', 'false');
+        overlay.classList.add('open');
+        sheet.classList.add('open');
+        document.body.classList.add('filter-sheet-open');
+    }
+
+    function closeSheet() {
+        sheet.setAttribute('aria-hidden', 'true');
+        overlay.classList.remove('open');
+        sheet.classList.remove('open');
+        document.body.classList.remove('filter-sheet-open');
+    }
+
+    if (trigger)  trigger.addEventListener('click', openSheet);
+    if (closeBtn) closeBtn.addEventListener('click', closeSheet);
+    overlay.addEventListener('click', closeSheet);
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && sheet.classList.contains('open')) closeSheet();
+    });
+
+    // Mirror sheet toggle changes → sidebar toggles → fire change so existing
+    // filter handlers run untouched.
+    pairs.forEach(p => {
+        const fs = document.getElementById(p.sheet);
+        if (!fs) return;
+        fs.addEventListener('change', () => {
+            const sb = document.getElementById(p.sidebar);
+            if (!sb) return;
+            if (sb.checked !== fs.checked) {
+                sb.checked = fs.checked;
+                sb.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        });
+    });
+
+    // Skill chips — toggle in/out of stored jobber skills
+    if (chipsWrap) {
+        chipsWrap.addEventListener('click', (e) => {
+            const chip = e.target.closest('.fs-skill-chip');
+            if (!chip) return;
+            const skill = chip.getAttribute('data-skill');
+            if (!skill) return;
+            let current = [];
+            try {
+                if (typeof getJobberSkills === 'function') current = getJobberSkills() || [];
+            } catch (_) {}
+            const idx = current.findIndex(s => String(s).toLowerCase() === skill.toLowerCase());
+            const willBeActive = idx < 0;
+            if (idx >= 0) current.splice(idx, 1);
+            else current.push(skill);
+            try {
+                if (typeof setJobberSkills === 'function') setJobberSkills(current);
+            } catch (_) {}
+            chip.classList.toggle('active', willBeActive);
+        });
+    }
+
+    // Also reflect sidebar-side toggle changes back into the sheet if it is open
+    // (covers the edge case where the user opens the sidebar drawer on a hybrid
+    // device and changes a toggle while the sheet sits underneath).
+    pairs.forEach(p => {
+        const sb = document.getElementById(p.sidebar);
+        if (!sb) return;
+        sb.addEventListener('change', () => {
+            if (!sheet.classList.contains('open')) return;
+            const fs = document.getElementById(p.sheet);
+            if (fs && fs.checked !== sb.checked) fs.checked = sb.checked;
+        });
+    });
+})();
+
+/* ============================================================ */
+/* ============ Step 8 — Sync bottom nav active on load ======= */
+/* applySourceActive() ran at line ~362 before our Step 6        */
+/* listener was registered, so the initial alpha:sourceChanged   */
+/* event was missed. Read the persisted source once and mark.    */
+/* ============================================================ */
+
+(function () {
+    const bottomNav = document.getElementById('bottomNav');
+    if (!bottomNav) return;
+    let saved = 'dex';
+    try { saved = localStorage.getItem('alpha_data_source') || 'dex'; } catch (_) {}
+    bottomNav.querySelectorAll('.bottom-nav-tab').forEach(tab => {
+        tab.classList.toggle('active', tab.getAttribute('data-source') === saved);
+    });
+})();
+

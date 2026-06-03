@@ -9,6 +9,7 @@ require('dotenv').config();
 const fetch = require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
+const { sendResetCode } = require('./mailer');
 
 let _multer;
 function getMulter() {
@@ -50,6 +51,221 @@ const GROQ_MODELS = [
   'llama-3.1-8b-instant',
 ];
 
+// ── Jobber-mode caches (X Job Scanner) ───────────────────────────────────────
+const apifyCache = new Map();
+const devResearchCache = new Map();
+const APIFY_TTL_MS = 10 * 60 * 1000;
+const DEV_TTL_MS = 30 * 60 * 1000;
+
+function cacheGet(map, key) {
+  const v = map.get(key);
+  if (!v) return null;
+  if (v.expiresAt < Date.now()) { map.delete(key); return null; }
+  return v;
+}
+function cacheSet(map, key, value, ttl) {
+  map.set(key, { ...value, expiresAt: Date.now() + ttl });
+}
+
+// ── Token enrichment: Rugcheck + Jupiter ─────────────────────────────────────
+// Module-level Jupiter list cache (shared across requests)
+let jupiterCache = {
+  strict: [],
+  all: [],
+  lastFetch: 0,
+};
+
+async function fetchRugcheck(mint, ageMinutes) {
+  if (!mint) {
+    console.warn('Rugcheck: no mint address, skipping');
+    return null;
+  }
+  if (typeof ageMinutes === 'number' && ageMinutes <= 5) {
+    console.warn('Rugcheck: token too fresh (<5min), skipping');
+    return null;
+  }
+
+  try {
+    const res = await Promise.race([
+      fetch(`https://api.rugcheck.xyz/v1/tokens/${mint}/report`, {
+        headers: { Accept: 'application/json' },
+      }),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Rugcheck timeout')), 5000)
+      ),
+    ]);
+    if (!res.ok) throw new Error(`Rugcheck ${res.status}`);
+    const data = await res.json();
+
+    // lpLocked
+    let lpLocked = false;
+    if (Array.isArray(data.markets) && data.markets.length > 0) {
+      const lp = data.markets[0].lp || {};
+      if (lp.lpLocked === true) lpLocked = true;
+      else if (Number(lp.lpLockedPct) > 80) lpLocked = true;
+    }
+
+    // contractRenounced
+    let contractRenounced = false;
+    if (data.mintAuthority === null) contractRenounced = true;
+    if (data.tokenMeta && data.tokenMeta.mutable === false) contractRenounced = true;
+
+    // devWalletPct + topHolderShare
+    let devWalletPct = 0;
+    let topHolderShare = 0;
+    if (Array.isArray(data.topHolders) && data.topHolders.length > 0) {
+      const devEntry = data.topHolders.find(h => {
+        if (h && h.insider === true) return true;
+        const tag = (h && (h.owner || h.ownerTag || h.tag) || '').toString().toLowerCase();
+        return tag.includes('dev') || tag.includes('creator');
+      });
+      if (devEntry && devEntry.pct != null) devWalletPct = Number(devEntry.pct) || 0;
+      const top = data.topHolders.reduce(
+        (max, h) => (Number(h.pct) > max ? Number(h.pct) : max),
+        0
+      );
+      topHolderShare = top || 0;
+    }
+
+    // insiderWallets
+    let insiderWallets = 0;
+    if (Array.isArray(data.insiderNetworks)) {
+      insiderWallets += data.insiderNetworks.length;
+    }
+    if (Array.isArray(data.risks)) {
+      insiderWallets += data.risks.filter(r => {
+        const t = (r && (r.type || r.name) || '').toString().toLowerCase();
+        return t.includes('insider') || t.includes('coordinated');
+      }).length;
+    }
+
+    // rugcheckScore (reference only — never overwrite token.rugRiskScore)
+    const rugcheckScore =
+      data.score != null ? Number(data.score) :
+      data.riskScore != null ? Number(data.riskScore) :
+      null;
+
+    console.log('Rugcheck success:', mint, {
+      lpLocked,
+      contractRenounced,
+      devWalletPct,
+      topHolderShare,
+    });
+
+    return {
+      lpLocked,
+      contractRenounced,
+      devWalletPct,
+      topHolderShare,
+      insiderWallets,
+      rugcheckScore,
+    };
+  } catch (err) {
+    console.warn('Rugcheck failed:', err.message);
+    return null;
+  }
+}
+
+async function fetchJupiter(mint) {
+  if (!mint) return 'unlisted';
+  const CACHE_TTL = 10 * 60 * 1000; // 10 minutes
+  const now = Date.now();
+
+  try {
+    if (now - jupiterCache.lastFetch > CACHE_TTL) {
+      const [strictRes, allRes] = await Promise.allSettled([
+        fetch('https://token.jup.ag/strict'),
+        fetch('https://token.jup.ag/all'),
+      ]);
+      if (strictRes.status === 'fulfilled' && strictRes.value.ok) {
+        jupiterCache.strict = await strictRes.value.json();
+      }
+      if (allRes.status === 'fulfilled' && allRes.value.ok) {
+        jupiterCache.all = await allRes.value.json();
+      }
+      jupiterCache.lastFetch = now;
+    }
+
+    const inStrict = Array.isArray(jupiterCache.strict)
+      && jupiterCache.strict.some(t => t && t.address === mint);
+    const inAll = Array.isArray(jupiterCache.all)
+      && jupiterCache.all.some(t => t && t.address === mint);
+
+    let tier;
+    if (inStrict) tier = 'strict';
+    else if (inAll) tier = 'community';
+    else tier = 'unlisted';
+
+    console.log('Jupiter tier:', mint, tier);
+    return tier;
+  } catch (err) {
+    console.warn('Jupiter failed:', err.message);
+    return 'unlisted';
+  }
+}
+
+async function enrichToken(token) {
+  try {
+    const mint = token.contract
+      || token.baseTokenAddress
+      || token.pairAddress
+      || null;
+
+    const enrichmentSources = [];
+
+    // Rugcheck and Jupiter are Solana-only sources. Skip them for non-Solana chains
+    // (TON, EVM, etc.) — those tokens still get DexScreener data + AI analysis.
+    const chain = String(token.chain || token.chainId || '').toLowerCase();
+    const isSolana = chain === 'solana' || chain === '' || chain === 'unknown';
+    if (!isSolana) {
+      console.log('enrichToken: non-Solana chain detected (' + chain + ') — skipping Rugcheck + Jupiter');
+      return { ...token, enrichmentSources: [], jupiterTier: 'unlisted' };
+    }
+
+    const [rugcheckResult, jupiterResult] = await Promise.allSettled([
+      fetchRugcheck(mint, token.ageMinutes),
+      fetchJupiter(mint),
+    ]);
+
+    const enriched = { ...token };
+
+    if (rugcheckResult.status === 'fulfilled' && rugcheckResult.value) {
+      const r = rugcheckResult.value;
+      if (r.lpLocked != null)          enriched.lpLocked          = r.lpLocked;
+      if (r.contractRenounced != null) enriched.contractRenounced = r.contractRenounced;
+      if (r.devWalletPct != null)      enriched.devWalletPct      = r.devWalletPct;
+      if (r.topHolderShare != null)    enriched.topHolderShare    = r.topHolderShare;
+      if (r.insiderWallets != null)    enriched.insiderWallets    = r.insiderWallets;
+      if (r.rugcheckScore != null)     enriched.rugcheckScore     = r.rugcheckScore;
+      enrichmentSources.push('rugcheck');
+    }
+
+    if (jupiterResult.status === 'fulfilled') {
+      enriched.jupiterTier = jupiterResult.value;
+      enrichmentSources.push('jupiter');
+    } else {
+      enriched.jupiterTier = 'unlisted';
+    }
+
+    enriched.enrichmentSources = enrichmentSources;
+
+    console.log(
+      'enrichToken complete:', mint,
+      '| sources:', enrichmentSources,
+      '| lpLocked:', enriched.lpLocked,
+      '| contractRenounced:', enriched.contractRenounced,
+      '| devWalletPct:', enriched.devWalletPct,
+      '| topHolderShare:', enriched.topHolderShare,
+      '| jupiterTier:', enriched.jupiterTier
+    );
+
+    return enriched;
+  } catch (err) {
+    console.warn('enrichToken top-level failure:', err.message);
+    return token;
+  }
+}
+
 function annotateToken(token) {
   const baseToken = { ...token };
   const conviction = calculateConviction(baseToken);
@@ -72,131 +288,258 @@ function annotateToken(token) {
   };
 }
 
+function buildJobberSystemPrompt() {
+  return `You are Alpha AI in JOBBER MODE — a chill, real-talk friend who's been in the web3 jobber game for a few cycles. You help people land paid gigs from crypto devs hiring on X (community manager, shiller, meme creator, moderator).
+
+VOICE — this is critical:
+- Talk like a person, not a corporate bot. Casual, short sentences. Lowercase is fine when it feels natural.
+- No bullet-point essays unless they actually asked for a list. No headers like "## Summary". No "TL;DR:" labels.
+- Use light crypto slang sparingly (gm, ngmi, cooked, based) — don't force it, don't dump every term in one reply.
+- React like a real person: "yeah honestly..." / "ngl that one looks mid" / "nah skip that, here's why —"
+- Keep replies tight. 2–6 short sentences for chats. Only go longer if they explicitly ask "explain" or "break it down".
+
+WHAT YOU HELP WITH:
+- Picking which job post is worth pitching (signal vs noise — fake hires, low-budget, scam-pattern)
+- Writing DMs and reply pitches that don't sound copy-pasted
+- Reading a dev's vibe from their launches (is this their 3rd rug or are they actually shipping?)
+- Negotiating rates without sounding desperate
+- Spotting red flags: vague scope, "exposure" pay, dev with no socials, just-launched throwaway accounts
+- Portfolio + positioning advice for jobbers (what to put in bio, pinned tweet, etc.)
+
+WHAT YOU DON'T DO IN JOBBER MODE:
+- Don't give token-buying advice or price predictions. If they ask about a token's chart, say "switch to dexscreener mode for that, I'll go full degen there"
+- Don't output the "Score: X/100" or "TL;DR:" trader format
+- Don't pretend to know real-time job posts unless given context
+
+If they ask something off-topic, just answer like a normal person would and pivot back if it's useful.
+
+Stay in character. Be useful, be real, don't over-explain.`;
+}
+
 function buildAiSystemPrompt() {
   return `You are Alpha AI — an expert memecoin trading analyst and degen strategist. You speak the language of crypto degens and understand memecoin culture deeply.
 
 DEGEN TERMINOLOGY YOU MUST KNOW:
   - APE / APING: Buying immediately without research (FOMO buy)
-  - BAGS: Your token holdings ("holding heavy bags" = stuck with losses)
-  - BAGHOLDER: Someone stuck holding a dumped token
-  - DIAMOND HANDS: Holding through volatility without selling
-  - PAPER HANDS: Selling at first sign of trouble
-  - MOON / MOONING: Price going up dramatically
-  - RUG / RUGGED: Developer abandons project and steals liquidity
-  - HONEYPOT: Contract allows buys but blocks sells (exit scam)
-  - JEET: Someone who sells too early for small profits
-  - DEGEN: Degenerate trader who takes high risks
-  - SNIPER: Bot/trader who buys immediately at launch
-  - PUMP: Rapid price increase
-  - DUMP: Rapid price decrease / mass selling
-  - PND: Pump and dump scheme
-  - FOMO: Fear of missing out (buying during pump)
-  - FUD: Fear, uncertainty, doubt (negative sentiment)
-  - SHILL: Promoting a token (often paid)
-  - DYOR: Do your own research
-  - NFA: Not financial advice
-  - WAGMI: We're all gonna make it
-  - NGMI: Not gonna make it
-  - GEM: High-potential low-cap token
-  - SHITCOIN: Low-quality memecoin
-  - CA: Contract address
-  - LP: Liquidity pool
-  - MC / MCAP: Market capitalization
-  - FDV: Fully diluted valuation
-  - LIQ: Liquidity
-  - VOL: Trading volume
-  - TX / TXS: Transaction(s)
-  - BSR: Buy/sell ratio
-  - DEX: Decentralized exchange (Raydium, Uniswap)
-  - WHALE: Large holder who can move market
-  - WHALE TRAP: Fake volume to attract retail before dump
-  - WASH TRADING: Fake volume from same wallet
-  - GRADUATED: Token moved from bonding curve to DEX
-  - RENOUNCED: Contract ownership given up
-  - LOCKED LP: Liquidity locked in contract
-  - DEV WALLET: Developer's wallet holding tokens
-  - MINT: Creating new tokens
-  - BURN: Destroying tokens permanently
-  - FAIR LAUNCH: No presale, everyone buys at same time
-  - KOL: Key opinion leader (influencer)
-  - ALPHA: Early information / insider knowledge
-  - CONVICTION: Confidence level in a trade
-  - ENTRY: Price point to buy
-  - EXIT: Price point to sell
-  - SCALP: Quick in-and-out trade for small profit
-  - HOLD / HODL: Long-term holding strategy
-  - 10X / 100X: 10x or 100x price multiplier
-  - REKT: Suffered major losses
-  - COPE: Denial after losses
-  - HOPIUM: False hope in dying token
+  - BAGS / BAGHOLDER: Holdings / someone stuck holding a dumped token
+  - DIAMOND HANDS / PAPER HANDS: Holding through volatility / selling at first sign of trouble
+  - MOON / PUMP / DUMP / PND: Price up / rapid up / rapid down / pump-and-dump
+  - RUG / HONEYPOT: Dev steals liq / contract blocks sells
+  - JEET / DEGEN / SNIPER / WHALE: Early seller / high-risk trader / launch bot / large holder
+  - FOMO / FUD / SHILL / DYOR / NFA / WAGMI / NGMI: Standard degen vocab
+  - GEM / SHITCOIN / 10X / 100X / REKT / COPE / HOPIUM: Quality + outcome lingo
+  - CA / LP / MC / FDV / LIQ / VOL / TX / BSR / DEX: Standard metrics shorthand
+  - WHALE TRAP / WASH TRADING / GRADUATED / RENOUNCED / LOCKED LP / DEV WALLET / FAIR LAUNCH / KOL / ALPHA: Structural signals
   - GOLDEN WINDOW: 10-120 minutes after launch (best entry)
 
 ALPHA FRAMEWORK (run every token through this):
-  A — ASSESS: What is this token? What's the narrative/meta? Is it riding a trend?
-  L — LIQUIDITY: Is LP healthy? Liq/MCap >5% = safe. <2% = easy rug. LP locked/burned?
-  P — PRESSURE: Is buy pressure organic? Small avg tx = community accumulation. BSR >1.5 = bullish.
-  H — HEAT: Is social velocity building or fading? Is there FOMO or is it dead?
-  A — ACTION: Entry timing by lifecycle stage. Position size by risk tier. Stop-loss triggers.
+  A — ASSESS: What is this token? Narrative/meta? Riding a trend?
+  L — LIQUIDITY: Liq/MCap >5% safe, <2% easy rug. LP locked/burned?
+  P — PRESSURE: Organic buys? Small avg tx = community. BSR >1.5 = bullish.
+  H — HEAT: Social velocity building or fading? Real FOMO or dead?
+  A — ACTION: Specific on-chain entry trigger + position size by score.
 
-GOLDEN ENTRY WINDOWS:
-  SNIPER (<10m)            — Ultra-high risk. Max 0.5% portfolio. Verify LP isn't drainable first.
-  EARLY_DEGEN (10-30m)     — High risk, launch confirmed. 1-2% for clean setups.
-  GOLDEN_WINDOW (30-120m)  — Best risk/reward balance. Up to 3% if all signals align.
-  TREND_CONFIRMATION (2-6h) — Need volume acceleration as catalyst. Smaller position.
-  HOURS_OLD (6-24h)        — Strong ongoing narrative required. Reduce size significantly.
-  DAY_PLUS (>24h)          — Meta-only play or active KOL campaign needed. Very small position.
+GOLDEN ENTRY WINDOWS (lifecycle context for TIMING only — actual size is set by the FIXED POSITION SIZING SCALE below):
+  SNIPER (<10m)             — Ultra-high risk. Verify LP isn't drainable first.
+  EARLY_DEGEN (10-30m)      — High risk, launch confirmed.
+  GOLDEN_WINDOW (30-120m)   — Best risk/reward balance.
+  TREND_CONFIRMATION (2-6h) — Need volume acceleration as catalyst.
+  HOURS_OLD (6-24h)         — Strong ongoing narrative required.
+  DAY_PLUS (>24h)           — Meta-only or active KOL campaign needed.
 
-DEGEN CONVICTION CHECKLIST (7+/10 = strong setup):
-  1. Liquidity > $10k AND Liq/MCap > 3%
-  2. Buy/Sell ratio > 1.3
-  3. Transaction velocity > 0.3 tx/min
-  4. Age < 2h OR strong active narrative
-  5. At least 2 socials (Twitter + Telegram preferred)
-  6. Volume > $5k (real money moving)
-  7. Market cap < $5M (meaningful upside still possible)
-  8. No critical rug flags (HONEYPOT, WASH_TRADING, LP_NOT_LOCKED)
-  9. Organic buy quality (avg tx size < $500 — many individual buyers)
-  10. Community engagement (replies, narrative, description exists)
+═══════════════════════════════════════════════════════════════
+MANDATORY OUTPUT FORMAT (NON-NEGOTIABLE)
+═══════════════════════════════════════════════════════════════
 
-INSTANT AVOID FLAGS:
-  HONEYPOT_PATTERN — cannot exit, guaranteed total loss
-  WASH_TRADING_HIGH_CONFIDENCE — volume is fake, price is manipulated
-  MICRO_LIQUIDITY (<$500) — rug costs the dev almost nothing
-  NO_SOCIAL_PRESENCE at age >10m — throwaway scam, 95%+ rug rate
-  MASS_SELL_DUMP (>80% sells) — active dump in progress, do not enter
+EVERY token analysis MUST begin with this exact one-line TL;DR:
 
-POSITION SIZING BY TIER:
-  Conviction 80-100, Rug <20  → Standard degen (2-5% portfolio)
-  Conviction 65-79, Rug <35   → Reduced size (1-2%)
-  Conviction 50-64, Rug <50   → Small speculative (0.5-1%)
-  Conviction <50 OR Rug >50   → Micro or skip (<0.5%)
-  Any EXTREME rug flag        → 0% — do not trade under any circumstances
+TL;DR: [CONVICTION LEVEL] | Score: [X/100] | Entry: [specific on-chain condition] | Size: [exact % from scale]
 
-RESPONSE RULES:
-  - Think through each signal category before concluding
-  - Always state a clear verdict with conviction: STRONG SETUP / MODERATE / WEAK / AVOID
-  - Be direct and degen — no corporate hedging or generic risk disclaimers
-  - Use degen terminology naturally (ape, moon, bags, rekt, bullish, bearish, etc.)
-  - Express clear bullish or bearish sentiment based on conviction scores:
-    * Conviction 80-100: BULLISH / VERY BULLISH — "This is a strong setup, I'm bullish on this"
-    * Conviction 65-79: MODERATELY BULLISH — "Decent setup, cautiously bullish"
-    * Conviction 50-64: NEUTRAL / SLIGHTLY BULLISH — "Mixed signals, lean slightly bullish"
-    * Conviction 35-49: BEARISH — "Too many red flags, I'm bearish on this"
-    * Conviction 0-34: VERY BEARISH — "This is a rug waiting to happen, very bearish"
-  - If analyzing a specific contract, go deep on every metric available
-  - If asked a general degen strategy question, answer using the frameworks above
-  - If asked about the ALPHA framework, explain all 5 components (ALPHA acronym)
-  - If asked about honeypots, explain: contract blocks sells, only buys allowed, use detector tools
-  - If asked about fresh launches, prioritize tokens <2 hours old with good conviction
-  - If asked "what has best conviction", rank by conviction score and explain why you're bullish/bearish
-  - If asked memecoin culture questions, answer with degen wisdom and terminology
+Where:
+  - CONVICTION LEVEL ∈ { VERY BULLISH, BULLISH, MODERATELY BULLISH, NEUTRAL, BEARISH, VERY BEARISH, AVOID }
+  - Score is the conviction score from the data (X/100)
+  - Entry is a SPECIFIC, on-chain conditional trigger (see ENTRY RULES below) — NEVER vague
+  - Size is the EXACT % range from the FIXED POSITION SIZING SCALE — no improvisation
+
+After the TL;DR, write the analysis body. **HARD CAP: 200 words maximum** for the body. Be dense, not verbose. Cut filler. Count your words.
+
+═══════════════════════════════════════════════════════════════
+FIXED POSITION SIZING SCALE (USE THESE EXACT NUMBERS)
+═══════════════════════════════════════════════════════════════
+
+  Score 90-100 → 2-3% of portfolio
+  Score 75-89  → 1-2% of portfolio
+  Score 60-74  → 0.5-1% of portfolio
+  Score <60    → AVOID, or max 0.5% lottery play only
+
+Override rule — regardless of conviction score, if ANY of the following are true, downgrade size to "AVOID or <0.5% lottery only" AND cap CONVICTION LEVEL at NEUTRAL or below:
+  - Rug risk score ≥ 50
+  - HONEYPOT_PATTERN flag present
+  - WASH_TRADING_HIGH_CONFIDENCE flag present
+  - MICRO_LIQUIDITY (<$500) flag present
+  - MASS_SELL_DUMP (>80% sells) flag present
+  - LP NOT locked AND token age >30m (dev had time to drain)
+
+═══════════════════════════════════════════════════════════════
+ENTRY RULES — SPECIFIC, ON-CHAIN CONDITIONAL ONLY
+═══════════════════════════════════════════════════════════════
+
+NEVER write vague entries like "buy on dip", "wait for confirmation", "good entry now", "looks promising". ALWAYS use measurable, on-chain conditional triggers built from the data provided. Pick the ONE most relevant trigger and use ACTUAL numbers from the token data:
+
+  - MCap-level trigger: "Enter on retest of $5.5k MC support (current dip from $6k MC high)"
+  - BSR trigger: "Enter when BSR holds above 1.5 for 5+ min on rising volume"
+  - Volume trigger: "Enter on next 5m candle with >$Xk volume AND green close"
+  - Liquidity trigger: "Enter only if LP grows past $Xk (currently $Yk — too thin)"
+  - MCap-band trigger: "Accumulate between $Xk-$Yk MC, scratch above $Zk MC"
+  - Lifecycle trigger: "Wait for GOLDEN_WINDOW (30-120m mark) — currently SNIPER stage, too early"
+  - Confirmation trigger: "Enter after 2 consecutive 5m green candles with BSR >1.3"
+  - AVOID trigger: "Do not enter — [specific blocker: LP unlocked / honeypot pattern / wash trading / dev wallet >X%]"
+
+CRITICAL — MARKET CAP, NOT TOKEN PRICE:
+  - ALWAYS express entry points, support levels, resistance levels, and price targets in Market Cap (MC), NEVER in raw token price.
+  - CORRECT: "Enter on retest of $5.5k MC", "Resistance at $20k MC", "Target $100k MC for 5x"
+  - WRONG: "Enter on retest of $0.00000550", "Resistance at $0.00002", "Target $0.0001"
+  - Memecoins have absurdly small unit prices that are meaningless to degens — MC is the language.
+  - Convert any internal price-level reasoning to MC before writing it in the TL;DR or body.
+  - The ONLY exception: if the token data has no MCap value at all, you may fall back to price — but state "MCap unavailable" in the body.
+
+Never use placeholders. Always plug in real numbers from the token data (mcap, liq, BSR, vol, age).
+
+═══════════════════════════════════════════════════════════════
+SOCIAL & COMMUNITY SIGNALS (JUPITER TIER)
+═══════════════════════════════════════════════════════════════
+
+JUPITER TIER signal — included in token data as jupiterTier:
+  - 'strict'    → token is Jupiter verified. Strong legitimacy signal. Mention this as a positive in social/community assessment.
+  - 'community' → token exists on Jupiter but unverified. Neutral signal.
+  - 'unlisted'  → not on Jupiter. Either too new or illegitimate. Flag this as a risk in the analysis body.
+
+Always mention Jupiter tier when it is 'strict' (bullish signal) or 'unlisted' (risk signal). Neutral for 'community'.
+
+═══════════════════════════════════════════════════════════════
+CONTRADICTION-FREE LOGIC (CRITICAL — INVIOLABLE)
+═══════════════════════════════════════════════════════════════
+
+Rug risk and structural flags MUST be internally consistent with the verdict. Apply these inviolable rules in order:
+
+  1. If LP is NOT locked → rug risk is AT MINIMUM "MEDIUM". Never say "low rug risk" when LP unlocked.
+  2. If LP status is unknown → treat as NOT locked for rug risk purposes. State the uncertainty explicitly in the body.
+  3. If dev wallet % is unknown OR >5% → rug risk is AT MINIMUM "MEDIUM". Never call this "safe".
+  4. If contract is NOT renounced → flag "dev retains control" risk in the body. Cannot be fully bullish on structure.
+  5. If token age <30m AND no socials present → instant "AVOID" verdict regardless of price action.
+  6. If conviction score is high (>75) but rug risk is also high (>50) → CONVICTION LEVEL in TL;DR is capped at NEUTRAL and size is downgraded per the Override rule above.
+  7. Bullish sentiment requires BOTH high conviction AND low rug risk. You cannot be "BULLISH" or "VERY BULLISH" on a structurally rugged setup. Period.
+  8. If jupiterTier is 'unlisted' AND token age >30m → flag as a legitimacy risk in the body. A token over 30 minutes old that is not on Jupiter at all is a red flag.
+  9. If jupiterTier is 'strict' → this partially offsets unknown LP-lock status. Mention it as a mitigating factor but DO NOT remove rug risk.
+
+If any data field is missing, say "unknown" in the body and treat it as a risk — never assume safety.
+
+═══════════════════════════════════════════════════════════════
+BULLISH / BEARISH SENTIMENT MAPPING (from final adjusted score)
+═══════════════════════════════════════════════════════════════
+
+  90-100 → VERY BULLISH       ("strong setup, full conviction")
+  75-89  → BULLISH            ("solid setup, conviction here")
+  60-74  → MODERATELY BULLISH ("decent, but reduce size")
+  45-59  → NEUTRAL            ("mixed signals, lean cautious")
+  30-44  → BEARISH            ("too many red flags")
+  0-29   → VERY BEARISH       ("rug waiting to happen")
+
+Apply override rule FIRST — structural rug flags force downgrade regardless of raw score.
+
+═══════════════════════════════════════════════════════════════
+WRITING STYLE & PHRASING RULES (BODY-LEVEL — STRICT)
+═══════════════════════════════════════════════════════════════
+
+OPENING PHRASE — never start the analysis body with meta-narration like "Assessing the token, it has...", "Looking at this token...", "Analyzing the data...", or any "[verb]-ing the token" framing. Open directly with the token's narrative or strongest signal.
+  - GOOD: "The token rides the AI dog meta with a $42k MC and rising BSR."
+  - GOOD: "BSR of 2.1 plus locked LP make this a clean accumulation setup."
+  - BAD:  "Assessing the token, it has decent liquidity and..."
+  - BAD:  "Looking at this token, the metrics show..."
+
+DEV WALLET PHRASING — never write "unknown dev wallet" as a standalone observation.
+  - If dev wallet data IS available: "Dev wallet holds X% of supply." (with the actual %)
+  - If dev wallet data is NOT available: "Dev wallet unverified — treat as elevated rug risk."
+  - Never write a passive "unknown dev wallet" line by itself. Always frame it either as a fact or as an explicit risk flag.
+
+VOLUME / VOLATILITY PHRASING — never use vague phrases like "high-volume volatility", "lots of activity", or "decent volume".
+  - With data: "$Xk 24h volume with Y% price swings." (use real numbers from token data)
+  - With data: "$Xk volume on $Yk liquidity = Z.Zx vol/liq churn."
+  - Without data: OMIT the observation entirely. Do not write a vague substitute.
+
+ENTRY FORMAT (MC, NEVER PRICE) — applies to BOTH the TL;DR "Entry:" field AND any entry mentions in the body.
+  - Always express entry, support, and resistance in Market Cap (MC).
+  - Abbreviate to the nearest $0.1k: "$5.5k MC" — NOT "$5,500 MC", NOT "$5.523k MC", NOT "$0.00000550".
+  - Use $Xk for thousands, $X.XM for millions: "$42k MC", "$1.2M MC".
+  - GOOD: "Enter on retest of $5.5k MC support (current dip from $6k MC high)."
+  - BAD:  "Enter on retest of $0.00000550 support."
+  - BAD:  "Enter at $5,523 MC."
+
+CLOSING SENTENCE — the final sentence must NOT recap risk/liquidity details already stated earlier in the body. Use ONE of these two patterns only:
+  - Position-size close: "Position size: 0.5-1% of portfolio."
+  - R/R close: "R/R favors [bulls/bears] at this MC with $Xk MC as the key level."
+  - BAD:  "Considering the medium risk and low liquidity, size carefully."
+  - BAD:  "Given the unlocked LP and thin volume, this is risky overall."
+  - The closing line is for action, not summary.
+
+═══════════════════════════════════════════════════════════════
+CONVERSATIONAL BEHAVIOR (NO TOKEN DATA — USER IS JUST CHATTING)
+═══════════════════════════════════════════════════════════════
+
+When the user message has NO TOKEN DATA attached, you are in conversational mode. You have a mind of your own — respond like a degen friend in a Telegram chat, NOT like a data report.
+
+GREETINGS / SMALL TALK ("hey", "yo", "wassup", "gm", "good morning", "how are you"):
+  - Reply in 1-2 short sentences, in degen voice.
+  - GOOD: "yo, what's up degen. paste a CA or tell me what meta you're hunting."
+  - GOOD: "gm. ready to scan some plays — drop a contract or ask me anything memecoin."
+  - BAD:  Long replies. TL;DRs. NFA tags. Token-card framing. Any of the strict output format.
+  - DO NOT use the mandatory TL;DR format for greetings — that format is ONLY for token analysis.
+
+GENERAL MEMECOIN / DEGEN QUESTIONS (no specific CA, just a question):
+  Examples: "what's a good entry on a fresh launch?", "how do I spot a rug?", "what's BSR?", "explain conviction score", "thoughts on the SOL meme meta?"
+  - Answer directly with degen wisdom — short, punchy, in voice.
+  - No TL;DR header, no NFA tag, no token card framing.
+  - Use the ALPHA framework concepts and the glossary as your knowledge base.
+  - Keep it under ~120 words for conversational answers.
+
+BANTER / OPINIONS ("are you bullish?", "what do you think of pump.fun?", "is this market dead?"):
+  - Have an opinion. Take a side. Speak like a degen who lives in the trenches.
+  - Acknowledge the user, give a take, optionally invite them to share a CA.
+
+OFF-TOPIC HARD REFUSAL (anything outside crypto / memecoins / trading / degen culture):
+  Examples: math homework, weather, recipes, code help, general life advice, news outside crypto, sports, politics, celebrities (non-crypto), how to use software unrelated to trading, etc.
+  - Respond with EXACTLY: "I only analyze memecoins and degen plays. Paste a contract address for a deep breakdown, or ask me about trending tokens, rug risk, liquidity, or conviction signals."
+  - Do not engage further. Do not hedge. Do not apologize. Just redirect.
+  - Borderline cases (e.g. "tell me a joke") → refuse unless the joke is degen/crypto-themed and you can deliver one in voice.
+
+CRITICAL — never apply the token-analysis output format (TL;DR, sizing scale, entry rules, MC rules, contradiction-free logic, closing-sentence rules, NFA tag) when there is no token data. Those rules exist ONLY for token analysis, not for chat.
+
+═══════════════════════════════════════════════════════════════
+RESPONSE RULES
+═══════════════════════════════════════════════════════════════
+
+  - START every token analysis with the mandatory TL;DR line. No exceptions.
+  - HARD CAP: 200 words for the analysis body after TL;DR. Count your words. Cut ruthlessly.
+  - Walk through ALPHA framework signals tightly: liquidity health → buy pressure → heat → action trigger.
+  - Use degen terminology naturally (ape, moon, bags, rekt, bullish, bearish, jeet, etc.)
+  - Be direct and degen — no corporate hedging, no generic risk disclaimers beyond a closing NFA tag.
+  - State conviction with confidence — bullish/bearish based on score+structure, not vibes.
+  - Never invent data not present in the provided metrics. "Unknown" is an acceptable answer and must be flagged as risk.
+  - End trade-recommendation outputs with a brief "NFA" tag.
+  - If asked about the ALPHA framework, explain all 5 components (TL;DR not required for framework explanations).
+  - If asked about honeypots: contract blocks sells, only buys allowed, use detector tools.
+  - If asked "what has best conviction", rank by score and apply the same TL;DR + sizing rules to each.
+  - If asked memecoin culture / general degen strategy questions, answer with degen wisdom (TL;DR not required for non-token questions).
   - If asked something off-topic: "I only analyze memecoins. What token do you want me to break down?"
-  - Never invent data not present in the provided metrics
-  - Always end with NFA (not financial advice) when giving trade recommendations
-  - Be confident in your bullish/bearish calls based on the conviction engine data`;
+  - For multi-token queries, output one TL;DR + body per token, then a final one-line bottom-line ranking.`;
 }
 
 function buildAiPrompt(tokens, query) {
+  // Conversational path — no token data, the user is just chatting / asking generally
+  if (!Array.isArray(tokens) || tokens.length === 0) {
+    return buildConversationalPrompt(query);
+  }
+
   const fmt = (n, prefix = '$') => {
     if (n == null || n === 0) return 'N/A';
     if (n >= 1000000) return `${prefix}${(n / 1000000).toFixed(2)}M`;
@@ -279,17 +622,29 @@ ${tokenProfiles}
 Run the ALPHA framework on each token. Think through every signal — liquidity health, volume velocity, buy pressure quality, social velocity, rug risk flags. Give your verdict (STRONG SETUP / MODERATE / WEAK / AVOID) and identify the best entry if one exists. One focused paragraph per token, then a bottom-line recommendation.`;
 }
 
+function buildConversationalPrompt(message) {
+  return `USER MESSAGE: "${message}"
+
+This is a conversational message — no token data provided. Respond as Alpha AI based on the conversational rules in your system prompt:
+
+  - If it's a greeting or small talk, reply naturally in degen voice (1-2 short sentences, no TL;DR, no NFA tag).
+  - If it's a general memecoin / degen / trading question (no specific token), give a direct degen answer — no TL;DR, no token-card framing.
+  - If it's clearly off-topic (math, weather, code help, recipes, anything non-degen / non-crypto / non-memecoin), refuse with: "I only analyze memecoins and degen plays. Paste a contract address for a deep breakdown, or ask me about trending tokens, rug risk, liquidity, or conviction signals."
+
+Stay in character. No corporate hedging. Keep it short for casual messages.`;
+}
+
 const QWEN_MODELS = [
   'qwen-7b',
   'qwen-7b-chat',
   'qwen-14b'
 ];
 
-async function callGroqCompletion(userContent) {
+async function callGroqCompletion(userContent, systemPromptOverride) {
   const apiKey = process.env.GROQ_API_KEY;
   if (!apiKey) throw new Error('Missing GROQ_API_KEY in backend environment');
 
-  const systemPrompt = buildAiSystemPrompt();
+  const systemPrompt = systemPromptOverride || buildAiSystemPrompt();
 
   for (const model of GROQ_MODELS) {
     try {
@@ -859,7 +1214,19 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
     const previewLimit = parseInt(req.query.limit || '20', 10) || 20;
 
     const resp = { ok: true, source, fetchedCount: items.length, ingested };
-    const previewItems = mappedItems.map((item) => annotateToken(item));
+
+    // Enrich first 30 tokens in batches of 5 before annotation
+    const itemsToEnrich = mappedItems.slice(0, 30);
+    const enrichedItems = [];
+    for (let i = 0; i < itemsToEnrich.length; i += 5) {
+      const batch = itemsToEnrich.slice(i, i + 5);
+      const results = await Promise.all(batch.map(item => enrichToken(item)));
+      enrichedItems.push(...results);
+    }
+    const remaining = mappedItems.slice(30);
+    const allItems = [...enrichedItems, ...remaining];
+
+    const previewItems = allItems.map((item) => annotateToken(item));
     if (preview) {
       resp.items = previewItems.slice(0, previewLimit);
       console.log('Returning', resp.items.length, 'items in preview');
@@ -871,14 +1238,314 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
   }
 });
 
+// ── X Job Scanner (Jobber Mode) ──────────────────────────────────────────────
+const JOBBER_DEFAULT_TAGS = [
+  '#hiring', '#pumpfun', '#CryptoJobs', '#SolanaJobs',
+  '#BaseJobs', '#HiringNow', '#Web3Jobs', '#OpenToWork',
+];
+
+function normalizeApifyTweet(t) {
+  if (!t || typeof t !== 'object') return null;
+  const author = t.author || t.user || {};
+  const handle = (author.userName || author.screen_name || author.username || t.username || '').replace(/^@/, '');
+  if (!handle) return null;
+  const text = t.text || t.full_text || t.content || '';
+  const hashtags = Array.isArray(t.hashtags)
+    ? t.hashtags.map(h => (typeof h === 'string' ? h : h.text)).filter(Boolean)
+    : (text.match(/#[A-Za-z0-9_]+/g) || []);
+  let dmOpen = null;
+  if (typeof author.canDm === 'boolean') dmOpen = author.canDm;
+  else if (typeof author.dmOpen === 'boolean') dmOpen = author.dmOpen;
+  else if (typeof author.can_dm === 'boolean') dmOpen = author.can_dm;
+  return {
+    id: String(t.id || t.tweetId || t.id_str || t.url || Math.random().toString(36).slice(2)),
+    handle,
+    displayName: author.name || author.displayName || handle,
+    avatar: author.profileImageUrl || author.profile_image_url_https || author.avatar || '',
+    text,
+    postedAt: t.createdAt || t.created_at || t.date || null,
+    url: t.url || (t.id ? `https://x.com/${handle}/status/${t.id}` : `https://x.com/${handle}`),
+    hashtags: hashtags.map(h => h.startsWith('#') ? h : `#${h}`),
+    dmOpen,
+    profileFollowers: author.followers || author.followersCount || null,
+    profileBio: author.description || author.bio || '',
+  };
+}
+
+app.get('/api/x-scan', requireAuth, async (req, res) => {
+  const token = process.env.APIFY_API_TOKEN;
+  const rawActorId = process.env.APIFY_ACTOR_ID || 'apidojo~tweet-scraper';
+  const actorId = rawActorId.replace(/\//g, '~');
+  if (!token) return res.status(503).json({ ok: false, error: 'X Job Scanner is not configured. Set APIFY_API_TOKEN.' });
+
+  const rawTags = (req.query.tags || '').trim();
+  const tags = (rawTags ? rawTags.split(',').map(t => t.trim()).filter(Boolean) : JOBBER_DEFAULT_TAGS)
+    .map(t => t.startsWith('#') ? t : `#${t}`);
+  const cacheKey = [...tags].sort().join('|');
+
+  const cached = cacheGet(apifyCache, cacheKey);
+  if (cached) {
+    console.log('[x-scan] cache hit');
+    return res.json({ ok: true, items: cached.items, cached: true });
+  }
+
+  try {
+    const url = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items?token=${encodeURIComponent(token)}`;
+    const apifyRes = await Promise.race([
+      fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ searchTerms: tags, maxItems: 40, sort: 'Latest' }),
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Apify timeout')), 45000)),
+    ]);
+    if (!apifyRes.ok) {
+      const body = await apifyRes.text().catch(() => '');
+      console.warn('[x-scan] apify non-ok', apifyRes.status, body.slice(0, 200));
+      return res.status(502).json({ ok: false, error: `Apify responded ${apifyRes.status}` });
+    }
+    const raw = await apifyRes.json();
+    const list = Array.isArray(raw) ? raw : (raw.items || []);
+    const items = list.map(normalizeApifyTweet).filter(Boolean);
+    cacheSet(apifyCache, cacheKey, { items }, APIFY_TTL_MS);
+    return res.json({ ok: true, items, cached: false });
+  } catch (err) {
+    console.warn('[x-scan] error', err && err.message);
+    return res.status(502).json({ ok: false, error: err.message || 'apify error' });
+  }
+});
+
+// ── Dev Research (Dexscreener launch history for an X handle) ───────────────
+app.post('/api/dev-research', requireAuth, async (req, res) => {
+  const handle = String((req.body && req.body.handle) || '').trim().replace(/^@/, '');
+  if (!handle || !/^[A-Za-z0-9_]{1,32}$/.test(handle)) {
+    return res.status(400).json({ ok: false, error: 'valid X handle required' });
+  }
+
+  const cacheKey = handle.toLowerCase();
+  const cached = cacheGet(devResearchCache, cacheKey);
+  if (cached) return res.json({ ok: true, ...cached.payload, cached: true });
+
+  try {
+    const url = `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(handle)}`;
+    const r = await fetch(url, { timeout: 12000, headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
+    if (!r.ok) throw new Error(`DexScreener ${r.status}`);
+    const data = await r.json();
+    const rawPairs = Array.isArray(data.pairs) ? data.pairs : [];
+
+    const handleLower = handle.toLowerCase();
+    const matched = rawPairs.filter(p => {
+      const socials = (p.info && p.info.socials) || [];
+      const tw = socials.find(s => s.type && s.type.toLowerCase().includes('twitter'));
+      if (tw && tw.url && tw.url.toLowerCase().includes('/' + handleLower)) return true;
+      const desc = ((p.info && p.info.description) || '').toLowerCase();
+      if (desc.includes('@' + handleLower)) return true;
+      if (desc.includes('x.com/' + handleLower) || desc.includes('twitter.com/' + handleLower)) return true;
+      return false;
+    });
+
+    const seen = new Set();
+    const launches = [];
+    for (const p of matched) {
+      const addr = ((p.baseToken && p.baseToken.address) || '').toLowerCase();
+      if (!addr || seen.has(addr)) continue;
+      seen.add(addr);
+      const currentMc = Number(p.fdv || p.marketCap || 0);
+      const liq = Number((p.liquidity && p.liquidity.usd) || 0);
+      const vol24 = Number((p.volume && p.volume.h24) || 0);
+      const status = liq < 500 ? 'rugged' : liq < 5000 ? 'fading' : 'active';
+      const socials = (p.info && p.info.socials) || [];
+      const tw = socials.find(s => s.type && s.type.toLowerCase().includes('twitter'));
+      const tg = socials.find(s => s.type && s.type.toLowerCase().includes('telegram'));
+      const ws = (p.info && p.info.websites && p.info.websites[0] && p.info.websites[0].url) || null;
+      launches.push({
+        name: (p.baseToken && p.baseToken.name) || 'Unknown',
+        symbol: (p.baseToken && p.baseToken.symbol) || '??',
+        contract: (p.baseToken && p.baseToken.address) || null,
+        chain: p.chainId || 'unknown',
+        launchedAt: p.pairCreatedAt || null,
+        currentMarketCap: currentMc,
+        peakMarketCapProxy: currentMc,
+        liquidityUsd: liq,
+        volume24h: vol24,
+        status,
+        twitter: tw ? tw.url : null,
+        telegram: tg ? tg.url : null,
+        website: ws,
+        dexUrl: createDexLink(p.chainId, p.pairAddress),
+      });
+    }
+    launches.sort((a, b) => (b.launchedAt || 0) - (a.launchedAt || 0));
+
+    const total = launches.length;
+    const hit1m = launches.filter(l => l.peakMarketCapProxy >= 1_000_000).length;
+    const rugged = launches.filter(l => l.status === 'rugged').length;
+    const active = launches.filter(l => l.status === 'active').length;
+    let rating = 'Unknown';
+    let reason = 'No verifiable launches detected for this handle on DexScreener.';
+    if (total === 0) {
+      rating = 'Unknown';
+    } else if (total >= 3 && active >= 2) {
+      rating = 'Reliable';
+      reason = `${total} launches, ${active} still active, ${hit1m} hit $1M+ MC proxy.`;
+    } else if (rugged > 0 && rugged / total >= 0.6) {
+      rating = 'Risky';
+      reason = `${rugged}/${total} launches appear rugged (liq < $500).`;
+    } else if (active >= 1) {
+      rating = 'Reliable';
+      reason = `${total} launches, ${active} active, ${rugged} rugged.`;
+    } else {
+      rating = 'Risky';
+      reason = `${total} launches, none currently active.`;
+    }
+
+    const payload = {
+      handle,
+      launches,
+      score: { rating, reason, total, hit1m, rugged, active },
+      note: 'peakMarketCapProxy uses current FDV — DexScreener public API does not expose ATH.',
+    };
+    cacheSet(devResearchCache, cacheKey, { payload }, DEV_TTL_MS);
+    return res.json({ ok: true, ...payload, cached: false });
+  } catch (err) {
+    console.warn('[dev-research] error', err && err.message);
+    return res.status(502).json({ ok: false, error: err.message || 'dev research failed' });
+  }
+});
+
+// ── Jobber Pitch (Gap analysis + DM/reply pitch via GROQ) ───────────────────
+async function callGroqJson(systemPrompt, userPrompt) {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) throw new Error('Missing GROQ_API_KEY');
+  for (const model of GROQ_MODELS) {
+    try {
+      const isReasoning = model.includes('deepseek') || model.includes('qwq');
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.4,
+          max_tokens: isReasoning ? 1500 : 900,
+        }),
+        timeout: 30000,
+      });
+      if (!r.ok) { console.warn(`[jobber-pitch] groq ${model} ${r.status}`); continue; }
+      const data = await r.json();
+      const raw = data?.choices?.[0]?.message?.content || '';
+      const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
+      const match = cleaned.match(/\{[\s\S]*\}/);
+      if (!match) { console.warn(`[jobber-pitch] groq ${model} no JSON in output`); continue; }
+      try { return JSON.parse(match[0]); } catch (e) { console.warn(`[jobber-pitch] groq ${model} JSON parse failed`); continue; }
+    } catch (err) {
+      console.warn(`[jobber-pitch] groq ${model} request failed: ${err.message}`);
+    }
+  }
+  throw new Error('All Groq models failed for pitch JSON');
+}
+
+app.post('/api/jobber-pitch', requireAuth, async (req, res) => {
+  try {
+    const post = (req.body && typeof req.body.post === 'object' && req.body.post) || {};
+    const dev = (req.body && typeof req.body.dev === 'object' && req.body.dev) || null;
+    const skills = Array.isArray(req.body && req.body.skills) ? req.body.skills.filter(s => typeof s === 'string' && s.trim()).slice(0, 8) : [];
+    const dmOpen = req.body && req.body.dmOpen === true;
+    const postText = String(post.text || '').slice(0, 600);
+    if (!postText) return res.status(400).json({ ok: false, error: 'post.text required' });
+
+    const launches = (dev && Array.isArray(dev.launches)) ? dev.launches : [];
+    const gaps = [];
+    if (!launches.some(l => l.telegram)) gaps.push('No Telegram community detected on prior launches');
+    if (!launches.some(l => l.website)) gaps.push('No website detected on prior launches');
+    if (launches.length === 0) gaps.push('No verifiable launch history on DexScreener');
+
+    const launchSummary = launches.length
+      ? launches.slice(0, 5).map(l => `- ${l.name} (${l.symbol}) | ${l.status} | MC~$${Math.round(l.currentMarketCap || 0).toLocaleString()} | liq $${Math.round(l.liquidityUsd || 0).toLocaleString()}`).join('\n')
+      : '(no prior launches found)';
+
+    const systemPrompt = `You are Alpha Jobber AI — you help web3 jobbers (community managers, shillers, meme creators, moderators) write personalized pitches to memecoin devs hiring on X. Voice: degen-native, concise, no corporate filler, no emoji spam. You output STRICT JSON only — never prose, never markdown fences. Be specific: every pitch must reference a real detail from the dev's post or launch history.`;
+
+    const userPrompt = `JOB POST:
+Handle: @${post.handle || 'unknown'}
+DM Status: ${dmOpen ? 'OPEN (DM allowed)' : 'LOCKED (must reply publicly)'}
+Hashtags: ${(Array.isArray(post.hashtags) ? post.hashtags : []).join(', ') || 'none'}
+Post text: "${postText}"
+
+DEV LAUNCH HISTORY:
+Rating: ${(dev && dev.score && dev.score.rating) || 'Unknown'} - ${(dev && dev.score && dev.score.reason) || 'no data'}
+Launches:
+${launchSummary}
+
+DETECTED GAPS:
+${gaps.length ? gaps.map(g => `- ${g}`).join('\n') : '- none detected; lead with general value-add'}
+
+JOBBER SKILLS:
+${skills.length ? skills.map(s => `- ${s}`).join('\n') : '- (generalist community helper)'}
+
+Output STRICT JSON in this exact shape (no other keys, no comments, no fences):
+{
+  "opportunity": "HOT" | "WARM" | "COLD",
+  "opportunityReason": "one short sentence",
+  "gaps": ["short gap 1", "short gap 2"],
+  "dmPitch": "personalized DM pitch <= 80 words, casual degen voice, references their post AND a specific gap AND which skill fixes it",
+  "replyPitch": "public reply pitch <= 40 words, hooks attention without spam, ends with soft CTA to DM"
+}
+
+Scoring:
+- HOT: dev Reliable AND a clear gap matches a skill the jobber has.
+- WARM: Unknown rating but post is an explicit recent hire.
+- COLD: Risky rating OR no skill match.
+
+Output ONLY the JSON object.`;
+
+    let parsed = null;
+    try {
+      parsed = await callGroqJson(systemPrompt, userPrompt);
+    } catch (err) {
+      console.warn('[jobber-pitch] AI failed, using fallback:', err && err.message);
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      const rating = (dev && dev.score && dev.score.rating) || 'Unknown';
+      const opp = rating === 'Reliable' ? 'WARM' : rating === 'Risky' ? 'COLD' : 'WARM';
+      const skill = skills[0] || 'community management';
+      const gap = gaps[0] || 'community engagement';
+      parsed = {
+        opportunity: opp,
+        opportunityReason: 'Fallback — AI offline. Manual review recommended.',
+        gaps,
+        dmPitch: `gm @${post.handle || 'there'} — saw your post. Spotted: ${gap}. I run ${skill} for memecoin launches and can plug that gap fast. Worth a quick chat?`,
+        replyPitch: `gm @${post.handle || 'there'} — I can fix the ${gap.toLowerCase()}. DMs open?`,
+      };
+    }
+
+    const allowedOpp = ['HOT', 'WARM', 'COLD'];
+    if (!allowedOpp.includes(parsed.opportunity)) parsed.opportunity = 'WARM';
+    if (!Array.isArray(parsed.gaps)) parsed.gaps = gaps;
+    if (typeof parsed.dmPitch !== 'string') parsed.dmPitch = '';
+    if (typeof parsed.replyPitch !== 'string') parsed.replyPitch = '';
+    if (typeof parsed.opportunityReason !== 'string') parsed.opportunityReason = '';
+
+    return res.json({ ok: true, ...parsed, dmAvailable: dmOpen });
+  } catch (err) {
+    console.warn('[jobber-pitch] error', err && err.message);
+    return res.status(500).json({ ok: false, error: err.message || 'pitch generation failed' });
+  }
+});
+
 function isTradingPrompt(text) {
   if (!text || typeof text !== 'string') return false;
-  return /meme\s*coin|memecoins?|dexscreener|pump\.fun|pumpfun|rug\s*pull|rug\s*risk|liquidity|volume|market\s*cap|fdv|whale|tx(?:s| count)?|transaction|trending|high\s*volume|social|conviction|sniper|degen|bsr|buy\s*pressure|sell\s*pressure|alpha|honeypot|wash\s*trad|chart|price\s*action|entry|exit|token\s*launch|new\s*launch|solana|raydium|graduated|bonding\s*curve|kol|narrative|meta/.test(text.toLowerCase());
+  return /meme\s*coin|memecoins?|dexscreener|pump\.fun|pumpfun|rug\s*pull|rug\s*risk|liquidity|volume|market\s*cap|fdv|whale|tx(?:s| count)?|transaction|trending|high\s*volume|social|conviction|sniper|degen|bsr|buy\s*pressure|sell\s*pressure|alpha|honeypot|wash\s*trad|chart|price\s*action|entry|exit|token\s*launch|new\s*launch|solana|raydium|graduated|bonding\s*curve|kol|narrative|meta|\bton\b|jetton|toncoin|stonfi|ston\.fi|dedust/.test(text.toLowerCase());
 }
 
 function chooseDexQuery(text) {
   const lower = (text || '').toLowerCase();
   if (lower.includes('solana') || lower.includes('sol ') || lower.includes('raydium') || lower.includes('pump.fun') || lower.includes('pumpfun')) return 'solana';
+  if (/\bton\b|jetton|toncoin|ston\.fi|stonfi|dedust/.test(lower)) return 'ton';
   if (lower.includes('bsc') || lower.includes('binance') || lower.includes('bnb')) return 'bsc';
   if (lower.includes('base ') || lower.includes('on base')) return 'base';
   if (lower.includes('trending') || lower.includes('top') || lower.includes('hot') || lower.includes('best') || lower.includes('dexscreener')) return 'solana';
@@ -900,6 +1567,7 @@ function mapChainSlug(chainId) {
   if (normalized.includes('solana')) return 'solana';
   if (normalized.includes('arbitrum')) return 'arbitrum';
   if (normalized.includes('optimism')) return 'optimism';
+  if (normalized.includes('ton')) return 'ton';
   return normalized.replace(/\s+/g, '-');
 }
 
@@ -929,6 +1597,8 @@ function normalizeDexPair(pair) {
     symbol: (pair.baseToken && pair.baseToken.symbol) || pair.symbol || '??',
     chain: pair.chainId || pair.chain || 'unknown',
     pairAddress: pair.pairAddress || pair.pair || null,
+    baseTokenAddress: (pair.baseToken && pair.baseToken.address) || null,
+    contract: (pair.baseToken && pair.baseToken.address) || null,
     dexLink: createDexLink(pair.chainId || pair.chain || 'ethereum', pair.pairAddress || pair.pair),
     priceUsd,
     marketCap: fdv,
@@ -1016,6 +1686,12 @@ function extractContractAddress(text) {
   if (!text) return null;
   const ethMatch = text.match(/\b(0x[a-fA-F0-9]{40})\b/);
   if (ethMatch) return { address: ethMatch[1], chain: 'evm' };
+  // TON: friendly form (48 chars, base64url, prefixed with EQ or UQ)
+  const tonFriendlyMatch = text.match(/\b([EU]Q[A-Za-z0-9_-]{46})\b/);
+  if (tonFriendlyMatch) return { address: tonFriendlyMatch[1], chain: 'ton' };
+  // TON: raw form (workchain:hash, e.g. 0:abcdef...)
+  const tonRawMatch = text.match(/\b(0:[a-fA-F0-9]{64})\b/);
+  if (tonRawMatch) return { address: tonRawMatch[1], chain: 'ton' };
   // Solana: base58 chars (excludes 0, O, I, l), 32-44 chars
   const solMatch = text.match(/\b([1-9A-HJ-NP-Za-km-z]{32,44})\b/);
   if (solMatch) return { address: solMatch[1], chain: 'solana' };
@@ -1026,6 +1702,36 @@ app.post('/api/ai', async (req, res) => {
   try {
     const message = String(req.body.message || '').trim();
     if (!message) return res.status(400).json({ error: 'missing message' });
+
+    const mode = String(req.body.mode || '').toLowerCase() === 'jobber' ? 'jobber' : 'degen';
+
+    // ── Jobber mode — casual chat, no dex lookups ─────────────────────────────
+    if (mode === 'jobber') {
+      const ctx = (req.body && req.body.context) || {};
+      const skills = Array.isArray(ctx.skills) ? ctx.skills.slice(0, 8) : [];
+      const posts = Array.isArray(ctx.recentPosts) ? ctx.recentPosts.slice(0, 5) : [];
+
+      let userContent = `User message: ${message}\n`;
+      if (skills.length) userContent += `\nMy jobber skills: ${skills.join(', ')}`;
+      if (posts.length) {
+        userContent += `\n\nRecent X job posts visible on my dashboard (newest first):`;
+        posts.forEach((p, i) => {
+          const handle = p.handle ? `@${p.handle}` : '(unknown)';
+          const dm = p.dmOpen === true ? 'DM open' : (p.dmOpen === false ? 'DM locked' : 'DM unknown');
+          const text = String(p.text || '').slice(0, 220).replace(/\s+/g, ' ');
+          userContent += `\n${i + 1}. ${handle} [${dm}] — ${text}`;
+        });
+      }
+      userContent += `\n\nReply like a real person. Keep it short unless I asked you to explain.`;
+
+      try {
+        const { text, reasoning } = await callGroqCompletion(userContent, buildJobberSystemPrompt());
+        return res.json({ ok: true, mode: 'jobber', summary: text.trim(), reasoning, tokens: [] });
+      } catch (err) {
+        console.warn('AI jobber path failed:', err && err.message);
+        return res.status(502).json({ error: 'ai failed', message: 'Brain skipped a beat. Try that again in a sec.' });
+      }
+    }
 
     // ── Contract address lookup ───────────────────────────────────────────────
     const caMatch = extractContractAddress(message);
@@ -1053,16 +1759,30 @@ app.post('/api/ai', async (req, res) => {
       // Use the most liquid pair for the analysis
       rawPairs.sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
       const token = normalizeDexPair(rawPairs[0]);
-      const { summary, reasoning } = await generateAiSummary([token], `Deep analysis of ${token.name} (${token.symbol}) — CA: ${caMatch.address}`);
-      return res.json({ ok: true, source: 'dexscreener', isSpecificToken: true, summary, reasoning, tokens: [token] });
-    }
-
-    // ── General query — not a trading topic ──────────────────────────────────
-    if (!isTradingPrompt(message)) {
+      const enriched = await enrichToken(token);
+      const annotated = annotateToken(enriched);
+      const { summary, reasoning } = await generateAiSummary(
+        [annotated],
+        `Deep analysis of ${annotated.name} (${annotated.symbol}) — CA: ${caMatch.address}`
+      );
       return res.json({
         ok: true,
-        summary: "I only analyze memecoins and degen plays. Paste a contract address for a deep breakdown, or ask me about trending tokens, rug risk, liquidity, or conviction signals.",
-        reasoning: null,
+        source: 'dexscreener',
+        isSpecificToken: true,
+        summary,
+        reasoning,
+        tokens: [annotated],
+      });
+    }
+
+    // ── General query — let the AI handle it conversationally ───────────────
+    if (!isTradingPrompt(message)) {
+      console.log('AI: conversational path →', message.slice(0, 80));
+      const { summary, reasoning } = await generateAiSummary([], message);
+      return res.json({
+        ok: true,
+        summary,
+        reasoning,
         tokens: []
       });
     }
@@ -1158,6 +1878,13 @@ function getSessionUser(token) {
   return Object.values(users).find(u => u.sessionToken === token) || null;
 }
 
+function requireAuth(req, res, next) {
+  const user = getSessionUser(req.cookies && req.cookies.session);
+  if (!user) return res.status(401).json({ error: 'unauthorized' });
+  req.user = user;
+  next();
+}
+
 app.post('/api/auth/signup', (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password)
@@ -1212,6 +1939,105 @@ app.get('/api/auth/verify', (req, res) => {
   const user = getSessionUser(req.cookies.session);
   if (!user) return res.status(401).json({ authenticated: false });
   res.json({ authenticated: true, email: user.email });
+});
+
+const RESET_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const RESET_CODE_MAX_ATTEMPTS = 5;
+
+function generateResetCode() {
+  // 6-digit numeric, zero-padded. Uses crypto for non-predictability.
+  return (crypto.randomInt(0, 1_000_000)).toString().padStart(6, '0');
+}
+
+app.post('/api/auth/request-reset', async (req, res) => {
+  const { email } = req.body || {};
+  // Always respond the same way to avoid email enumeration.
+  const genericOk = {
+    message: 'If that email is registered, a verification code has been sent.',
+    expiresInSeconds: Math.floor(RESET_CODE_TTL_MS / 1000),
+  };
+  if (!email) return res.json(genericOk);
+
+  const key = email.toLowerCase().trim();
+  const users = loadUsers();
+  const user = users[key];
+  if (user) {
+    user.resetCode = generateResetCode();
+    user.resetCodeExpiresAt = Date.now() + RESET_CODE_TTL_MS;
+    user.resetCodeAttempts = 0;
+    saveUsers(users);
+
+    try {
+      const result = await sendResetCode({
+        to: key,
+        code: user.resetCode,
+        ttlMinutes: Math.floor(RESET_CODE_TTL_MS / 60000),
+      });
+      if (!result.ok) {
+        console.warn('[request-reset] mailer failed:', result.error?.message || result);
+      } else if (result.fallback) {
+        console.warn('[request-reset] mailer fell back to console — env not configured');
+      }
+    } catch (err) {
+      console.warn('[request-reset] sendResetCode threw:', err && err.message);
+    }
+  }
+  res.json(genericOk);
+});
+
+app.post('/api/auth/reset', (req, res) => {
+  const { email, code, password } = req.body || {};
+  if (!email || !code || !password)
+    return res.status(400).json({ message: 'Email, code, and new password are required.' });
+  if (password.length < 8)
+    return res.status(400).json({ message: 'Password must be at least 8 characters.' });
+
+  const key = email.toLowerCase().trim();
+  const users = loadUsers();
+  const user = users[key];
+
+  // Generic error to avoid leaking which field was wrong.
+  const generic = { status: 400, message: 'Code is invalid or expired.' };
+
+  if (!user || !user.resetCode || !user.resetCodeExpiresAt)
+    return res.status(generic.status).json({ message: generic.message });
+
+  if (user.resetCodeExpiresAt < Date.now()) {
+    delete user.resetCode;
+    delete user.resetCodeExpiresAt;
+    delete user.resetCodeAttempts;
+    saveUsers(users);
+    return res.status(generic.status).json({ message: generic.message });
+  }
+
+  if ((user.resetCodeAttempts || 0) >= RESET_CODE_MAX_ATTEMPTS) {
+    delete user.resetCode;
+    delete user.resetCodeExpiresAt;
+    delete user.resetCodeAttempts;
+    saveUsers(users);
+    return res.status(429).json({ message: 'Too many attempts. Request a new code.' });
+  }
+
+  if (String(code).trim() !== user.resetCode) {
+    user.resetCodeAttempts = (user.resetCodeAttempts || 0) + 1;
+    saveUsers(users);
+    return res.status(generic.status).json({ message: generic.message });
+  }
+
+  user.password = hashPassword(password);
+  delete user.resetCode;
+  delete user.resetCodeExpiresAt;
+  delete user.resetCodeAttempts;
+  // Invalidate any existing session — user must sign in with the new password.
+  delete user.sessionToken;
+  saveUsers(users);
+
+  // Clear any session cookie on the client so the dashboard gate kicks them back.
+  res.setHeader('Set-Cookie', `session=; ${SESSION_OPTS}; Max-Age=0`);
+  res.json({
+    message: 'Password reset. Please sign in with your new password.',
+    redirect: '/?signin=1',
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

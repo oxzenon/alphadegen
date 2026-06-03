@@ -1,6 +1,36 @@
-training/
-data/
+# Heavy/runtime data — never deploy
 storage/
-*.bat
-*.bak
+backend/backend/storage/
+data/
+training/
+
+# Dead/unused entry points
+start-backend.js
+api-server/
+setup-pumpfun.bat
+
+# Backend test + scratch scripts (kept locally, not deployed)
+backend/backend/test-mail.js
+backend/backend/test_api.js
+backend/backend/test_dex_detailed.js
+backend/backend/test_dex_fetch.js
+backend/backend/test_pumpfun.js
+backend/backend/test-engines.js
+backend/backend/tmp_fetch_pump.js
+backend/backend/tmp_ingest_pump.js
+
+# Editor / OS / docs / misc
+.vscode/
+.idea/
+.claude/
 docs/
+*.bak
+*.tmp
+*.bat
+*.md
+README.md
+
+# Build / cache
+.cache/
+dist/
+build/

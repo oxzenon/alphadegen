@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Reset password — AlphaDegens</title>
+  <link rel="icon" type="image/png" href="/img/alpha-icon.png">
+  <link rel="stylesheet" type="text/css" href="/landing/style.css">
+</head>
+<body>
+  <main class="reset-wrap">
+    <div class="auth-modal" style="position:static;transform:none;">
+      <div class="auth-modal-header">
+        <h2>Verify your code</h2>
+        <p id="resetSub">Enter the 6-digit code we sent to your email along with your new password.</p>
+      </div>
+      <div class="auth-status" id="resetStatus" aria-live="polite"></div>
+
+      <div class="auth-panels">
+        <div class="auth-panel active">
+          <label>
+            Email address
+            <input type="email" id="resetEmail" placeholder="you@example.com" autocomplete="email">
+          </label>
+          <label>
+            Verification code
+            <input type="text" id="resetCode" inputmode="numeric" pattern="[0-9]*" maxlength="6"
+                   placeholder="123456" autocomplete="one-time-code" class="reset-code-input">
+          </label>
+          <div class="reset-countdown" id="resetCountdown" hidden>
+            Code expires in <span id="resetCountdownText">10:00</span>
+          </div>
+          <label>
+            New password
+            <input type="password" id="resetPassword" placeholder="At least 8 characters" autocomplete="new-password">
+          </label>
+          <button class="auth-submit" id="resetSubmit">Reset password</button>
+          <a href="#" class="auth-forgot" id="resendCode">Resend code</a>
+          <a href="/" class="auth-forgot" style="margin-left: 1rem;">Back to sign in</a>
+        </div>
+      </div>
+    </div>
+  </main>
+  <style>
+    .reset-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2rem 1rem;
+      background: var(--bg-main, #03070d);
+    }
+    .reset-wrap .auth-modal { width: 100%; max-width: 440px; }
+    .reset-code-input {
+      letter-spacing: 0.6rem;
+      font-size: 1.4rem;
+      text-align: center;
+      font-weight: 700;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    }
+    .reset-countdown {
+      margin: -0.25rem 0 0.65rem;
+      font-size: 0.82rem;
+      color: var(--text-secondary, #6b8f72);
+      text-align: center;
+      letter-spacing: 0.02em;
+    }
+    .reset-countdown.expired { color: #ff5252; }
+    .reset-countdown.expired::before { content: "⚠ "; }
+    .auth-submit:disabled {
+      opacity: 0.7;
+      cursor: not-allowed;
+    }
+    .auth-submit.loading {
+      position: relative;
+    }
+    .auth-submit.loading::before {
+      content: "";
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      margin-right: 8px;
+      border: 2px solid rgba(255,255,255,0.25);
+      border-top-color: #ffffff;
+      border-radius: 50%;
+      vertical-align: -3px;
+      animation: reset-spin 0.7s linear infinite;
+    }
+    @keyframes reset-spin { to { transform: rotate(360deg); } }
+  </style>
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const emailEl = document.getElementById('resetEmail');
+      const codeEl = document.getElementById('resetCode');
+      const passwordEl = document.getElementById('resetPassword');
+      const statusEl = document.getElementById('resetStatus');
+      const submitEl = document.getElementById('resetSubmit');
+      const resendEl = document.getElementById('resendCode');
+      const countdownWrap = document.getElementById('resetCountdown');
+      const countdownText = document.getElementById('resetCountdownText');
+
+      const prefEmail = params.get('email');
+      if (prefEmail) emailEl.value = prefEmail;
+
+      function setStatus(msg, ok) {
+        statusEl.textContent = msg;
+        statusEl.className = msg ? (ok ? 'auth-status success' : 'auth-status error') : 'auth-status';
+      }
+
+      // Digits-only enforcement on code input
+      codeEl.addEventListener('input', () => {
+        codeEl.value = codeEl.value.replace(/\D/g, '').slice(0, 6);
+      });
+
+      // ── Countdown ──────────────────────────────────────────────────
+      let countdownTimer = null;
+      function startCountdown(seconds) {
+        clearInterval(countdownTimer);
+        countdownWrap.hidden = false;
+        countdownWrap.classList.remove('expired');
+        let remaining = seconds;
+        function tick() {
+          if (remaining <= 0) {
+            clearInterval(countdownTimer);
+            countdownText.textContent = '0:00';
+            countdownWrap.classList.add('expired');
+            countdownText.textContent = 'Code expired';
+            return;
+          }
+          const m = Math.floor(remaining / 60);
+          const s = remaining % 60;
+          countdownText.textContent = `${m}:${String(s).padStart(2, '0')}`;
+          remaining -= 1;
+        }
+        tick();
+        countdownTimer = setInterval(tick, 1000);
+      }
+
+      // If we arrived from the landing forgot flow, a code was just sent.
+      if (params.get('sent') === '1') {
+        startCountdown(10 * 60);
+        setStatus('A code was sent. Check your inbox (or the server console in dev).', true);
+      }
+
+      // ── Submit ─────────────────────────────────────────────────────
+      const submitOriginalText = submitEl.textContent;
+      function setSubmitLoading(loading, text) {
+        submitEl.disabled = loading;
+        submitEl.classList.toggle('loading', loading);
+        if (text) submitEl.textContent = text;
+        else submitEl.textContent = submitOriginalText;
+      }
+
+      submitEl.addEventListener('click', async (e) => {
+        e.preventDefault();
+        if (submitEl.disabled) return;
+        const email = emailEl.value.trim();
+        const code = codeEl.value.trim();
+        const password = passwordEl.value.trim();
+        if (!email || !code || password.length < 8) {
+          setStatus('Enter your email, the 6-digit code, and a password (8+ chars).', false);
+          return;
+        }
+        setStatus('', true);
+        setSubmitLoading(true, 'Resetting…');
+        try {
+          const res = await fetch('/api/auth/reset', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ email, code, password })
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            setStatus(data.message || 'Reset failed.', false);
+            setSubmitLoading(false);
+            return;
+          }
+          setStatus(data.message || 'Password reset. Please sign in with your new password.', true);
+          setSubmitLoading(true, 'Success ✓');
+          clearInterval(countdownTimer);
+          setTimeout(() => {
+            window.location.href = data.redirect || '/?signin=1';
+          }, 1400);
+        } catch (_) {
+          setStatus('Network error. Please try again.', false);
+          setSubmitLoading(false);
+        }
+      });
+
+      // ── Resend code ────────────────────────────────────────────────
+      resendEl.addEventListener('click', async (e) => {
+        e.preventDefault();
+        const email = emailEl.value.trim();
+        if (!email) {
+          setStatus('Enter your email first.', false);
+          return;
+        }
+        try {
+          const res = await fetch('/api/auth/request-reset', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ email })
+          });
+          const data = await res.json();
+          setStatus(data.message || 'If that email is registered, a code has been sent.', true);
+          startCountdown(data.expiresInSeconds || 600);
+        } catch (_) {
+          setStatus('Network error. Please try again.', false);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

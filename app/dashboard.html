@@ -46,6 +46,7 @@
            <div class="src-grid">
              <button class="pump-btn">Pump.fun<P><small>Home of web3 jobbers</small></P></button>
             <button class="dex-btn">DexScreener<P><small>Home of Degenerates</small></P></button>
+            <button class="xjob-btn">X Job Scanner<P><small>Live hiring posts</small></P></button>
            </div>
         </div>
 
@@ -107,7 +108,16 @@
             </div>
         </div>
 
-        
+        <div class="user-pill" id="userPill" hidden>
+            <div class="user-pill-info">
+                <i class="fa-solid fa-user-astronaut"></i>
+                <span class="user-pill-email" id="userPillEmail">—</span>
+            </div>
+            <button class="user-pill-logout" id="logoutBtn" type="button">
+                <i class="fa-solid fa-right-from-bracket"></i> Sign out
+            </button>
+        </div>
+
     </aside>
 
     <!-- Navbar -->
@@ -137,6 +147,11 @@
             <i class="fa-solid fa-magnifying-glass"></i>
         </button>
 
+        <!-- Mobile-only filter trigger (rightmost on mobile, opens filter sheet) -->
+        <button class="nav-mobile-filter-btn" id="navMobileFilterBtn" aria-label="Open filters" type="button">
+            <i class="fa-solid fa-sliders"></i>
+        </button>
+
         <div class="button">
             <span class="refresh-timer" style="color: var(--text-muted); font-size: 0.85rem; margin-right: 12px;">Next refresh: 30s</span>
             <button class="pause-resume-btn">Pause</button>
@@ -163,6 +178,38 @@
      <div class="main-content">
 
      </div>
+
+    <!-- Mobile-only bottom navigation (hidden on desktop via CSS) -->
+    <nav class="bottom-nav" id="bottomNav" aria-label="Data source">
+        <button class="bottom-nav-tab" data-source="pump" type="button" aria-label="Pump.fun">
+            <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                <mask id="bnPumpMask">
+                    <rect width="24" height="24" fill="white"/>
+                    <text x="12" y="16.5" text-anchor="middle" fill="black"
+                          font-family="Arial Black, Arial, sans-serif"
+                          font-size="11" font-weight="900">P</text>
+                </mask>
+                <rect x="2" y="7" width="20" height="10" rx="5"
+                      fill="currentColor" mask="url(#bnPumpMask)" />
+            </svg>
+            <span>Pump.fun</span>
+        </button>
+        <button class="bottom-nav-tab" data-source="dex" type="button" aria-label="DexScreener">
+            <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor" aria-hidden="true">
+                <rect x="6" y="5" width="1.5" height="14" />
+                <rect x="4" y="9" width="5.5" height="7" rx="0.5" />
+                <rect x="15" y="3" width="1.5" height="18" />
+                <rect x="13" y="6" width="5.5" height="10" rx="0.5" />
+            </svg>
+            <span>DexScreener</span>
+        </button>
+        <button class="bottom-nav-tab" data-source="xjob" type="button" aria-label="X Jobs">
+            <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor" aria-hidden="true">
+                <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/>
+            </svg>
+            <span>X Jobs</span>
+        </button>
+    </nav>
 
     <!-- FLOAT AI BUTTON -->
 
@@ -207,6 +254,56 @@
     </div>
 
 </div>
+     <!-- Mobile-only filter bottom sheet + overlay (hidden by default via CSS) -->
+     <div class="filter-sheet-overlay" id="filterSheetOverlay" aria-hidden="true"></div>
+     <div class="filter-sheet" id="filterSheet" role="dialog" aria-modal="true" aria-labelledby="filterSheetTitle" aria-hidden="true">
+         <div class="filter-sheet-handle" aria-hidden="true"></div>
+         <div class="filter-sheet-header">
+             <h3 id="filterSheetTitle">Filters</h3>
+             <button class="filter-sheet-close" id="filterSheetClose" aria-label="Close filters" type="button">
+                 <i class="fa-solid fa-xmark"></i>
+             </button>
+         </div>
+
+         <div class="filter-sheet-body">
+             <section class="fs-section">
+                 <h4>Socials</h4>
+                 <div class="fs-toggle-row">
+                     <span>Has Twitter / X</span>
+                     <label class="fs-switch">
+                         <input id="fsToggleTwitter" type="checkbox" />
+                         <span class="fs-slider"></span>
+                     </label>
+                 </div>
+                 <div class="fs-toggle-row">
+                     <span>Has Telegram</span>
+                     <label class="fs-switch">
+                         <input id="fsToggleTelegram" type="checkbox" />
+                         <span class="fs-slider"></span>
+                     </label>
+                 </div>
+                 <div class="fs-toggle-row">
+                     <span>Has Website</span>
+                     <label class="fs-switch">
+                         <input id="fsToggleWebsite" type="checkbox" />
+                         <span class="fs-slider"></span>
+                     </label>
+                 </div>
+             </section>
+
+             <section class="fs-section fs-skills-section">
+                 <h4>My Skills</h4>
+                 <p class="fs-section-hint">Used by the AI in X Jobs mode to tailor pitches to your strengths.</p>
+                 <div class="fs-skills-chips" id="fsSkillsChips">
+                     <button class="fs-skill-chip" data-skill="Community Manager" type="button">Community Manager</button>
+                     <button class="fs-skill-chip" data-skill="Shiller" type="button">Shiller</button>
+                     <button class="fs-skill-chip" data-skill="Meme Creator" type="button">Meme Creator</button>
+                     <button class="fs-skill-chip" data-skill="Moderator" type="button">Moderator</button>
+                 </div>
+             </section>
+         </div>
+     </div>
+
      <script src="/app/script.js"></script>
 </body>
 </html>
