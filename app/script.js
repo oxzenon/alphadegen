@@ -1923,9 +1923,11 @@ try {
     if (!sheet || !overlay) return; // page without mobile markup
 
     const pairs = [
-        { sheet: 'fsToggleTwitter',  sidebar: 'toggleTwitter'  },
-        { sheet: 'fsToggleTelegram', sidebar: 'toggleTelegram' },
-        { sheet: 'fsToggleWebsite',  sidebar: 'toggleWebsite'  },
+        { sheet: 'fsToggleTwitter',   sidebar: 'toggleTwitter'   },
+        { sheet: 'fsToggleTelegram',  sidebar: 'toggleTelegram'  },
+        { sheet: 'fsToggleWebsite',   sidebar: 'toggleWebsite'   },
+        { sheet: 'fsToggleNew',       sidebar: 'toggleNew'       },
+        { sheet: 'fsToggleHideSpam',  sidebar: 'toggleHideSpam'  },
     ];
 
     function syncSheetTogglesFromSidebar() {
