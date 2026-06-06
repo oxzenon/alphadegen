@@ -109,13 +109,23 @@
         </div>
 
         <div class="user-pill" id="userPill" hidden>
-            <div class="user-pill-info">
-                <i class="fa-solid fa-user-astronaut"></i>
-                <span class="user-pill-email" id="userPillEmail">—</span>
+            <!-- popup menu (above the pill) -->
+            <div class="user-pill-menu" id="userPillMenu" hidden>
+                <a href="/settings" class="user-pill-menu-item">
+                    <i class="fa-solid fa-gear"></i> Settings
+                </a>
+                <button class="user-pill-menu-item" id="logoutBtn" type="button">
+                    <i class="fa-solid fa-right-from-bracket"></i> Sign out
+                </button>
             </div>
-            <button class="user-pill-logout" id="logoutBtn" type="button">
-                <i class="fa-solid fa-right-from-bracket"></i> Sign out
-            </button>
+            <!-- clickable trigger row -->
+            <div class="user-pill-trigger" id="userPillTrigger">
+                <div class="user-pill-info">
+                    <i class="fa-solid fa-user-astronaut"></i>
+                    <span class="user-pill-email" id="userPillEmail">—</span>
+                </div>
+                <i class="fa-solid fa-chevron-up user-pill-caret"></i>
+            </div>
         </div>
 
     </aside>
@@ -151,6 +161,11 @@
         <button class="nav-mobile-filter-btn" id="navMobileFilterBtn" aria-label="Open filters" type="button">
             <i class="fa-solid fa-sliders"></i>
         </button>
+
+        <!-- Mobile-only settings link -->
+        <a href="/settings" class="nav-mobile-settings-btn" aria-label="Settings" title="Settings">
+            <i class="fa-solid fa-gear"></i>
+        </a>
 
         <div class="button">
             <span class="refresh-timer" style="color: var(--text-muted); font-size: 0.85rem; margin-right: 12px;">Next refresh: 30s</span>
@@ -322,6 +337,36 @@
          </div>
      </div>
 
-     <script src="/app/script.js"></script>
+     <!-- Paywall modal (shown when credits = 0 before X Jobs AI) -->
+    <div class="dm-overlay" id="paywallOverlay" hidden>
+      <div class="dm-modal">
+        <button class="dm-close" id="paywallClose" type="button"><i class="fa-solid fa-xmark"></i></button>
+        <div class="dm-icon dm-icon-warn"><i class="fa-solid fa-coins"></i></div>
+        <h2 class="dm-title">Out of Credits</h2>
+        <p class="dm-body" id="paywallBody">You've used all your credits for this month.</p>
+        <div class="dm-packs" id="paywallPacks"></div>
+        <div class="dm-footer">
+          <a href="/settings#billing" class="dm-plans-link">View Plans <i class="fa-solid fa-arrow-right"></i></a>
+          <span class="dm-reset-note" id="paywallReset"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Credit confirmation modal (shown before every X Jobs AI deduction) -->
+    <div class="dm-overlay" id="creditConfirmOverlay" hidden>
+      <div class="dm-modal dm-modal-sm">
+        <button class="dm-close" id="creditConfirmClose" type="button"><i class="fa-solid fa-xmark"></i></button>
+        <div class="dm-icon dm-icon-green"><i class="fa-solid fa-coins"></i></div>
+        <h2 class="dm-title">Use 1 Credit?</h2>
+        <p class="dm-body" id="creditConfirmBody"></p>
+        <p class="dm-balance" id="creditConfirmBalance"></p>
+        <div class="dm-actions">
+          <button class="dm-btn-secondary" id="creditConfirmCancel" type="button">Cancel</button>
+          <button class="dm-btn-primary" id="creditConfirmOk" type="button">Confirm</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="/app/script.js"></script>
 </body>
 </html>

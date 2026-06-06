@@ -3,30 +3,197 @@ let fetchedTokens = [];
 const tokensFirstSeen = new Map();
 
 // ── Auth gate: verify session, surface user, wire logout ─────────────────────
-(async function authGate() {
-    try {
-        const res = await fetch('/api/auth/verify', { credentials: 'same-origin' });
-        if (!res.ok) { window.location.href = '/'; return; }
-        const data = await res.json();
-        if (!data || !data.authenticated) { window.location.href = '/'; return; }
+// Two parallel auth flows reach this page:
+//   1. Email/password cookie session    → GET /api/auth/verify
+//   2. Privy OAuth (Google) bearer token → GET /api/auth/privy/me
+// Either one is sufficient. We check Privy first when a token is present so a
+// freshly-Privy-signed-in user is not bounced back to landing.
+const PRIVY_TOKEN_KEY = 'privy:accessToken';
+const PRIVY_USER_KEY = 'privy:user';
 
-        const pill = document.getElementById('userPill');
-        const emailEl = document.getElementById('userPillEmail');
-        if (pill && emailEl) {
-            emailEl.textContent = data.email;
-            pill.hidden = false;
-        }
-    } catch (_) {
-        window.location.href = '/';
+(async function authGate() {
+    async function checkPrivy() {
+        let token;
+        try { token = localStorage.getItem(PRIVY_TOKEN_KEY); } catch { return null; }
+        if (!token) return null;
+        try {
+            const r = await fetch('/api/auth/privy/me', {
+                headers: { Authorization: 'Bearer ' + token },
+            });
+            if (!r.ok) {
+                // Stale token — clear it so we don't keep retrying.
+                if (r.status === 401) {
+                    try { localStorage.removeItem(PRIVY_TOKEN_KEY); } catch {}
+                }
+                return null;
+            }
+            const j = await r.json();
+            if (!j || !j.authenticated || !j.user) return null;
+            return { email: j.user.email || '' };
+        } catch { return null; }
+    }
+
+    async function checkCookieSession() {
+        try {
+            const r = await fetch('/api/auth/verify', { credentials: 'same-origin' });
+            if (!r.ok) return null;
+            const j = await r.json();
+            if (!j || !j.authenticated) return null;
+            return { email: j.email || '' };
+        } catch { return null; }
+    }
+
+    const user = (await checkPrivy()) || (await checkCookieSession());
+    if (!user) { window.location.href = '/'; return; }
+
+    const pill = document.getElementById('userPill');
+    const emailEl = document.getElementById('userPillEmail');
+    if (pill && emailEl) {
+        emailEl.textContent = user.email;
+        pill.hidden = false;
     }
 })();
 
 document.getElementById('logoutBtn')?.addEventListener('click', async () => {
+    // Clear cookie session and Privy token in parallel — whichever the user has.
     try {
         await fetch('/api/auth/signout', { method: 'POST', credentials: 'same-origin' });
     } catch (_) {}
+    try {
+        localStorage.removeItem(PRIVY_TOKEN_KEY);
+        localStorage.removeItem(PRIVY_USER_KEY);
+    } catch (_) {}
     window.location.href = '/';
 });
+
+// ── User pill popup menu ──────────────────────────────────────────────────────
+(function () {
+    const pill    = document.getElementById('userPill');
+    const trigger = document.getElementById('userPillTrigger');
+    const menu    = document.getElementById('userPillMenu');
+    if (!trigger || !menu || !pill) return;
+
+    function openMenu()  { menu.hidden = false; pill.classList.add('open'); }
+    function closeMenu() { menu.hidden = true;  pill.classList.remove('open'); }
+
+    trigger.addEventListener('click', e => {
+        e.stopPropagation();
+        menu.hidden ? openMenu() : closeMenu();
+    });
+
+    document.addEventListener('click', e => {
+        if (!pill.contains(e.target)) closeMenu();
+    });
+})();
+// ── Credit system (paywall + confirmation for X Jobs AI) ─────────────────────
+let _dashCredits = null;
+
+async function loadDashCredits() {
+    try {
+        const r = await fetch('/api/credits', { credentials: 'same-origin' });
+        if (r.ok) _dashCredits = await r.json();
+    } catch { /* non-fatal */ }
+}
+loadDashCredits();
+
+function showPaywallModal(creditsData) {
+    const overlay = document.getElementById('paywallOverlay');
+    if (!overlay) return;
+
+    const resetDate = creditsData && creditsData.resetDate ? new Date(creditsData.resetDate) : null;
+    const daysLeft  = resetDate ? Math.max(0, Math.ceil((resetDate - Date.now()) / 86400000)) : null;
+
+    const body = document.getElementById('paywallBody');
+    if (body) body.textContent = "You've used all your credits for this month.";
+
+    const resetNote = document.getElementById('paywallReset');
+    if (resetNote && daysLeft !== null)
+        resetNote.textContent = `Resets in ${daysLeft} day${daysLeft !== 1 ? 's' : ''}`;
+
+    const packs  = [{ credits: 5, price: 5 }, { credits: 15, price: 12 }, { credits: 50, price: 35 }];
+    const packsEl = document.getElementById('paywallPacks');
+    if (packsEl) {
+        packsEl.innerHTML = packs.map(p => `
+            <div class="dm-pack">
+                <div class="dm-pack-credits">${p.credits}</div>
+                <div class="dm-pack-label">credits</div>
+                <div class="dm-pack-price">$${p.price}</div>
+                <button class="dm-pack-btn" data-pack="${p.credits}">Buy</button>
+            </div>
+        `).join('');
+        packsEl.querySelectorAll('.dm-pack-btn').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                btn.disabled = true;
+                try {
+                    const r = await fetch('/api/credits/purchase', {
+                        method: 'POST', credentials: 'same-origin',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ pack: btn.dataset.pack }),
+                    });
+                    const d = await r.json();
+                    alert(d.message || 'Payment coming soon');
+                } catch { alert('Payment coming soon'); }
+                btn.disabled = false;
+            });
+        });
+    }
+
+    overlay.hidden = false;
+    document.getElementById('paywallClose').onclick = () => { overlay.hidden = true; };
+    overlay.onclick = e => { if (e.target === overlay) overlay.hidden = true; };
+}
+
+function showCreditConfirmModal(post, onConfirm) {
+    const overlay = document.getElementById('creditConfirmOverlay');
+    if (!overlay) { onConfirm(); return; }
+
+    const c     = _dashCredits || {};
+    const total = (c.balance || 0) + (c.purchased || 0);
+
+    const body = document.getElementById('creditConfirmBody');
+    if (body) body.textContent = `1 credit will be used to analyze @${post.handle}.`;
+
+    const bal = document.getElementById('creditConfirmBalance');
+    if (bal) bal.textContent = `You have ${total} credit${total !== 1 ? 's' : ''} remaining.`;
+
+    overlay.hidden = false;
+
+    function close() { overlay.hidden = true; }
+
+    const okBtn     = document.getElementById('creditConfirmOk');
+    const cancelBtn = document.getElementById('creditConfirmCancel');
+    const closeBtn  = document.getElementById('creditConfirmClose');
+
+    okBtn.disabled = false;
+    okBtn.onclick = async () => {
+        okBtn.disabled = true;
+        try {
+            const r = await fetch('/api/credits/deduct', {
+                method: 'POST', credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ projectHandle: post.handle }),
+            });
+            const d = await r.json();
+            if (r.status === 402) { close(); showPaywallModal(_dashCredits); return; }
+            if (!r.ok) throw new Error(d.error || 'Failed to deduct credit');
+            if (_dashCredits) _dashCredits.balance = d.newBalance;
+            close();
+            onConfirm();
+        } catch (e) { alert(e.message); okBtn.disabled = false; }
+    };
+    cancelBtn.onclick = close;
+    closeBtn.onclick  = close;
+    overlay.onclick   = e => { if (e.target === overlay) close(); };
+}
+
+async function creditGate(post, fn) {
+    const c     = _dashCredits;
+    const total = c ? (c.balance || 0) + (c.purchased || 0) : null;
+
+    if (total !== null && total <= 0) { showPaywallModal(c); return; }
+    showCreditConfirmModal(post, () => fn(post));
+}
+
 const toggleTwitter = document.getElementById('toggleTwitter');
 const toggleTelegram = document.getElementById('toggleTelegram');
 const toggleWebsite = document.getElementById('toggleWebsite');
@@ -1407,6 +1574,7 @@ function fetchJobs(silent = false) {
             <div class="loading-container">
                 <div class="loading-spinner"></div>
                 <div>Scanning X for live hiring posts…</div>
+                <div style="margin-top:8px;font-size:0.8rem;color:var(--text-muted)">This can take up to 2 minutes on first load</div>
             </div>`;
     }
     fetch('/api/x-scan', { credentials: 'same-origin' })
@@ -1527,8 +1695,8 @@ function buildJobCard(j) {
             </button>
         </div>`;
 
-    card.querySelector('.job-btn-analyze')?.addEventListener('click', () => runDevResearch(j));
-    card.querySelector('.job-btn-pitch')?.addEventListener('click', () => runPitchFlow(j));
+    card.querySelector('.job-btn-analyze')?.addEventListener('click', () => creditGate(j, runDevResearch));
+    card.querySelector('.job-btn-pitch')?.addEventListener('click', () => creditGate(j, runPitchFlow));
     return card;
 }
 

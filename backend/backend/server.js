@@ -10,6 +10,7 @@ const fetch = require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
 const { sendResetCode } = require('./mailer');
+const { requirePrivyAuth, verifyPrivyToken } = require('./middleware/privyAuth');
 
 let _multer;
 function getMulter() {
@@ -44,12 +45,15 @@ app.use((req, res, next) => {
   next();
 });
 
-// Real Groq model IDs — deepseek-r1 is the reasoning model (returns <think> tags)
+// Real Groq model IDs. Reasoning models (qwen3, deepseek, qwq) return <think>
+// tags which we extract below. Keep this list to currently-supported Groq models
+// — decommissioned ones 400 with `model_decommissioned`.
 const GROQ_MODELS = [
-  'deepseek-r1-distill-llama-70b',
+  'qwen/qwen3-32b',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
   'llama-3.3-70b-versatile',
-  'llama-3.1-8b-instant',
 ];
+const REASONING_MODEL_RE = /deepseek|qwq|qwen3/i;
 
 // ── Jobber-mode caches (X Job Scanner) ───────────────────────────────────────
 const apifyCache = new Map();
@@ -648,7 +652,7 @@ async function callGroqCompletion(userContent, systemPromptOverride) {
 
   for (const model of GROQ_MODELS) {
     try {
-      const isReasoningModel = model.includes('deepseek') || model.includes('qwq');
+      const isReasoningModel = REASONING_MODEL_RE.test(model);
       const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -1289,24 +1293,34 @@ app.get('/api/x-scan', requireAuth, async (req, res) => {
     return res.json({ ok: true, items: cached.items, cached: true });
   }
 
+  // Build the correct input payload for the actor.
+  // twitter-scraper-lite uses { searchQueries, tweetsDesired }
+  // tweet-scraper uses { searchTerms, maxItems, sort }
+  const isLite = actorId.includes('twitter-scraper-lite');
+  const inputBody = isLite
+    ? { searchQueries: tags, tweetsDesired: 40 }
+    : { searchTerms: tags, maxItems: 40, sort: 'Latest' };
+
   try {
-    const url = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items?token=${encodeURIComponent(token)}`;
+    const url = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items?token=${encodeURIComponent(token)}&timeout=120&memory=256`;
+    console.log('[x-scan] calling Apify actor:', actorId, 'tags:', tags.join(', '));
     const apifyRes = await Promise.race([
       fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ searchTerms: tags, maxItems: 40, sort: 'Latest' }),
+        body: JSON.stringify(inputBody),
       }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Apify timeout')), 45000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Apify timeout after 120s — actor may still be running, try again in a moment')), 125000)),
     ]);
     if (!apifyRes.ok) {
       const body = await apifyRes.text().catch(() => '');
-      console.warn('[x-scan] apify non-ok', apifyRes.status, body.slice(0, 200));
-      return res.status(502).json({ ok: false, error: `Apify responded ${apifyRes.status}` });
+      console.warn('[x-scan] apify non-ok', apifyRes.status, body.slice(0, 300));
+      return res.status(502).json({ ok: false, error: `Apify responded ${apifyRes.status}: ${body.slice(0, 120)}` });
     }
     const raw = await apifyRes.json();
     const list = Array.isArray(raw) ? raw : (raw.items || []);
     const items = list.map(normalizeApifyTweet).filter(Boolean);
+    console.log('[x-scan] got', list.length, 'raw →', items.length, 'normalized');
     cacheSet(apifyCache, cacheKey, { items }, APIFY_TTL_MS);
     return res.json({ ok: true, items, cached: false });
   } catch (err) {
@@ -1419,7 +1433,7 @@ async function callGroqJson(systemPrompt, userPrompt) {
   if (!apiKey) throw new Error('Missing GROQ_API_KEY');
   for (const model of GROQ_MODELS) {
     try {
-      const isReasoning = model.includes('deepseek') || model.includes('qwq');
+      const isReasoning = REASONING_MODEL_RE.test(model);
       const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
@@ -1856,9 +1870,53 @@ app.post('/api/train', (req, res) => {
 const USERS_FILE = path.join(STORAGE, 'users.json');
 const SESSION_OPTS = `HttpOnly; SameSite=Lax; Max-Age=604800; Path=/${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`;
 
+// ── Subscription / Credits constants ────────────────────────────────────────
+
+const ADMIN_EMAILS = new Set(['oxzenon001@gmail.com']);
+function isAdmin(user) {
+  return !!user && ADMIN_EMAILS.has(String(user.email || '').toLowerCase());
+}
+
+const TIER_ALLOWANCE     = { free: 3,  starter: 50,  pro: 100, alpha: 150 };
+const TIER_MAX_STACK     = { free: 6,  starter: 100, pro: 200, alpha: 400 };
+const TRIAL_DAYS         = 7;
+const EARLY_ADOPTER_CAP  = 100;
+const EARLY_ADOPTER_BONUS = 15;
+
+function firstOfNextMonthISO(from = new Date()) {
+  const d = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth() + 1, 1));
+  return d.toISOString().slice(0, 10);
+}
+
+function ensureUserFields(user) {
+  if (!user || typeof user !== 'object') return user;
+  const created = user.createdAt ? new Date(user.createdAt) : new Date();
+
+  if (user.creditsBalance       == null) user.creditsBalance       = 3;
+  if (user.creditsPurchased     == null) user.creditsPurchased     = 0;
+  if (user.creditsResetDate     == null) user.creditsResetDate     = firstOfNextMonthISO(created);
+  if (user.subscriptionTier     == null) user.subscriptionTier     = 'free';
+  if (user.subscriptionStatus   == null) user.subscriptionStatus   = 'trial';
+  if (user.trialEndsAt          == null) user.trialEndsAt          = new Date(created.getTime() + TRIAL_DAYS * 86400000).toISOString();
+  if (user.subscriptionEndsAt   === undefined) user.subscriptionEndsAt = null;
+  if (user.annualPlan           == null) user.annualPlan           = false;
+  if (user.isEarlyAdopter       == null) user.isEarlyAdopter       = false;
+  if (user.earlyAdopterNumber   === undefined) user.earlyAdopterNumber = null;
+  if (!Array.isArray(user.jobberSkills))    user.jobberSkills        = [];
+  if (user.defaultDataSource    == null) user.defaultDataSource    = 'pump';
+  if (user.notificationPrefs == null || typeof user.notificationPrefs !== 'object') user.notificationPrefs = {};
+  if (user.activeJobberSession === undefined) user.activeJobberSession = null;
+  if (!Array.isArray(user.creditHistory))   user.creditHistory       = [];
+
+  return user;
+}
+
 function loadUsers() {
-  try { return JSON.parse(fs.readFileSync(USERS_FILE, 'utf8') || '{}'); }
-  catch { return {}; }
+  try {
+    const raw = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8') || '{}');
+    for (const k of Object.keys(raw)) ensureUserFields(raw[k]);
+    return raw;
+  } catch { return {}; }
 }
 function saveUsers(u) {
   fs.writeFileSync(USERS_FILE, JSON.stringify(u, null, 2), 'utf8');
@@ -1898,7 +1956,21 @@ app.post('/api/auth/signup', (req, res) => {
     return res.status(409).json({ message: 'An account with that email already exists.' });
 
   const sessionToken = crypto.randomBytes(32).toString('hex');
-  users[key] = { email: key, password: hashPassword(password), sessionToken, createdAt: new Date().toISOString() };
+  const now = new Date();
+  const userCount = Object.keys(users).length + 1;
+  const earlyAdopter = userCount <= EARLY_ADOPTER_CAP;
+
+  users[key] = ensureUserFields({
+    email: key,
+    password: hashPassword(password),
+    sessionToken,
+    createdAt: now.toISOString(),
+    trialEndsAt: new Date(now.getTime() + TRIAL_DAYS * 86400000).toISOString(),
+    creditsResetDate: firstOfNextMonthISO(now),
+    creditsBalance: earlyAdopter ? EARLY_ADOPTER_BONUS : 3,
+    isEarlyAdopter: earlyAdopter,
+    earlyAdopterNumber: earlyAdopter ? userCount : null,
+  });
   saveUsers(users);
 
   res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
@@ -2037,6 +2109,386 @@ app.post('/api/auth/reset', (req, res) => {
   res.json({
     message: 'Password reset. Please sign in with your new password.',
     redirect: '/?signin=1',
+  });
+});
+
+// ── Credits / Subscription / Settings ───────────────────────────────────────
+
+function totalCredits(user) {
+  return (user.creditsBalance || 0) + (user.creditsPurchased || 0);
+}
+
+function publicUserSettings(user) {
+  const admin = isAdmin(user);
+  return {
+    email: user.email,
+    username: user.username || (user.email || '').split('@')[0],
+    isAdmin: admin,
+    isEarlyAdopter: !!user.isEarlyAdopter,
+    earlyAdopterNumber: user.earlyAdopterNumber || null,
+    subscriptionTier: admin ? 'alpha' : user.subscriptionTier,
+    subscriptionStatus: admin ? 'active' : user.subscriptionStatus,
+    trialEndsAt: user.trialEndsAt,
+    subscriptionEndsAt: user.subscriptionEndsAt,
+    annualPlan: !!user.annualPlan,
+    creditsBalance: admin ? 9999 : (user.creditsBalance || 0),
+    creditsPurchased: admin ? 9999 : (user.creditsPurchased || 0),
+    creditsResetDate: user.creditsResetDate,
+    jobberSkills: user.jobberSkills || [],
+    defaultDataSource: user.defaultDataSource || 'pump',
+    notificationPrefs: user.notificationPrefs || {},
+    activeJobberSession: user.activeJobberSession || null,
+    creditHistory: (user.creditHistory || []).slice(0, 10),
+    privyUserId: user.privyUserId || null,
+  };
+}
+
+// Credits ────────────────────────────────────────────────────────────────────
+
+app.get('/api/credits', requireAuth, (req, res) => {
+  const u = req.user;
+  const admin = isAdmin(u);
+  res.json({
+    balance: admin ? 9999 : (u.creditsBalance || 0),
+    purchased: admin ? 9999 : (u.creditsPurchased || 0),
+    resetDate: u.creditsResetDate,
+    tier: admin ? 'alpha' : u.subscriptionTier,
+    isAdmin: admin,
+  });
+});
+
+app.post('/api/credits/deduct', requireAuth, (req, res) => {
+  const { projectHandle } = req.body || {};
+  if (!projectHandle || typeof projectHandle !== 'string') {
+    return res.status(400).json({ error: 'projectHandle required' });
+  }
+  const handle = projectHandle.replace(/^@/, '').toLowerCase().trim();
+  const users = loadUsers();
+  const user = users[req.user.email];
+  if (!user) return res.status(401).json({ error: 'unauthorized' });
+
+  // Admins: never deduct, never block, but still issue a sessionId so the
+  // frontend can reuse the same session-tracking flow.
+  if (isAdmin(user)) {
+    const sessionId = crypto.randomBytes(8).toString('hex');
+    user.activeJobberSession = { projectHandle: handle, sessionId, startedAt: new Date().toISOString() };
+    saveUsers(users);
+    return res.json({ ok: true, newBalance: 9999, sessionId, admin: true });
+  }
+
+  // Same project as the active session → free (already paid for this session).
+  if (user.activeJobberSession && user.activeJobberSession.projectHandle === handle) {
+    return res.json({
+      ok: true,
+      newBalance: totalCredits(user),
+      sessionId: user.activeJobberSession.sessionId,
+      reused: true,
+    });
+  }
+
+  if (totalCredits(user) <= 0) {
+    return res.status(402).json({
+      error: 'no_credits',
+      upgradeUrl: '/settings#billing',
+    });
+  }
+
+  // Drain monthly allowance first, then purchased.
+  if ((user.creditsBalance || 0) > 0) user.creditsBalance -= 1;
+  else user.creditsPurchased = Math.max(0, (user.creditsPurchased || 0) - 1);
+
+  const sessionId = crypto.randomBytes(8).toString('hex');
+  user.activeJobberSession = { projectHandle: handle, sessionId, startedAt: new Date().toISOString() };
+  user.creditHistory = user.creditHistory || [];
+  user.creditHistory.unshift({
+    ts: new Date().toISOString(),
+    projectHandle: handle,
+    sessionId,
+    action: 'deduct',
+  });
+  if (user.creditHistory.length > 100) user.creditHistory.length = 100;
+  saveUsers(users);
+
+  res.json({ ok: true, newBalance: totalCredits(user), sessionId });
+});
+
+// TODO: integrate Stripe / Solana Pay here. For now this is a placeholder so
+// the frontend can be wired end-to-end without taking real payment.
+app.post('/api/credits/purchase', requireAuth, (req, res) => {
+  const { pack } = req.body || {};
+  const valid = new Set(['5', '15', '50']);
+  if (!valid.has(String(pack))) return res.status(400).json({ error: 'invalid_pack' });
+  res.json({ ok: true, message: 'Payment coming soon' });
+});
+
+// Subscription ───────────────────────────────────────────────────────────────
+
+app.get('/api/subscription', requireAuth, (req, res) => {
+  const u = req.user;
+  const admin = isAdmin(u);
+  res.json({
+    tier: admin ? 'alpha' : u.subscriptionTier,
+    status: admin ? 'active' : u.subscriptionStatus,
+    trialEndsAt: u.trialEndsAt,
+    subscriptionEndsAt: u.subscriptionEndsAt,
+    annualPlan: !!u.annualPlan,
+    creditsBalance: admin ? 9999 : (u.creditsBalance || 0),
+    isEarlyAdopter: !!u.isEarlyAdopter,
+    earlyAdopterNumber: u.earlyAdopterNumber || null,
+    isAdmin: admin,
+  });
+});
+
+// TODO: integrate Stripe / Solana Pay here.
+app.post('/api/subscription/upgrade', requireAuth, (req, res) => {
+  const { tier, annual } = req.body || {};
+  const valid = new Set(['starter', 'pro', 'alpha']);
+  if (!valid.has(String(tier))) return res.status(400).json({ error: 'invalid_tier' });
+  res.json({ ok: true, message: 'Payment coming soon', requestedTier: tier, annual: !!annual });
+});
+
+// Settings ───────────────────────────────────────────────────────────────────
+
+app.get('/api/settings', requireAuth, (req, res) => {
+  res.json(publicUserSettings(req.user));
+});
+
+app.post('/api/settings/profile', requireAuth, (req, res) => {
+  const { username, email } = req.body || {};
+  const users = loadUsers();
+  const user = users[req.user.email];
+  if (!user) return res.status(401).json({ error: 'unauthorized' });
+
+  if (typeof username === 'string') {
+    const clean = username.trim().slice(0, 40);
+    if (clean) user.username = clean;
+  }
+  // Email change: validate format, ensure not taken, re-key the record.
+  if (typeof email === 'string') {
+    const nextKey = email.toLowerCase().trim();
+    if (nextKey && nextKey !== user.email) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextKey)) {
+        return res.status(400).json({ error: 'invalid_email' });
+      }
+      if (users[nextKey]) return res.status(409).json({ error: 'email_taken' });
+      delete users[user.email];
+      user.email = nextKey;
+      users[nextKey] = user;
+    }
+  }
+  saveUsers(users);
+  res.json({ ok: true });
+});
+
+app.post('/api/settings/password', requireAuth, (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword) return res.status(400).json({ error: 'missing_fields' });
+  if (newPassword.length < 8) return res.status(400).json({ error: 'password_too_short' });
+
+  const users = loadUsers();
+  const user = users[req.user.email];
+  if (!user) return res.status(401).json({ error: 'unauthorized' });
+  if (!verifyPassword(currentPassword, user.password)) {
+    return res.status(401).json({ error: 'wrong_password' });
+  }
+  user.password = hashPassword(newPassword);
+  saveUsers(users);
+  res.json({ ok: true });
+});
+
+app.post('/api/settings/jobber-skills', requireAuth, (req, res) => {
+  const { skills } = req.body || {};
+  if (!Array.isArray(skills)) return res.status(400).json({ error: 'skills_array_required' });
+  const allowed = new Set(['Community Manager', 'Shiller', 'Meme Creator', 'Moderator']);
+  const clean = skills.filter(s => typeof s === 'string' && allowed.has(s)).slice(0, 10);
+
+  const users = loadUsers();
+  const user = users[req.user.email];
+  if (!user) return res.status(401).json({ error: 'unauthorized' });
+  user.jobberSkills = clean;
+  saveUsers(users);
+  res.json({ ok: true, skills: clean });
+});
+
+app.post('/api/settings/preferences', requireAuth, (req, res) => {
+  const { defaultDataSource, notifications } = req.body || {};
+  const users = loadUsers();
+  const user = users[req.user.email];
+  if (!user) return res.status(401).json({ error: 'unauthorized' });
+
+  if (typeof defaultDataSource === 'string') {
+    const allowed = new Set(['pump', 'dex', 'xjob']);
+    if (allowed.has(defaultDataSource)) user.defaultDataSource = defaultDataSource;
+  }
+  if (notifications && typeof notifications === 'object') {
+    user.notificationPrefs = { ...user.notificationPrefs, ...notifications };
+  }
+  saveUsers(users);
+  res.json({ ok: true });
+});
+
+// ── Monthly credit reset cron ───────────────────────────────────────────────
+//
+// Runs hourly. The first time a user is observed past their resetDate, their
+// monthly allowance is refilled (capped by tier rollover rule). Purchased
+// credits are never touched. Admins are skipped entirely.
+
+function applyMonthlyReset(user, now = new Date()) {
+  if (!user) return false;
+  if (isAdmin(user)) return false;
+  const reset = user.creditsResetDate ? new Date(user.creditsResetDate + 'T00:00:00Z') : null;
+  if (!reset || reset.getTime() > now.getTime()) return false;
+
+  const tier = user.subscriptionTier || 'free';
+  const allowance = TIER_ALLOWANCE[tier] ?? 3;
+  const stackCap = TIER_MAX_STACK[tier] ?? 6;
+
+  const carry = Math.min(user.creditsBalance || 0, allowance);
+  user.creditsBalance = Math.min(allowance + carry, stackCap);
+  user.creditsResetDate = firstOfNextMonthISO(now);
+  return true;
+}
+
+function runMonthlyResetSweep() {
+  try {
+    const users = loadUsers();
+    let touched = 0;
+    const now = new Date();
+    for (const k of Object.keys(users)) {
+      if (applyMonthlyReset(users[k], now)) touched++;
+    }
+    if (touched > 0) {
+      saveUsers(users);
+      console.log(`[credits] monthly reset applied to ${touched} user(s)`);
+    }
+  } catch (err) {
+    console.warn('[credits] monthly reset sweep failed:', err && err.message);
+  }
+}
+
+// Run on boot (catches missed resets after downtime) and then hourly.
+runMonthlyResetSweep();
+setInterval(runMonthlyResetSweep, 60 * 60 * 1000);
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+// ── Privy authentication (parallel to email/password above) ──────────────────
+// /api/auth/privy/verify  — exchanges a Privy access token for the enriched
+//                           user record from Privy's REST API
+// /api/auth/privy/me      — protected route, returns the current Privy user
+//
+// These deliberately live under /api/auth/privy/* so they do NOT collide with
+// the cookie-session GET /api/auth/verify above.
+async function fetchPrivyUser(userId) {
+  const appId = process.env.PRIVY_APP_ID;
+  const appSecret = process.env.PRIVY_APP_SECRET;
+  if (!appId || !appSecret ||
+      appId === 'your_privy_app_id_here' ||
+      appSecret === 'your_privy_app_secret_here') {
+    const err = new Error('Privy is not configured on the server.');
+    err.status = 503;
+    throw err;
+  }
+  const auth = Buffer.from(`${appId}:${appSecret}`).toString('base64');
+  const res = await fetch(`https://auth.privy.io/api/v1/users/${encodeURIComponent(userId)}`, {
+    headers: {
+      'Authorization': `Basic ${auth}`,
+      'privy-app-id': appId,
+      'Accept': 'application/json',
+    },
+  });
+  if (!res.ok) {
+    const err = new Error(`Privy REST ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+function shapePrivyUser(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const accounts = Array.isArray(raw.linked_accounts) ? raw.linked_accounts : [];
+  const email =
+    accounts.find(a => a.type === 'email')?.address ||
+    accounts.find(a => a.type === 'google_oauth')?.email ||
+    null;
+  const wallet =
+    accounts.find(a => a.type === 'wallet' && a.chain_type === 'solana')?.address ||
+    accounts.find(a => a.type === 'wallet')?.address ||
+    null;
+  return {
+    userId: raw.id,
+    email,
+    wallet,
+    createdAt: raw.created_at || null,
+    linkedAccounts: accounts.map(a => ({ type: a.type, address: a.address || a.email || null })),
+  };
+}
+
+app.post('/api/auth/privy/verify', async (req, res) => {
+  const token = (req.body && req.body.token) ||
+                (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) return res.status(400).json({ error: 'missing_token' });
+  try {
+    const payload = await verifyPrivyToken(token);
+    const raw = await fetchPrivyUser(payload.sub);
+    const shaped = shapePrivyUser(raw);
+
+    // Auto-provision a users.json record so all requireAuth routes work for
+    // Privy users without modifying every downstream route.
+    if (shaped && shaped.email) {
+      const users = loadUsers();
+      const key = shaped.email.toLowerCase().trim();
+      if (!users[key]) {
+        const now = new Date();
+        const userCount = Object.keys(users).length + 1;
+        const earlyAdopter = userCount <= EARLY_ADOPTER_CAP;
+        users[key] = ensureUserFields({
+          email: key,
+          privyUserId: payload.sub,
+          createdAt: now.toISOString(),
+          trialEndsAt: new Date(now.getTime() + TRIAL_DAYS * 86400000).toISOString(),
+          creditsResetDate: firstOfNextMonthISO(now),
+          creditsBalance: earlyAdopter ? EARLY_ADOPTER_BONUS : 3,
+          isEarlyAdopter: earlyAdopter,
+          earlyAdopterNumber: earlyAdopter ? userCount : null,
+        });
+      } else {
+        users[key].privyUserId = payload.sub;
+      }
+      const sessionToken = crypto.randomBytes(32).toString('hex');
+      users[key].sessionToken = sessionToken;
+      saveUsers(users);
+      res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
+    }
+
+    res.json({ authenticated: true, user: shaped });
+  } catch (err) {
+    if (err && err.code === 'PRIVY_NOT_CONFIGURED') {
+      return res.status(503).json({ error: 'privy_not_configured' });
+    }
+    if (err && err.status === 503) {
+      return res.status(503).json({ error: 'privy_not_configured' });
+    }
+    return res.status(401).json({ error: 'invalid_privy_token', detail: err && err.message });
+  }
+});
+
+app.get('/api/auth/privy/me', requirePrivyAuth, async (req, res) => {
+  try {
+    const raw = await fetchPrivyUser(req.privyUser.userId);
+    res.json({ authenticated: true, user: shapePrivyUser(raw) });
+  } catch (err) {
+    res.status(err && err.status ? err.status : 500)
+       .json({ error: 'privy_lookup_failed', detail: err && err.message });
+  }
+});
+
+// Public Privy app id is fine to expose — only the secret stays server-side.
+app.get('/api/config', (req, res) => {
+  const appId = process.env.PRIVY_APP_ID;
+  res.json({
+    privyAppId: (appId && appId !== 'your_privy_app_id_here') ? appId : null,
   });
 });
 

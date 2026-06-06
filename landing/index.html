@@ -398,6 +398,17 @@
               <input type="password" placeholder="Create a password" aria-label="Password">
             </label>
             <button class="auth-submit">Create account</button>
+            <div class="auth-divider"><span>or</span></div>
+            <button type="button" class="auth-google" data-google-login aria-label="Continue with Google">
+              <svg class="auth-google-icon" viewBox="0 0 18 18" aria-hidden="true" focusable="false">
+                <path fill="#EA4335" d="M9 3.48c1.69 0 2.84.73 3.49 1.34l2.55-2.49C13.46.89 11.43 0 9 0 5.48 0 2.44 2.02.96 4.96l2.97 2.3C4.67 5.07 6.66 3.48 9 3.48z"/>
+                <path fill="#4285F4" d="M17.64 9.2c0-.74-.06-1.28-.19-1.84H9v3.34h4.96c-.1.83-.64 2.08-1.83 2.92l2.9 2.25c1.74-1.6 2.61-3.97 2.61-6.67z"/>
+                <path fill="#FBBC05" d="M3.94 10.74A5.41 5.41 0 0 1 3.66 9c0-.6.1-1.18.27-1.74L.96 4.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l2.98-2.3z"/>
+                <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.9-2.25c-.78.55-1.82.93-3.06.93-2.34 0-4.33-1.59-5.07-3.78L.97 13.02A8.98 8.98 0 0 0 9 18z"/>
+                <path fill="none" d="M0 0h18v18H0z"/>
+              </svg>
+              <span>Continue with Google</span>
+            </button>
           </div>
           <div class="auth-panel auth-signin" data-panel="signin">
             <label>
@@ -410,6 +421,17 @@
             </label>
             <button class="auth-submit">Sign in</button>
             <a href="#" class="auth-forgot" id="authForgotLink">Forgot password?</a>
+            <div class="auth-divider"><span>or</span></div>
+            <button type="button" class="auth-google" data-google-login aria-label="Continue with Google">
+              <svg class="auth-google-icon" viewBox="0 0 18 18" aria-hidden="true" focusable="false">
+                <path fill="#EA4335" d="M9 3.48c1.69 0 2.84.73 3.49 1.34l2.55-2.49C13.46.89 11.43 0 9 0 5.48 0 2.44 2.02.96 4.96l2.97 2.3C4.67 5.07 6.66 3.48 9 3.48z"/>
+                <path fill="#4285F4" d="M17.64 9.2c0-.74-.06-1.28-.19-1.84H9v3.34h4.96c-.1.83-.64 2.08-1.83 2.92l2.9 2.25c1.74-1.6 2.61-3.97 2.61-6.67z"/>
+                <path fill="#FBBC05" d="M3.94 10.74A5.41 5.41 0 0 1 3.66 9c0-.6.1-1.18.27-1.74L.96 4.96A9 9 0 0 0 0 9c0 1.45.35 2.82.96 4.04l2.98-2.3z"/>
+                <path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.9-2.25c-.78.55-1.82.93-3.06.93-2.34 0-4.33-1.59-5.07-3.78L.97 13.02A8.98 8.98 0 0 0 9 18z"/>
+                <path fill="none" d="M0 0h18v18H0z"/>
+              </svg>
+              <span>Continue with Google</span>
+            </button>
           </div>
           <div class="auth-panel auth-forgot-panel" data-panel="forgot">
             <p class="auth-forgot-hint">Enter your email and we'll send a 6-digit code valid for 10 minutes.</p>
@@ -425,6 +447,11 @@
     </div>
 
     <script src="/landing/script.js"></script>
+    <!-- Privy SDK, prebundled to window.__PrivySdk. Rebuild with:
+         cd backend/backend && npm run build:auth-bundle -->
+    <script src="/app/auth.bundle.js"></script>
+    <!-- Privy auth bootstrap (vanilla JS, no React). Must come after auth.bundle.js. -->
+    <script src="/app/auth.js"></script>
     <script>
       const rightButtons = document.querySelectorAll('.right-head-btn button');
       rightButtons.forEach((button) => {
@@ -432,6 +459,34 @@
           rightButtons.forEach((btn) => btn.classList.remove('active'));
           button.classList.add('active');
         });
+      });
+
+      // Continue-with-Google: delegated handler covers both signup and signin panels.
+      document.addEventListener('click', async (e) => {
+        const btn = e.target.closest('[data-google-login]');
+        if (!btn) return;
+        if (!window.AlphaAuth) {
+          console.warn('[auth] AlphaAuth not ready yet');
+          return;
+        }
+        const status = document.getElementById('authStatus');
+        btn.disabled = true;
+        if (status) { status.textContent = 'Opening Google sign-in…'; status.className = 'auth-status'; }
+        try {
+          const user = await window.AlphaAuth.loginWithGoogle();
+          if (user) {
+            if (status) { status.textContent = 'Signed in. Redirecting…'; }
+            window.location.href = '/dashboard';
+          }
+        } catch (err) {
+          console.warn('[auth] google login failed:', err);
+          if (status) {
+            status.textContent = 'Google sign-in failed: ' + (err && err.message ? err.message : 'unknown error');
+            status.classList.add('error');
+          }
+        } finally {
+          btn.disabled = false;
+        }
       });
     </script>
 </body>

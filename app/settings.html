@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Settings — AlphaDegen</title>
+  <link rel="stylesheet" href="/app/style.css" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
+</head>
+<body class="settings-page">
+  <div class="settings-layout">
+
+    <!-- Left nav (desktop) -->
+    <nav class="settings-nav">
+      <div class="settings-nav-logo">
+        <span class="settings-logo-text">AlphaDegen</span>
+      </div>
+      <ul class="settings-nav-links">
+        <li><a href="#profile"     class="settings-nav-link active" data-section="profile"><i class="fa-solid fa-user"></i> Profile</a></li>
+        <li><a href="#billing"     class="settings-nav-link"        data-section="billing"><i class="fa-solid fa-credit-card"></i> Billing</a></li>
+        <li><a href="#credits"     class="settings-nav-link"        data-section="credits"><i class="fa-solid fa-coins"></i> Credits</a></li>
+        <li><a href="#jobber"      class="settings-nav-link"        data-section="jobber"><i class="fa-solid fa-briefcase"></i> Jobber Profile</a></li>
+        <li><a href="#preferences" class="settings-nav-link"        data-section="preferences"><i class="fa-solid fa-sliders"></i> Preferences</a></li>
+      </ul>
+      <a href="/dashboard" class="settings-back-link"><i class="fa-solid fa-arrow-left"></i> Back to Dashboard</a>
+    </nav>
+
+    <!-- Main content -->
+    <main class="settings-main">
+
+      <!-- Mobile back link -->
+      <a href="/dashboard" class="settings-mobile-back">
+        <i class="fa-solid fa-arrow-left"></i> Back to Dashboard
+      </a>
+
+      <!-- Mobile pill tabs -->
+      <div class="settings-tabs">
+        <button class="settings-tab active" data-section="profile">Profile</button>
+        <button class="settings-tab"        data-section="billing">Billing</button>
+        <button class="settings-tab"        data-section="credits">Credits</button>
+        <button class="settings-tab"        data-section="jobber">Jobber</button>
+        <button class="settings-tab"        data-section="preferences">Prefs</button>
+      </div>
+
+      <section class="settings-section active" id="section-profile">
+        <h2 class="settings-section-title">Profile</h2>
+        <div id="profileBody"></div>
+      </section>
+
+      <section class="settings-section" id="section-billing">
+        <h2 class="settings-section-title">Billing</h2>
+        <div id="billingBody"></div>
+      </section>
+
+      <section class="settings-section" id="section-credits">
+        <h2 class="settings-section-title">Credits</h2>
+        <div id="creditsBody"></div>
+      </section>
+
+      <section class="settings-section" id="section-jobber">
+        <h2 class="settings-section-title">Jobber Profile</h2>
+        <div id="jobberBody"></div>
+      </section>
+
+      <section class="settings-section" id="section-preferences">
+        <h2 class="settings-section-title">Preferences</h2>
+        <div id="preferencesBody"></div>
+      </section>
+
+    </main>
+  </div>
+
+  <div class="s-toast" id="sToast"></div>
+
+  <script src="/app/auth.bundle.js"></script>
+  <script src="/app/auth.js"></script>
+  <script src="/app/settings.js"></script>
+</body>
+</html>
