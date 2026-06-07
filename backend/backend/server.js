@@ -11,6 +11,7 @@ const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
 const { sendResetCode } = require('./mailer');
 const { requirePrivyAuth, verifyPrivyToken } = require('./middleware/privyAuth');
+const pool = require('./db');
 
 let _multer;
 function getMulter() {
@@ -1867,7 +1868,6 @@ app.post('/api/train', (req, res) => {
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
-const USERS_FILE = path.join(STORAGE, 'users.json');
 const SESSION_OPTS = `HttpOnly; SameSite=Lax; Max-Age=604800; Path=/${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`;
 
 // ── Subscription / Credits constants ────────────────────────────────────────
@@ -1877,10 +1877,10 @@ function isAdmin(user) {
   return !!user && ADMIN_EMAILS.has(String(user.email || '').toLowerCase());
 }
 
-const TIER_ALLOWANCE     = { free: 3,  starter: 50,  pro: 100, alpha: 150 };
-const TIER_MAX_STACK     = { free: 6,  starter: 100, pro: 200, alpha: 400 };
-const TRIAL_DAYS         = 7;
-const EARLY_ADOPTER_CAP  = 100;
+const TIER_ALLOWANCE      = { free: 3,  starter: 50,  pro: 100, alpha: 150 };
+const TIER_MAX_STACK      = { free: 6,  starter: 100, pro: 200, alpha: 400 };
+const TRIAL_DAYS          = 7;
+const EARLY_ADOPTER_CAP   = 100;
 const EARLY_ADOPTER_BONUS = 15;
 
 function firstOfNextMonthISO(from = new Date()) {
@@ -1888,39 +1888,6 @@ function firstOfNextMonthISO(from = new Date()) {
   return d.toISOString().slice(0, 10);
 }
 
-function ensureUserFields(user) {
-  if (!user || typeof user !== 'object') return user;
-  const created = user.createdAt ? new Date(user.createdAt) : new Date();
-
-  if (user.creditsBalance       == null) user.creditsBalance       = 3;
-  if (user.creditsPurchased     == null) user.creditsPurchased     = 0;
-  if (user.creditsResetDate     == null) user.creditsResetDate     = firstOfNextMonthISO(created);
-  if (user.subscriptionTier     == null) user.subscriptionTier     = 'free';
-  if (user.subscriptionStatus   == null) user.subscriptionStatus   = 'trial';
-  if (user.trialEndsAt          == null) user.trialEndsAt          = new Date(created.getTime() + TRIAL_DAYS * 86400000).toISOString();
-  if (user.subscriptionEndsAt   === undefined) user.subscriptionEndsAt = null;
-  if (user.annualPlan           == null) user.annualPlan           = false;
-  if (user.isEarlyAdopter       == null) user.isEarlyAdopter       = false;
-  if (user.earlyAdopterNumber   === undefined) user.earlyAdopterNumber = null;
-  if (!Array.isArray(user.jobberSkills))    user.jobberSkills        = [];
-  if (user.defaultDataSource    == null) user.defaultDataSource    = 'pump';
-  if (user.notificationPrefs == null || typeof user.notificationPrefs !== 'object') user.notificationPrefs = {};
-  if (user.activeJobberSession === undefined) user.activeJobberSession = null;
-  if (!Array.isArray(user.creditHistory))   user.creditHistory       = [];
-
-  return user;
-}
-
-function loadUsers() {
-  try {
-    const raw = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8') || '{}');
-    for (const k of Object.keys(raw)) ensureUserFields(raw[k]);
-    return raw;
-  } catch { return {}; }
-}
-function saveUsers(u) {
-  fs.writeFileSync(USERS_FILE, JSON.stringify(u, null, 2), 'utf8');
-}
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16).toString('hex');
   return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
@@ -1930,20 +1897,78 @@ function verifyPassword(pw, stored) {
   const attempt = crypto.scryptSync(pw, salt, 64).toString('hex');
   return crypto.timingSafeEqual(Buffer.from(attempt), Buffer.from(hash));
 }
-function getSessionUser(token) {
+
+// Maps a DB row (from the USER_SELECT join) to the user shape the rest of the
+// code expects. Keeps downstream routes unchanged.
+function dbRowToUser(row) {
+  const resetDate = row.credits_reset_date;
+  return {
+    id: row.id,
+    email: row.email,
+    password: row.password_hash,
+    sessionToken: row.session_token,
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    username: row.username || null,
+    privyUserId: row.privy_user_id || null,
+    isEarlyAdopter: !!row.is_early_adopter,
+    earlyAdopterNumber: row.early_adopter_number || null,
+    annualPlan: !!row.annual_plan,
+    defaultDataSource: row.default_data_source || 'pump',
+    jobberSkills: Array.isArray(row.jobber_skills) ? row.jobber_skills : [],
+    notificationPrefs: row.notification_prefs || {},
+    activeJobberSession: row.active_jobber_session || null,
+    resetCode: row.reset_code || null,
+    resetCodeExpiresAt: row.reset_code_expires_at ? new Date(row.reset_code_expires_at).getTime() : null,
+    resetCodeAttempts: row.reset_code_attempts || 0,
+    subscriptionTier: row.subscription_tier || 'free',
+    subscriptionStatus: row.subscription_status || 'trial',
+    trialEndsAt: row.trial_ends_at ? new Date(row.trial_ends_at).toISOString() : null,
+    subscriptionEndsAt: row.subscription_ends_at ? new Date(row.subscription_ends_at).toISOString() : null,
+    creditsBalance: row.credits_balance != null ? row.credits_balance : 3,
+    creditsPurchased: row.credits_purchased != null ? row.credits_purchased : 0,
+    creditsResetDate: resetDate
+      ? (resetDate instanceof Date ? resetDate.toISOString().slice(0, 10) : String(resetDate).slice(0, 10))
+      : null,
+    creditHistory: [],
+  };
+}
+
+const USER_SELECT = `
+  SELECT u.id, u.email, u.password_hash, u.is_early_adopter, u.early_adopter_number,
+         u.created_at, u.session_token, u.username, u.privy_user_id, u.annual_plan,
+         u.default_data_source, u.jobber_skills, u.notification_prefs,
+         u.active_jobber_session, u.reset_code, u.reset_code_expires_at, u.reset_code_attempts,
+         s.plan AS subscription_tier, s.status AS subscription_status,
+         s.trial_ends_at, s.renews_at AS subscription_ends_at,
+         c.balance AS credits_balance, c.purchased AS credits_purchased,
+         c.last_reset_at AS credits_reset_date
+  FROM users u
+  LEFT JOIN subscriptions s ON s.user_id = u.id
+  LEFT JOIN credits c ON c.user_id = u.id`;
+
+async function getSessionUser(token) {
   if (!token) return null;
-  const users = loadUsers();
-  return Object.values(users).find(u => u.sessionToken === token) || null;
+  try {
+    const { rows } = await pool.query(`${USER_SELECT} WHERE u.session_token = $1`, [token]);
+    return rows.length ? dbRowToUser(rows[0]) : null;
+  } catch (err) {
+    console.error('getSessionUser error:', err.message);
+    return null;
+  }
 }
 
-function requireAuth(req, res, next) {
-  const user = getSessionUser(req.cookies && req.cookies.session);
-  if (!user) return res.status(401).json({ error: 'unauthorized' });
-  req.user = user;
-  next();
+async function requireAuth(req, res, next) {
+  try {
+    const user = await getSessionUser(req.cookies && req.cookies.session);
+    if (!user) return res.status(401).json({ error: 'unauthorized' });
+    req.user = user;
+    next();
+  } catch (err) {
+    return res.status(500).json({ error: 'auth_error' });
+  }
 }
 
-app.post('/api/auth/signup', (req, res) => {
+app.post('/api/auth/signup', async (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password)
     return res.status(400).json({ message: 'Email and password are required.' });
@@ -1951,79 +1976,107 @@ app.post('/api/auth/signup', (req, res) => {
     return res.status(400).json({ message: 'Password must be at least 8 characters.' });
 
   const key = email.toLowerCase().trim();
-  const users = loadUsers();
-  if (users[key])
-    return res.status(409).json({ message: 'An account with that email already exists.' });
+  try {
+    const existing = await pool.query('SELECT id FROM users WHERE email = $1', [key]);
+    if (existing.rows.length > 0)
+      return res.status(409).json({ message: 'An account with that email already exists.' });
 
-  const sessionToken = crypto.randomBytes(32).toString('hex');
-  const now = new Date();
-  const userCount = Object.keys(users).length + 1;
-  const earlyAdopter = userCount <= EARLY_ADOPTER_CAP;
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    const now = new Date();
+    const { rows: [{ n: userCount }] } = await pool.query('SELECT COUNT(*)::int AS n FROM users');
+    const count = userCount + 1;
+    const earlyAdopter = count <= EARLY_ADOPTER_CAP;
+    const trialEndsAt = new Date(now.getTime() + TRIAL_DAYS * 86400000);
+    const creditsBalance = earlyAdopter ? EARLY_ADOPTER_BONUS : 3;
 
-  users[key] = ensureUserFields({
-    email: key,
-    password: hashPassword(password),
-    sessionToken,
-    createdAt: now.toISOString(),
-    trialEndsAt: new Date(now.getTime() + TRIAL_DAYS * 86400000).toISOString(),
-    creditsResetDate: firstOfNextMonthISO(now),
-    creditsBalance: earlyAdopter ? EARLY_ADOPTER_BONUS : 3,
-    isEarlyAdopter: earlyAdopter,
-    earlyAdopterNumber: earlyAdopter ? userCount : null,
-  });
-  saveUsers(users);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [user] } = await client.query(
+        `INSERT INTO users (email, password_hash, is_early_adopter, early_adopter_number,
+                            created_at, session_token)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [key, hashPassword(password), earlyAdopter, earlyAdopter ? count : null, now, sessionToken]
+      );
+      await client.query(
+        `INSERT INTO subscriptions (user_id, plan, status, trial_ends_at)
+         VALUES ($1, 'free', 'trial', $2)`,
+        [user.id, trialEndsAt]
+      );
+      await client.query(
+        `INSERT INTO credits (user_id, balance, purchased, last_reset_at)
+         VALUES ($1, $2, 0, $3)`,
+        [user.id, creditsBalance, firstOfNextMonthISO(now)]
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
 
-  res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
-  res.json({ message: 'Account created! Redirecting…', redirect: '/dashboard' });
+    res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
+    res.json({ message: 'Account created! Redirecting…', redirect: '/dashboard' });
+  } catch (err) {
+    console.error('[signup] error:', err.message);
+    res.status(500).json({ message: 'Failed to create account.' });
+  }
 });
 
-app.post('/api/auth/signin', (req, res) => {
+app.post('/api/auth/signin', async (req, res) => {
   const { email, password } = req.body || {};
   if (!email || !password)
     return res.status(400).json({ message: 'Email and password are required.' });
 
   const key = email.toLowerCase().trim();
-  const users = loadUsers();
-  const user = users[key];
+  try {
+    const { rows } = await pool.query('SELECT id, password_hash FROM users WHERE email = $1', [key]);
+    if (rows.length === 0 || !verifyPassword(password, rows[0].password_hash))
+      return res.status(401).json({ message: 'Incorrect email or password.' });
 
-  if (!user || !verifyPassword(password, user.password))
-    return res.status(401).json({ message: 'Incorrect email or password.' });
-
-  user.sessionToken = crypto.randomBytes(32).toString('hex');
-  saveUsers(users);
-
-  res.setHeader('Set-Cookie', `session=${user.sessionToken}; ${SESSION_OPTS}`);
-  res.json({ message: 'Signed in! Redirecting…', redirect: '/dashboard' });
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    await pool.query('UPDATE users SET session_token = $1 WHERE id = $2', [sessionToken, rows[0].id]);
+    res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
+    res.json({ message: 'Signed in! Redirecting…', redirect: '/dashboard' });
+  } catch (err) {
+    console.error('[signin] error:', err.message);
+    res.status(500).json({ message: 'Failed to sign in.' });
+  }
 });
 
-app.post('/api/auth/signout', (req, res) => {
+app.post('/api/auth/signout', async (req, res) => {
   const token = req.cookies.session;
   if (token) {
-    const users = loadUsers();
-    const user = Object.values(users).find(u => u.sessionToken === token);
-    if (user) { delete user.sessionToken; saveUsers(users); }
+    try {
+      await pool.query('UPDATE users SET session_token = NULL WHERE session_token = $1', [token]);
+    } catch (err) {
+      console.warn('[signout] db error:', err.message);
+    }
   }
   res.setHeader('Set-Cookie', 'session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/');
   res.json({ message: 'Signed out.' });
 });
 
-app.get('/api/auth/verify', (req, res) => {
-  const user = getSessionUser(req.cookies.session);
-  if (!user) return res.status(401).json({ authenticated: false });
-  res.json({ authenticated: true, email: user.email });
+app.get('/api/auth/verify', async (req, res) => {
+  try {
+    const user = await getSessionUser(req.cookies && req.cookies.session);
+    if (!user) return res.status(401).json({ authenticated: false });
+    res.json({ authenticated: true, email: user.email });
+  } catch (err) {
+    res.status(500).json({ authenticated: false });
+  }
 });
 
-const RESET_CODE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const RESET_CODE_TTL_MS = 10 * 60 * 1000;
 const RESET_CODE_MAX_ATTEMPTS = 5;
 
 function generateResetCode() {
-  // 6-digit numeric, zero-padded. Uses crypto for non-predictability.
   return (crypto.randomInt(0, 1_000_000)).toString().padStart(6, '0');
 }
 
 app.post('/api/auth/request-reset', async (req, res) => {
   const { email } = req.body || {};
-  // Always respond the same way to avoid email enumeration.
   const genericOk = {
     message: 'If that email is registered, a verification code has been sent.',
     expiresInSeconds: Math.floor(RESET_CODE_TTL_MS / 1000),
@@ -2031,33 +2084,35 @@ app.post('/api/auth/request-reset', async (req, res) => {
   if (!email) return res.json(genericOk);
 
   const key = email.toLowerCase().trim();
-  const users = loadUsers();
-  const user = users[key];
-  if (user) {
-    user.resetCode = generateResetCode();
-    user.resetCodeExpiresAt = Date.now() + RESET_CODE_TTL_MS;
-    user.resetCodeAttempts = 0;
-    saveUsers(users);
-
-    try {
-      const result = await sendResetCode({
-        to: key,
-        code: user.resetCode,
-        ttlMinutes: Math.floor(RESET_CODE_TTL_MS / 60000),
-      });
-      if (!result.ok) {
-        console.warn('[request-reset] mailer failed:', result.error?.message || result);
-      } else if (result.fallback) {
-        console.warn('[request-reset] mailer fell back to console — env not configured');
+  try {
+    const { rows } = await pool.query('SELECT id FROM users WHERE email = $1', [key]);
+    if (rows.length > 0) {
+      const code = generateResetCode();
+      const expiresAt = new Date(Date.now() + RESET_CODE_TTL_MS);
+      await pool.query(
+        `UPDATE users SET reset_code = $1, reset_code_expires_at = $2, reset_code_attempts = 0
+         WHERE id = $3`,
+        [code, expiresAt, rows[0].id]
+      );
+      try {
+        const result = await sendResetCode({
+          to: key,
+          code,
+          ttlMinutes: Math.floor(RESET_CODE_TTL_MS / 60000),
+        });
+        if (!result.ok) console.warn('[request-reset] mailer failed:', result.error?.message || result);
+        else if (result.fallback) console.warn('[request-reset] mailer fell back to console — env not configured');
+      } catch (err) {
+        console.warn('[request-reset] sendResetCode threw:', err && err.message);
       }
-    } catch (err) {
-      console.warn('[request-reset] sendResetCode threw:', err && err.message);
     }
+  } catch (err) {
+    console.error('[request-reset] error:', err.message);
   }
   res.json(genericOk);
 });
 
-app.post('/api/auth/reset', (req, res) => {
+app.post('/api/auth/reset', async (req, res) => {
   const { email, code, password } = req.body || {};
   if (!email || !code || !password)
     return res.status(400).json({ message: 'Email, code, and new password are required.' });
@@ -2065,51 +2120,57 @@ app.post('/api/auth/reset', (req, res) => {
     return res.status(400).json({ message: 'Password must be at least 8 characters.' });
 
   const key = email.toLowerCase().trim();
-  const users = loadUsers();
-  const user = users[key];
-
-  // Generic error to avoid leaking which field was wrong.
   const generic = { status: 400, message: 'Code is invalid or expired.' };
 
-  if (!user || !user.resetCode || !user.resetCodeExpiresAt)
-    return res.status(generic.status).json({ message: generic.message });
+  try {
+    const { rows } = await pool.query(
+      'SELECT id, reset_code, reset_code_expires_at, reset_code_attempts FROM users WHERE email = $1',
+      [key]
+    );
+    if (rows.length === 0 || !rows[0].reset_code || !rows[0].reset_code_expires_at)
+      return res.status(generic.status).json({ message: generic.message });
 
-  if (user.resetCodeExpiresAt < Date.now()) {
-    delete user.resetCode;
-    delete user.resetCodeExpiresAt;
-    delete user.resetCodeAttempts;
-    saveUsers(users);
-    return res.status(generic.status).json({ message: generic.message });
+    const row = rows[0];
+    const expiresAt = new Date(row.reset_code_expires_at).getTime();
+
+    if (expiresAt < Date.now()) {
+      await pool.query(
+        'UPDATE users SET reset_code = NULL, reset_code_expires_at = NULL, reset_code_attempts = 0 WHERE id = $1',
+        [row.id]
+      );
+      return res.status(generic.status).json({ message: generic.message });
+    }
+
+    if ((row.reset_code_attempts || 0) >= RESET_CODE_MAX_ATTEMPTS) {
+      await pool.query(
+        'UPDATE users SET reset_code = NULL, reset_code_expires_at = NULL, reset_code_attempts = 0 WHERE id = $1',
+        [row.id]
+      );
+      return res.status(429).json({ message: 'Too many attempts. Request a new code.' });
+    }
+
+    if (String(code).trim() !== row.reset_code) {
+      await pool.query(
+        'UPDATE users SET reset_code_attempts = reset_code_attempts + 1 WHERE id = $1',
+        [row.id]
+      );
+      return res.status(generic.status).json({ message: generic.message });
+    }
+
+    await pool.query(
+      `UPDATE users SET password_hash = $1, reset_code = NULL, reset_code_expires_at = NULL,
+       reset_code_attempts = 0, session_token = NULL WHERE id = $2`,
+      [hashPassword(password), row.id]
+    );
+    res.setHeader('Set-Cookie', `session=; ${SESSION_OPTS}; Max-Age=0`);
+    res.json({
+      message: 'Password reset. Please sign in with your new password.',
+      redirect: '/?signin=1',
+    });
+  } catch (err) {
+    console.error('[reset] error:', err.message);
+    res.status(500).json({ message: 'Failed to reset password.' });
   }
-
-  if ((user.resetCodeAttempts || 0) >= RESET_CODE_MAX_ATTEMPTS) {
-    delete user.resetCode;
-    delete user.resetCodeExpiresAt;
-    delete user.resetCodeAttempts;
-    saveUsers(users);
-    return res.status(429).json({ message: 'Too many attempts. Request a new code.' });
-  }
-
-  if (String(code).trim() !== user.resetCode) {
-    user.resetCodeAttempts = (user.resetCodeAttempts || 0) + 1;
-    saveUsers(users);
-    return res.status(generic.status).json({ message: generic.message });
-  }
-
-  user.password = hashPassword(password);
-  delete user.resetCode;
-  delete user.resetCodeExpiresAt;
-  delete user.resetCodeAttempts;
-  // Invalidate any existing session — user must sign in with the new password.
-  delete user.sessionToken;
-  saveUsers(users);
-
-  // Clear any session cookie on the client so the dashboard gate kicks them back.
-  res.setHeader('Set-Cookie', `session=; ${SESSION_OPTS}; Max-Age=0`);
-  res.json({
-    message: 'Password reset. Please sign in with your new password.',
-    redirect: '/?signin=1',
-  });
 });
 
 // ── Credits / Subscription / Settings ───────────────────────────────────────
@@ -2157,59 +2218,80 @@ app.get('/api/credits', requireAuth, (req, res) => {
   });
 });
 
-app.post('/api/credits/deduct', requireAuth, (req, res) => {
+app.post('/api/credits/deduct', requireAuth, async (req, res) => {
   const { projectHandle } = req.body || {};
-  if (!projectHandle || typeof projectHandle !== 'string') {
+  if (!projectHandle || typeof projectHandle !== 'string')
     return res.status(400).json({ error: 'projectHandle required' });
-  }
   const handle = projectHandle.replace(/^@/, '').toLowerCase().trim();
-  const users = loadUsers();
-  const user = users[req.user.email];
-  if (!user) return res.status(401).json({ error: 'unauthorized' });
 
-  // Admins: never deduct, never block, but still issue a sessionId so the
-  // frontend can reuse the same session-tracking flow.
-  if (isAdmin(user)) {
+  try {
+    const { rows } = await pool.query(
+      `SELECT u.id, u.active_jobber_session, c.balance, c.purchased
+       FROM users u JOIN credits c ON c.user_id = u.id
+       WHERE u.email = $1`,
+      [req.user.email]
+    );
+    if (rows.length === 0) return res.status(401).json({ error: 'unauthorized' });
+    const row = rows[0];
+
+    if (isAdmin(req.user)) {
+      const sessionId = crypto.randomBytes(8).toString('hex');
+      const activeSession = { projectHandle: handle, sessionId, startedAt: new Date().toISOString() };
+      await pool.query('UPDATE users SET active_jobber_session = $1 WHERE id = $2',
+        [activeSession, row.id]);
+      return res.json({ ok: true, newBalance: 9999, sessionId, admin: true });
+    }
+
+    const activeSession = row.active_jobber_session;
+    if (activeSession && activeSession.projectHandle === handle) {
+      return res.json({
+        ok: true,
+        newBalance: (row.balance || 0) + (row.purchased || 0),
+        sessionId: activeSession.sessionId,
+        reused: true,
+      });
+    }
+
+    const total = (row.balance || 0) + (row.purchased || 0);
+    if (total <= 0)
+      return res.status(402).json({ error: 'no_credits', upgradeUrl: '/settings#billing' });
+
+    let newBalance = row.balance || 0;
+    let newPurchased = row.purchased || 0;
+    if (newBalance > 0) newBalance--;
+    else newPurchased = Math.max(0, newPurchased - 1);
+
     const sessionId = crypto.randomBytes(8).toString('hex');
-    user.activeJobberSession = { projectHandle: handle, sessionId, startedAt: new Date().toISOString() };
-    saveUsers(users);
-    return res.json({ ok: true, newBalance: 9999, sessionId, admin: true });
+    const newSession = { projectHandle: handle, sessionId, startedAt: new Date().toISOString() };
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        'UPDATE credits SET balance = $1, purchased = $2 WHERE user_id = $3',
+        [newBalance, newPurchased, row.id]
+      );
+      await client.query(
+        'UPDATE users SET active_jobber_session = $1 WHERE id = $2',
+        [newSession, row.id]
+      );
+      await client.query(
+        'INSERT INTO credit_txns (user_id, amount, reason) VALUES ($1, -1, $2)',
+        [row.id, `jobber_session:${handle}`]
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    return res.json({ ok: true, newBalance: newBalance + newPurchased, sessionId });
+  } catch (err) {
+    console.error('[credits/deduct] error:', err.message);
+    res.status(500).json({ error: 'server_error' });
   }
-
-  // Same project as the active session → free (already paid for this session).
-  if (user.activeJobberSession && user.activeJobberSession.projectHandle === handle) {
-    return res.json({
-      ok: true,
-      newBalance: totalCredits(user),
-      sessionId: user.activeJobberSession.sessionId,
-      reused: true,
-    });
-  }
-
-  if (totalCredits(user) <= 0) {
-    return res.status(402).json({
-      error: 'no_credits',
-      upgradeUrl: '/settings#billing',
-    });
-  }
-
-  // Drain monthly allowance first, then purchased.
-  if ((user.creditsBalance || 0) > 0) user.creditsBalance -= 1;
-  else user.creditsPurchased = Math.max(0, (user.creditsPurchased || 0) - 1);
-
-  const sessionId = crypto.randomBytes(8).toString('hex');
-  user.activeJobberSession = { projectHandle: handle, sessionId, startedAt: new Date().toISOString() };
-  user.creditHistory = user.creditHistory || [];
-  user.creditHistory.unshift({
-    ts: new Date().toISOString(),
-    projectHandle: handle,
-    sessionId,
-    action: 'deduct',
-  });
-  if (user.creditHistory.length > 100) user.creditHistory.length = 100;
-  saveUsers(users);
-
-  res.json({ ok: true, newBalance: totalCredits(user), sessionId });
 });
 
 // TODO: integrate Stripe / Solana Pay here. For now this is a placeholder so
@@ -2249,136 +2331,156 @@ app.post('/api/subscription/upgrade', requireAuth, (req, res) => {
 
 // Settings ───────────────────────────────────────────────────────────────────
 
-app.get('/api/settings', requireAuth, (req, res) => {
-  res.json(publicUserSettings(req.user));
+app.get('/api/settings', requireAuth, async (req, res) => {
+  try {
+    const { rows: txns } = await pool.query(
+      'SELECT amount, reason, created_at FROM credit_txns WHERE user_id = $1 ORDER BY created_at DESC LIMIT 10',
+      [req.user.id]
+    );
+    const creditHistory = txns.map(t => ({
+      ts: t.created_at ? t.created_at.toISOString() : null,
+      action: t.amount < 0 ? 'deduct' : 'add',
+      amount: t.amount,
+      reason: t.reason,
+    }));
+    res.json(publicUserSettings({ ...req.user, creditHistory }));
+  } catch (err) {
+    console.error('[settings] error:', err.message);
+    res.status(500).json({ error: 'server_error' });
+  }
 });
 
-app.post('/api/settings/profile', requireAuth, (req, res) => {
+app.post('/api/settings/profile', requireAuth, async (req, res) => {
   const { username, email } = req.body || {};
-  const users = loadUsers();
-  const user = users[req.user.email];
-  if (!user) return res.status(401).json({ error: 'unauthorized' });
-
-  if (typeof username === 'string') {
-    const clean = username.trim().slice(0, 40);
-    if (clean) user.username = clean;
-  }
-  // Email change: validate format, ensure not taken, re-key the record.
-  if (typeof email === 'string') {
-    const nextKey = email.toLowerCase().trim();
-    if (nextKey && nextKey !== user.email) {
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextKey)) {
-        return res.status(400).json({ error: 'invalid_email' });
-      }
-      if (users[nextKey]) return res.status(409).json({ error: 'email_taken' });
-      delete users[user.email];
-      user.email = nextKey;
-      users[nextKey] = user;
+  try {
+    if (typeof username === 'string') {
+      const clean = username.trim().slice(0, 40);
+      if (clean) await pool.query('UPDATE users SET username = $1 WHERE id = $2', [clean, req.user.id]);
     }
+    if (typeof email === 'string') {
+      const nextKey = email.toLowerCase().trim();
+      if (nextKey && nextKey !== req.user.email) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextKey))
+          return res.status(400).json({ error: 'invalid_email' });
+        const { rows } = await pool.query('SELECT id FROM users WHERE email = $1', [nextKey]);
+        if (rows.length > 0) return res.status(409).json({ error: 'email_taken' });
+        await pool.query('UPDATE users SET email = $1 WHERE id = $2', [nextKey, req.user.id]);
+      }
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[settings/profile] error:', err.message);
+    res.status(500).json({ error: 'server_error' });
   }
-  saveUsers(users);
-  res.json({ ok: true });
 });
 
-app.post('/api/settings/password', requireAuth, (req, res) => {
+app.post('/api/settings/password', requireAuth, async (req, res) => {
   const { currentPassword, newPassword } = req.body || {};
   if (!currentPassword || !newPassword) return res.status(400).json({ error: 'missing_fields' });
   if (newPassword.length < 8) return res.status(400).json({ error: 'password_too_short' });
 
-  const users = loadUsers();
-  const user = users[req.user.email];
-  if (!user) return res.status(401).json({ error: 'unauthorized' });
-  if (!verifyPassword(currentPassword, user.password)) {
-    return res.status(401).json({ error: 'wrong_password' });
+  try {
+    const { rows } = await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.user.id]);
+    if (rows.length === 0) return res.status(401).json({ error: 'unauthorized' });
+    if (!verifyPassword(currentPassword, rows[0].password_hash))
+      return res.status(401).json({ error: 'wrong_password' });
+    await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2',
+      [hashPassword(newPassword), req.user.id]);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[settings/password] error:', err.message);
+    res.status(500).json({ error: 'server_error' });
   }
-  user.password = hashPassword(newPassword);
-  saveUsers(users);
-  res.json({ ok: true });
 });
 
-app.post('/api/settings/jobber-skills', requireAuth, (req, res) => {
+app.post('/api/settings/jobber-skills', requireAuth, async (req, res) => {
   const { skills } = req.body || {};
   if (!Array.isArray(skills)) return res.status(400).json({ error: 'skills_array_required' });
   const allowed = new Set(['Community Manager', 'Shiller', 'Meme Creator', 'Moderator']);
   const clean = skills.filter(s => typeof s === 'string' && allowed.has(s)).slice(0, 10);
 
-  const users = loadUsers();
-  const user = users[req.user.email];
-  if (!user) return res.status(401).json({ error: 'unauthorized' });
-  user.jobberSkills = clean;
-  saveUsers(users);
-  res.json({ ok: true, skills: clean });
+  try {
+    await pool.query('UPDATE users SET jobber_skills = $1 WHERE id = $2', [clean, req.user.id]);
+    res.json({ ok: true, skills: clean });
+  } catch (err) {
+    console.error('[settings/jobber-skills] error:', err.message);
+    res.status(500).json({ error: 'server_error' });
+  }
 });
 
-app.post('/api/settings/preferences', requireAuth, (req, res) => {
+app.post('/api/settings/preferences', requireAuth, async (req, res) => {
   const { defaultDataSource, notifications } = req.body || {};
-  const users = loadUsers();
-  const user = users[req.user.email];
-  if (!user) return res.status(401).json({ error: 'unauthorized' });
-
-  if (typeof defaultDataSource === 'string') {
-    const allowed = new Set(['pump', 'dex', 'xjob']);
-    if (allowed.has(defaultDataSource)) user.defaultDataSource = defaultDataSource;
+  try {
+    const parts = [];
+    const params = [];
+    if (typeof defaultDataSource === 'string') {
+      const allowed = new Set(['pump', 'dex', 'xjob']);
+      if (allowed.has(defaultDataSource)) {
+        params.push(defaultDataSource);
+        parts.push(`default_data_source = $${params.length}`);
+      }
+    }
+    if (notifications && typeof notifications === 'object') {
+      params.push(JSON.stringify(notifications));
+      parts.push(`notification_prefs = notification_prefs || $${params.length}::jsonb`);
+    }
+    if (parts.length > 0) {
+      params.push(req.user.id);
+      await pool.query(`UPDATE users SET ${parts.join(', ')} WHERE id = $${params.length}`, params);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[settings/preferences] error:', err.message);
+    res.status(500).json({ error: 'server_error' });
   }
-  if (notifications && typeof notifications === 'object') {
-    user.notificationPrefs = { ...user.notificationPrefs, ...notifications };
-  }
-  saveUsers(users);
-  res.json({ ok: true });
 });
 
 // ── Monthly credit reset cron ───────────────────────────────────────────────
 //
-// Runs hourly. The first time a user is observed past their resetDate, their
-// monthly allowance is refilled (capped by tier rollover rule). Purchased
-// credits are never touched. Admins are skipped entirely.
+// Runs hourly. For each non-admin user whose last_reset_at date has passed,
+// refill their monthly allowance (capped by tier rollover rule).
+// Purchased credits are never touched.
 
-function applyMonthlyReset(user, now = new Date()) {
-  if (!user) return false;
-  if (isAdmin(user)) return false;
-  const reset = user.creditsResetDate ? new Date(user.creditsResetDate + 'T00:00:00Z') : null;
-  if (!reset || reset.getTime() > now.getTime()) return false;
-
-  const tier = user.subscriptionTier || 'free';
-  const allowance = TIER_ALLOWANCE[tier] ?? 3;
-  const stackCap = TIER_MAX_STACK[tier] ?? 6;
-
-  const carry = Math.min(user.creditsBalance || 0, allowance);
-  user.creditsBalance = Math.min(allowance + carry, stackCap);
-  user.creditsResetDate = firstOfNextMonthISO(now);
-  return true;
-}
-
-function runMonthlyResetSweep() {
+async function runMonthlyResetSweep() {
   try {
-    const users = loadUsers();
-    let touched = 0;
     const now = new Date();
-    for (const k of Object.keys(users)) {
-      if (applyMonthlyReset(users[k], now)) touched++;
+    const adminList = [...ADMIN_EMAILS];
+    const { rows } = await pool.query(
+      `SELECT u.id, c.balance, s.plan AS tier
+       FROM users u
+       JOIN credits c ON c.user_id = u.id
+       JOIN subscriptions s ON s.user_id = u.id
+       WHERE c.last_reset_at <= $1
+         AND u.email <> ALL($2::text[])`,
+      [now.toISOString().slice(0, 10), adminList]
+    );
+    if (rows.length === 0) return;
+    let touched = 0;
+    for (const row of rows) {
+      const tier = row.tier || 'free';
+      const allowance = TIER_ALLOWANCE[tier] ?? 3;
+      const stackCap = TIER_MAX_STACK[tier] ?? 6;
+      const carry = Math.min(row.balance || 0, allowance);
+      const newBalance = Math.min(allowance + carry, stackCap);
+      await pool.query(
+        'UPDATE credits SET balance = $1, last_reset_at = $2 WHERE user_id = $3',
+        [newBalance, firstOfNextMonthISO(now), row.id]
+      );
+      touched++;
     }
-    if (touched > 0) {
-      saveUsers(users);
-      console.log(`[credits] monthly reset applied to ${touched} user(s)`);
-    }
+    if (touched > 0) console.log(`[credits] monthly reset applied to ${touched} user(s)`);
   } catch (err) {
     console.warn('[credits] monthly reset sweep failed:', err && err.message);
   }
 }
 
-// Run on boot (catches missed resets after downtime) and then hourly.
 runMonthlyResetSweep();
 setInterval(runMonthlyResetSweep, 60 * 60 * 1000);
 
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ── Privy authentication (parallel to email/password above) ──────────────────
-// /api/auth/privy/verify  — exchanges a Privy access token for the enriched
-//                           user record from Privy's REST API
-// /api/auth/privy/me      — protected route, returns the current Privy user
-//
-// These deliberately live under /api/auth/privy/* so they do NOT collide with
-// the cookie-session GET /api/auth/verify above.
+
 async function fetchPrivyUser(userId) {
   const appId = process.env.PRIVY_APP_ID;
   const appSecret = process.env.PRIVY_APP_SECRET;
@@ -2434,31 +2536,51 @@ app.post('/api/auth/privy/verify', async (req, res) => {
     const raw = await fetchPrivyUser(payload.sub);
     const shaped = shapePrivyUser(raw);
 
-    // Auto-provision a users.json record so all requireAuth routes work for
-    // Privy users without modifying every downstream route.
     if (shaped && shaped.email) {
-      const users = loadUsers();
       const key = shaped.email.toLowerCase().trim();
-      if (!users[key]) {
-        const now = new Date();
-        const userCount = Object.keys(users).length + 1;
-        const earlyAdopter = userCount <= EARLY_ADOPTER_CAP;
-        users[key] = ensureUserFields({
-          email: key,
-          privyUserId: payload.sub,
-          createdAt: now.toISOString(),
-          trialEndsAt: new Date(now.getTime() + TRIAL_DAYS * 86400000).toISOString(),
-          creditsResetDate: firstOfNextMonthISO(now),
-          creditsBalance: earlyAdopter ? EARLY_ADOPTER_BONUS : 3,
-          isEarlyAdopter: earlyAdopter,
-          earlyAdopterNumber: earlyAdopter ? userCount : null,
-        });
-      } else {
-        users[key].privyUserId = payload.sub;
-      }
+      const { rows } = await pool.query('SELECT id FROM users WHERE email = $1', [key]);
       const sessionToken = crypto.randomBytes(32).toString('hex');
-      users[key].sessionToken = sessionToken;
-      saveUsers(users);
+
+      if (rows.length === 0) {
+        const now = new Date();
+        const { rows: [{ n: userCount }] } = await pool.query('SELECT COUNT(*)::int AS n FROM users');
+        const count = userCount + 1;
+        const earlyAdopter = count <= EARLY_ADOPTER_CAP;
+        const trialEndsAt = new Date(now.getTime() + TRIAL_DAYS * 86400000);
+        const creditsBalance = earlyAdopter ? EARLY_ADOPTER_BONUS : 3;
+
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const { rows: [user] } = await client.query(
+            `INSERT INTO users (email, is_early_adopter, early_adopter_number, created_at,
+                                session_token, privy_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+            [key, earlyAdopter, earlyAdopter ? count : null, now, sessionToken, payload.sub]
+          );
+          await client.query(
+            `INSERT INTO subscriptions (user_id, plan, status, trial_ends_at)
+             VALUES ($1, 'free', 'trial', $2)`,
+            [user.id, trialEndsAt]
+          );
+          await client.query(
+            `INSERT INTO credits (user_id, balance, purchased, last_reset_at)
+             VALUES ($1, $2, 0, $3)`,
+            [user.id, creditsBalance, firstOfNextMonthISO(now)]
+          );
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        } finally {
+          client.release();
+        }
+      } else {
+        await pool.query(
+          'UPDATE users SET privy_user_id = $1, session_token = $2 WHERE id = $3',
+          [payload.sub, sessionToken, rows[0].id]
+        );
+      }
       res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
     }
 
