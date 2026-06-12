@@ -2071,6 +2071,38 @@ body.ai-panel-open .ai-bot {
     border-color: rgba(57,255,136,0.35);
 }
 
+/* Live pulse dot next to X Scanner title */
+.xscan-live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green-primary);
+    flex-shrink: 0;
+    animation: xscan-pulse 1.8s ease-in-out infinite;
+}
+@keyframes xscan-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%       { opacity: 0.35; transform: scale(0.75); }
+}
+
+/* Search term pills row */
+.xscan-terms-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 0 22px 14px;
+}
+.xscan-term-pill {
+    background: rgba(57,255,136,0.07);
+    border: 1px solid rgba(57,255,136,0.18);
+    color: var(--green-primary);
+    font-size: 0.72rem;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 20px;
+    letter-spacing: 0.01em;
+}
+
 .jobs-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));

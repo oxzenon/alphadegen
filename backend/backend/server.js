@@ -49,10 +49,13 @@ app.use((req, res, next) => {
 // Real Groq model IDs. Reasoning models (qwen3, deepseek, qwq) return <think>
 // tags which we extract below. Keep this list to currently-supported Groq models
 // — decommissioned ones 400 with `model_decommissioned`.
+// Primary model first — fastest and most reliable for token analysis.
+// qwen3 is last because its <think> block consumes most of max_tokens unless
+// thinking is explicitly disabled (handled in callGroqCompletion).
 const GROQ_MODELS = [
-  'qwen/qwen3-32b',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
   'llama-3.3-70b-versatile',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'qwen/qwen3-32b',
 ];
 const REASONING_MODEL_RE = /deepseek|qwq|qwen3/i;
 
@@ -650,42 +653,57 @@ async function callGroqCompletion(userContent, systemPromptOverride) {
   if (!apiKey) throw new Error('Missing GROQ_API_KEY in backend environment');
 
   const systemPrompt = systemPromptOverride || buildAiSystemPrompt();
+  const TIMEOUT_MS = 28000;
 
   for (const model of GROQ_MODELS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     try {
-      const isReasoningModel = REASONING_MODEL_RE.test(model);
+      const isQwen3 = model.includes('qwen3');
+      const requestBody = {
+        model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user',   content: userContent },
+        ],
+        temperature: 0.3,
+        max_tokens: 1400,
+      };
+      // Disable qwen3's <think> block — without this it burns all tokens on
+      // internal monologue and returns empty visible content.
+      if (isQwen3) requestBody.thinking = { type: 'disabled' };
+
       const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
         },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user',   content: userContent },
-          ],
-          temperature: isReasoningModel ? 0.6 : 0.3,
-          max_tokens: isReasoningModel ? 2000 : 1000,
-        }),
-        timeout: 35000,
+        signal: controller.signal,
+        body: JSON.stringify(requestBody),
       });
+      clearTimeout(timer);
 
       if (!response.ok) {
-        const errText = await response.text();
-        console.warn(`Groq ${model} failed: ${response.status} — ${errText.slice(0, 200)}`);
+        const errText = await response.text().catch(() => '');
+        console.warn(`[groq] ${model} → HTTP ${response.status}: ${errText.slice(0, 300)}`);
+        if (response.status === 429) {
+          const retryAfter = Number(response.headers.get('retry-after') || 0);
+          const wait = Math.min((retryAfter || 2) * 1000, 8000);
+          console.warn(`[groq] rate limited on ${model} — waiting ${wait}ms`);
+          await new Promise(r => setTimeout(r, wait));
+        }
         continue;
       }
 
       const data = await response.json();
       const rawContent = data?.choices?.[0]?.message?.content;
       if (typeof rawContent !== 'string' || !rawContent.trim()) {
-        console.warn(`Groq ${model} returned empty content`);
+        console.warn(`[groq] ${model} returned empty content`);
         continue;
       }
 
-      // Extract <think>...</think> reasoning block (deepseek-r1 / qwq pattern)
+      // Extract <think>...</think> reasoning block (deepseek-r1 / qwq / qwen3 pattern)
       let reasoning = null;
       let text = rawContent;
       const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i);
@@ -694,10 +712,15 @@ async function callGroqCompletion(userContent, systemPromptOverride) {
         text = rawContent.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
       }
 
-      console.log(`Groq ${model} responded (${text.length} chars${reasoning ? ', +reasoning' : ''})`);
+      console.log(`[groq] ${model} ok (${text.length} chars${reasoning ? ', +think' : ''})`);
       return { text, reasoning };
     } catch (err) {
-      console.warn(`Groq ${model} request failed: ${err.message}`);
+      clearTimeout(timer);
+      if (err.name === 'AbortError') {
+        console.warn(`[groq] ${model} timed out after ${TIMEOUT_MS}ms`);
+      } else {
+        console.warn(`[groq] ${model} failed: ${err.message}`);
+      }
       continue;
     }
   }
@@ -707,61 +730,73 @@ async function callGroqCompletion(userContent, systemPromptOverride) {
 
 async function callQwenCompletion(prompt) {
   const apiKey = process.env.QWEN_API_KEY;
-  if (!apiKey) {
-    throw new Error('Missing QWEN_API_KEY in backend environment');
-  }
+  if (!apiKey) throw new Error('Missing QWEN_API_KEY in backend environment');
 
   const model = process.env.QWEN_MODEL || QWEN_MODELS[0];
   const apiBase = process.env.QWEN_API_BASE || 'https://api.qwen.ai/v1/chat/completions';
 
-  const response = await fetch(apiBase, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: 'system', content: 'You are a concise memecoin trading analyst.' },
-        { role: 'user', content: prompt }
-      ],
-      max_tokens: 400,
-      temperature: 0.2,
-    }),
-    timeout: 20000,
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch(apiBase, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: 'You are a concise memecoin trading analyst.' },
+          { role: 'user', content: prompt }
+        ],
+        max_tokens: 400,
+        temperature: 0.2,
+      }),
+    });
+    clearTimeout(timer);
 
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`Qwen failed: ${response.status} ${text}`);
-  }
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      throw new Error(`Qwen HTTP ${response.status}: ${text.slice(0, 200)}`);
+    }
 
-  const data = await response.json();
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content === 'string' && content.trim()) {
-    return { text: content.trim(), reasoning: null };
+    const data = await response.json();
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content === 'string' && content.trim()) {
+      return { text: content.trim(), reasoning: null };
+    }
+    throw new Error('Qwen returned empty content');
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
   }
-  throw new Error('Qwen AI completion returned an unexpected payload');
 }
 
 async function callAiCompletion(userContent) {
   const provider = (process.env.AI_PROVIDER || 'groq').toLowerCase();
+  const hasQwenKey = !!process.env.QWEN_API_KEY;
 
-  if (provider === 'qwen') {
+  if (provider === 'qwen' && hasQwenKey) {
     try {
       return await callQwenCompletion(userContent);
     } catch (err) {
-      console.warn('Qwen failed, falling back to Groq:', err.message);
+      console.warn('[ai] Qwen failed, falling back to Groq:', err.message);
       return await callGroqCompletion(userContent);
     }
   }
 
+  // Default: Groq. Only fall back to Qwen if the key exists.
   try {
     return await callGroqCompletion(userContent);
   } catch (err) {
-    console.warn('Groq failed, falling back to Qwen:', err.message);
-    return await callQwenCompletion(userContent);
+    console.warn('[ai] Groq exhausted all models:', err.message);
+    if (hasQwenKey) {
+      console.warn('[ai] falling back to Qwen');
+      return await callQwenCompletion(userContent);
+    }
+    throw err;
   }
 }
 
@@ -1244,10 +1279,17 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
 });
 
 // ── X Job Scanner (Jobber Mode) ──────────────────────────────────────────────
-const JOBBER_DEFAULT_TAGS = [
-  '#hiring', '#pumpfun', '#CryptoJobs', '#SolanaJobs',
-  '#BaseJobs', '#HiringNow', '#Web3Jobs', '#OpenToWork',
+const JOBBER_DEFAULT_HASHTAGS = [
+  '#solana', '#memecoin', '#crypto', '#Cryptogaming',
+  '#launch', '#memecoins', '#BNB', '#pumpfun', '#moonshot',
 ];
+const JOBBER_DEFAULT_KEYWORDS = [
+  'Let\'s collaborate', 'When tg?', 'Let\'s collab',
+];
+// Combine into a single ordered list used for display / cache key
+const JOBBER_DEFAULT_TAGS = [...JOBBER_DEFAULT_HASHTAGS, ...JOBBER_DEFAULT_KEYWORDS];
+// Shorter cache so the feed feels real-time (2 minutes)
+const APIFY_XSCAN_TTL_MS = 2 * 60 * 1000;
 
 function normalizeApifyTweet(t) {
   if (!t || typeof t !== 'object') return null;
@@ -1277,55 +1319,100 @@ function normalizeApifyTweet(t) {
   };
 }
 
-app.get('/api/x-scan', requireAuth, async (req, res) => {
-  const token = process.env.APIFY_API_TOKEN;
-  const rawActorId = process.env.APIFY_ACTOR_ID || 'apidojo~tweet-scraper';
-  const actorId = rawActorId.replace(/\//g, '~');
-  if (!token) return res.status(503).json({ ok: false, error: 'X Job Scanner is not configured. Set APIFY_API_TOKEN.' });
-
-  const rawTags = (req.query.tags || '').trim();
-  const tags = (rawTags ? rawTags.split(',').map(t => t.trim()).filter(Boolean) : JOBBER_DEFAULT_TAGS)
-    .map(t => t.startsWith('#') ? t : `#${t}`);
-  const cacheKey = [...tags].sort().join('|');
-
-  const cached = cacheGet(apifyCache, cacheKey);
-  if (cached) {
-    console.log('[x-scan] cache hit');
-    return res.json({ ok: true, items: cached.items, cached: true });
-  }
-
-  // Build the correct input payload for the actor.
-  // twitter-scraper-lite uses { searchQueries, tweetsDesired }
-  // tweet-scraper uses { searchTerms, maxItems, sort }
+// Run a single Apify actor call for a batch of search terms and return
+// normalized tweet items. Returns [] on any failure so callers can merge
+// results from multiple batches gracefully.
+async function apifySearch(actorId, terms, apifyToken) {
   const isLite = actorId.includes('twitter-scraper-lite');
   const inputBody = isLite
-    ? { searchQueries: tags, tweetsDesired: 40 }
-    : { searchTerms: tags, maxItems: 40, sort: 'Latest' };
+    ? { searchQueries: terms, tweetsDesired: 20 }
+    : { searchTerms: terms, maxItems: 20, sort: 'Latest' };
+
+  const url = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items?token=${encodeURIComponent(apifyToken)}&timeout=90&memory=256`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 95000);
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify(inputBody),
+    });
+    clearTimeout(timer);
+    if (!r.ok) {
+      const body = await r.text().catch(() => '');
+      console.warn(`[x-scan] apify HTTP ${r.status} for [${terms.join(',')}]:`, body.slice(0, 200));
+      return [];
+    }
+    const raw = await r.json();
+    const list = Array.isArray(raw) ? raw : (raw.items || []);
+    return list.map(normalizeApifyTweet).filter(Boolean);
+  } catch (err) {
+    clearTimeout(timer);
+    console.warn(`[x-scan] apify error for [${terms.join(',')}]:`, err.message);
+    return [];
+  }
+}
+
+app.get('/api/x-scan', requireAuth, async (req, res) => {
+  const apifyToken = process.env.APIFY_API_TOKEN;
+  const rawActorId = process.env.APIFY_ACTOR_ID || 'apidojo~tweet-scraper';
+  const actorId = rawActorId.replace(/\//g, '~');
+  if (!apifyToken) return res.status(503).json({ ok: false, error: 'X Job Scanner is not configured. Set APIFY_API_TOKEN.' });
+
+  // Allow caller to pass custom tags; fall back to full default set
+  const rawTags = (req.query.tags || '').trim();
+  const requestedTags = rawTags
+    ? rawTags.split(',').map(t => t.trim()).filter(Boolean)
+    : JOBBER_DEFAULT_TAGS;
+
+  const cacheKey = [...requestedTags].sort().join('|');
+  const cached = cacheGet(apifyCache, cacheKey);
+  if (cached) {
+    console.log('[x-scan] cache hit —', cached.items.length, 'items');
+    return res.json({ ok: true, items: cached.items, cached: true, fetchedAt: cached.fetchedAt });
+  }
+
+  // Split into batches of 3 terms each and fire in parallel.
+  // This keeps each individual actor run short (~30s) instead of one 2-min run,
+  // and means partial results still arrive even if one batch fails.
+  const BATCH_SIZE = 3;
+  const batches = [];
+  for (let i = 0; i < requestedTags.length; i += BATCH_SIZE) {
+    batches.push(requestedTags.slice(i, i + BATCH_SIZE));
+  }
+
+  console.log(`[x-scan] firing ${batches.length} parallel Apify batch(es) for ${requestedTags.length} terms`);
+  const fetchedAt = new Date().toISOString();
 
   try {
-    const url = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items?token=${encodeURIComponent(token)}&timeout=120&memory=256`;
-    console.log('[x-scan] calling Apify actor:', actorId, 'tags:', tags.join(', '));
-    const apifyRes = await Promise.race([
-      fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(inputBody),
-      }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Apify timeout after 120s — actor may still be running, try again in a moment')), 125000)),
-    ]);
-    if (!apifyRes.ok) {
-      const body = await apifyRes.text().catch(() => '');
-      console.warn('[x-scan] apify non-ok', apifyRes.status, body.slice(0, 300));
-      return res.status(502).json({ ok: false, error: `Apify responded ${apifyRes.status}: ${body.slice(0, 120)}` });
+    const batchResults = await Promise.all(
+      batches.map(batch => apifySearch(actorId, batch, apifyToken))
+    );
+
+    // Merge, deduplicate by tweet id, sort newest first
+    const seen = new Set();
+    const merged = [];
+    for (const batch of batchResults) {
+      for (const item of batch) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          merged.push(item);
+        }
+      }
     }
-    const raw = await apifyRes.json();
-    const list = Array.isArray(raw) ? raw : (raw.items || []);
-    const items = list.map(normalizeApifyTweet).filter(Boolean);
-    console.log('[x-scan] got', list.length, 'raw →', items.length, 'normalized');
-    cacheSet(apifyCache, cacheKey, { items }, APIFY_TTL_MS);
-    return res.json({ ok: true, items, cached: false });
+    merged.sort((a, b) => {
+      const ta = a.postedAt ? Date.parse(a.postedAt) : 0;
+      const tb = b.postedAt ? Date.parse(b.postedAt) : 0;
+      return tb - ta;
+    });
+
+    console.log(`[x-scan] merged ${merged.length} unique items from ${batchResults.map(b => b.length).join('+')} raw`);
+    cacheSet(apifyCache, cacheKey, { items: merged, fetchedAt }, APIFY_XSCAN_TTL_MS);
+    return res.json({ ok: true, items: merged, cached: false, fetchedAt });
   } catch (err) {
-    console.warn('[x-scan] error', err && err.message);
+    console.warn('[x-scan] fatal error:', err.message);
     return res.status(502).json({ ok: false, error: err.message || 'apify error' });
   }
 });
@@ -1657,42 +1744,133 @@ function normalizeDexPair(pair) {
 
 function buildAiSummary(tokens, query) {
   if (!tokens || tokens.length === 0) {
-    return `I couldn't find any live trending memecoin pairs from DexScreener for "${query}" right now. Try again in a few minutes.`;
+    return {
+      summary: `no live pairs found for "${query}" right now. try again in a sec.`,
+      reasoning: null,
+    };
   }
+
+  const fmtMc = (n) => {
+    if (!n || n === 0) return 'N/A';
+    if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000)     return `$${Math.round(n / 100) / 10}k`;
+    return `$${Number(n).toFixed(0)}`;
+  };
+  const fmtNum = (n) => {
+    if (!n || n === 0) return 'N/A';
+    if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1_000)     return `$${(n / 1_000).toFixed(1)}k`;
+    return `$${Number(n).toFixed(2)}`;
+  };
 
   const top = tokens[0];
-  const second = tokens[1];
-  const third = tokens[2];
-  
-  let summary = `**Live Memecoin Intelligence for "${query}"**\n\n`;
-  summary += `Analyzed ${tokens.length} tokens using conviction scoring and rug risk detection.\n\n`;
-  
-  // Top token analysis
-  summary += `**🎯 Top Pick: ${top.name} (${top.symbol})**\n`;
-  summary += `• Conviction Score: ${top.score}/100 (${top.convictionLevel})\n`;
-  summary += `• Rug Risk: ${top.rugRisk} (${top.rugRiskScore}/100)\n`;
-  summary += `• Liquidity: $${top.liquidityUsd.toLocaleString()} | Volume: $${top.volume24h.toLocaleString()}\n`;
-  summary += `• Age: ${top.ageMinutes}m | Transactions: ${top.txCount}\n`;
-  
-  if (top.buySellRatio !== null) {
-    summary += `• Buy/Sell Ratio: ${top.buySellRatio} ${top.buySellRatio > 1 ? '(bullish)' : '(bearish)'}\n`;
-  }
-  
-  // Risk warnings for top pick
-  if (top.riskWarnings && top.riskWarnings.length > 0) {
-    summary += `\n⚠️ **Risk Warnings:**\n`;
-    top.riskWarnings.slice(0, 3).forEach(w => summary += `• ${w}\n`);
-  }
-  
-  // Additional picks
-  if (second && third) {
-    summary += `\n**📊 Also Watch:**\n`;
-    summary += `• ${second.name}: Score ${second.score} | Risk ${second.rugRisk}\n`;
-    summary += `• ${third.name}: Score ${third.score} | Risk ${third.rugRisk}\n`;
-  }
-  
-  summary += `\n**Trading Recommendation:** ${top.riskRecommendation}`;
+  const score = top.score || 0;
+  const rugScore = top.rugRiskScore || 0;
+  const rugLevel = top.rugRisk || 'UNKNOWN';
+  const liq = Number(top.liquidityUsd || 0);
+  const vol = Number(top.volume24h || 0);
+  const mc  = Number(top.marketCap || top.fdv || 0);
+  const buys  = Number(top.buys  || top.txns?.h24?.buys  || 0);
+  const sells = Number(top.sells || top.txns?.h24?.sells || 0);
+  const bsr   = sells > 0 ? (buys / sells).toFixed(2) : buys > 0 ? '∞' : '0';
+  const age   = top.ageMinutes != null ? `${top.ageMinutes}m` : 'unknown';
+  const lpLocked   = top.lpLocked   || top.convictionMetrics?.lpLocked   || false;
+  const renounced  = top.contractRenounced || top.convictionMetrics?.contractRenounced || false;
+  const jupTier    = top.jupiterTier || null;
 
+  // Enforce override rules from system prompt
+  const hasHardFlag = rugScore >= 50
+    || (top.riskFlags || []).some(f => ['HONEYPOT_PATTERN','WASH_TRADING_HIGH_CONFIDENCE','MICRO_LIQUIDITY','MASS_SELL_DUMP'].includes(f))
+    || (!lpLocked && top.ageMinutes != null && top.ageMinutes > 30);
+
+  let convictionLabel;
+  if (hasHardFlag || score < 30)        convictionLabel = score < 30 ? 'VERY BEARISH' : 'NEUTRAL';
+  else if (score >= 90)                 convictionLabel = 'VERY BULLISH';
+  else if (score >= 75)                 convictionLabel = 'BULLISH';
+  else if (score >= 60)                 convictionLabel = 'MODERATELY BULLISH';
+  else if (score >= 45)                 convictionLabel = 'NEUTRAL';
+  else if (score >= 30)                 convictionLabel = 'BEARISH';
+  else                                  convictionLabel = 'VERY BEARISH';
+
+  let sizeLabel;
+  if (hasHardFlag || score < 60)        sizeLabel = 'AVOID or <0.5% lottery only';
+  else if (score >= 90)                 sizeLabel = '2-3% of portfolio';
+  else if (score >= 75)                 sizeLabel = '1-2% of portfolio';
+  else                                  sizeLabel = '0.5-1% of portfolio';
+
+  // Entry trigger
+  let entryTrigger;
+  if (hasHardFlag) {
+    const blocker = !lpLocked && top.ageMinutes > 30 ? 'LP unlocked >30m — dev can drain'
+      : rugScore >= 50 ? `rug risk score ${rugScore}/100`
+      : (top.riskFlags || [])[0] || 'hard structural flag';
+    entryTrigger = `Do not enter — ${blocker}`;
+  } else if (mc > 0) {
+    const support = fmtMc(mc * 0.9);
+    entryTrigger = `Enter on retest of ${support} MC support (current ${fmtMc(mc)} MC)`;
+    if (Number(bsr) > 1.5) entryTrigger = `Enter when BSR holds above ${bsr} with rising volume (currently ${fmtMc(mc)} MC)`;
+  } else {
+    entryTrigger = 'Entry pending — MCap data unavailable';
+  }
+
+  // Stage
+  const stage = top.ageMinutes == null ? 'UNKNOWN'
+    : top.ageMinutes < 10   ? 'SNIPER'
+    : top.ageMinutes < 30   ? 'EARLY_DEGEN'
+    : top.ageMinutes < 120  ? 'GOLDEN_WINDOW'
+    : top.ageMinutes < 360  ? 'TREND_CONFIRMATION'
+    : top.ageMinutes < 1440 ? 'HOURS_OLD'
+    : 'DAY_PLUS';
+
+  const volLiq = liq > 0 ? (vol / liq).toFixed(1) : '?';
+  const liqMcap = mc > 0 && liq > 0 ? ((liq / mc) * 100).toFixed(1) : '?';
+
+  const tldr = `TL;DR: ${convictionLabel} | Score: ${score}/100 | Entry: ${entryTrigger} | Size: ${sizeLabel}`;
+
+  // Body — open on narrative/strongest signal, never "Analyzing the token..."
+  let body = '';
+
+  // Opening: lead with strongest signal
+  if (top.name && mc > 0) {
+    body += `${top.name} (${top.symbol}) at ${fmtMc(mc)} MC`;
+    if (Number(bsr) > 1.5) body += `, BSR ${bsr} — buy pressure is real.`;
+    else if (Number(bsr) < 0.8) body += `, BSR ${bsr} — sells dominating, jeets in control.`;
+    else body += `, BSR ${bsr}.`;
+  }
+
+  // Liquidity
+  body += ` Pool: ${fmtNum(liq)} (${liqMcap}% of MC). LP ${lpLocked ? 'locked ✓' : 'NOT locked ✗'}.`;
+  if (!renounced) body += ' Contract not renounced — dev retains control.';
+
+  // Volume / momentum
+  if (vol > 0) body += ` ${fmtNum(vol)} 24h vol, ${volLiq}x vol/liq churn.`;
+
+  // Age + stage
+  body += ` Token age: ${age} — ${stage} stage.`;
+
+  // Jupiter
+  if (jupTier === 'strict') body += ' Jupiter verified (strict) — strong legitimacy signal.';
+  else if (jupTier === 'unlisted' && top.ageMinutes != null && top.ageMinutes > 30) body += ` Not listed on Jupiter at ${age} old — legitimacy risk.`;
+
+  // Rug flags
+  const flags = (top.riskFlags || []).slice(0, 2);
+  if (flags.length > 0) body += ` Risk flags: ${flags.join(', ')}.`;
+  else if (rugScore < 20) body += ` Rug risk score ${rugScore}/100 — clean structure.`;
+  else body += ` Rug risk score ${rugScore}/100 — caution.`;
+
+  // Socials
+  const hasSocials = top.twitter || top.telegram || top.website;
+  if (!hasSocials) body += ' No socials detected — anonymous launch.';
+
+  // Rankings for multi-token
+  const others = tokens.slice(1, 3);
+  if (others.length > 0) {
+    body += `\n\nAlso on radar: ${others.map(t => `${t.symbol} (${t.score}/100, ${t.rugRisk} risk)`).join(' | ')}.`;
+  }
+
+  body += `\n\nNFA. Position size: ${sizeLabel}.`;
+
+  const summary = `${tldr}\n\n${body.trim()}`;
   return { summary, reasoning: null };
 }
 

@@ -1567,14 +1567,31 @@ function updateJobberStats(items) {
     perMinEls.forEach(el => el.textContent = perMin >= 10 ? Math.round(perMin) : perMin.toFixed(1).replace(/\.0$/, ''));
 }
 
+// Auto-poll handle — cleared when user leaves xjob source
+let xScanPollInterval = null;
+const XSCAN_POLL_MS = 2 * 60 * 1000; // 2 minutes, matches backend cache TTL
+
+function startXScanPoll() {
+    stopXScanPoll();
+    xScanPollInterval = setInterval(() => {
+        const active = (() => { try { return localStorage.getItem('alpha_data_source') || 'dex'; } catch(e) { return 'dex'; } })();
+        if (active !== 'xjob') { stopXScanPoll(); return; }
+        fetchJobs(true); // silent — no full-page spinner, just updates in place
+    }, XSCAN_POLL_MS);
+}
+
+function stopXScanPoll() {
+    if (xScanPollInterval) { clearInterval(xScanPollInterval); xScanPollInterval = null; }
+}
+
 function fetchJobs(silent = false) {
     const main = document.querySelector('.main-content');
     if (!silent && main) {
         main.innerHTML = `
             <div class="loading-container">
                 <div class="loading-spinner"></div>
-                <div>Scanning X for live hiring posts…</div>
-                <div style="margin-top:8px;font-size:0.8rem;color:var(--text-muted)">This can take up to 2 minutes on first load</div>
+                <div>Scanning X for live posts…</div>
+                <div style="margin-top:8px;font-size:0.8rem;color:var(--text-muted)">Firing parallel searches — usually 20–40s</div>
             </div>`;
     }
     fetch('/api/x-scan', { credentials: 'same-origin' })
@@ -1585,41 +1602,60 @@ function fetchJobs(silent = false) {
                 if (main) main.innerHTML = `
                     <div class="error-container">
                         <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
-                        <div class="error-title">X Job Scanner unavailable</div>
+                        <div class="error-title">X Scanner unavailable</div>
                         <div class="error-details">${escapeJobHtml(msg)}</div>
-                        <div style="margin-top: 18px; color: var(--text-muted); font-size: 0.9rem;">Set <code style="color: var(--green-primary);">APIFY_API_TOKEN</code> in <code style="color: var(--green-primary);">backend/backend/.env</code> and restart the server.</div>
+                        <div style="margin-top:18px;color:var(--text-muted);font-size:0.9rem;">Set <code style="color:var(--green-primary);">APIFY_API_TOKEN</code> in <code style="color:var(--green-primary);">backend/backend/.env</code> and restart.</div>
                     </div>`;
                 return;
             }
             const items = Array.isArray(data.items) ? data.items : [];
             lastJobItems = items;
             try { window.lastJobItems = items; } catch (_) {}
-            renderJobs(items);
+            renderJobs(items, data.fetchedAt, data.cached);
             updateJobberStats(items);
+            // Start polling now that we have a successful response
+            startXScanPoll();
         })
         .catch(err => {
             console.error('x-scan fetch failed', err);
-            if (main) main.innerHTML = `
+            if (!silent && main) main.innerHTML = `
                 <div class="error-container">
                     <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
-                    <div class="error-title">Failed to reach X Job Scanner</div>
+                    <div class="error-title">Failed to reach X Scanner</div>
                     <div class="error-details">${escapeJobHtml(err.message || 'network error')}</div>
                 </div>`;
         });
 }
 
-function renderJobs(items) {
+const XSCAN_DEFAULT_TERMS = [
+    '#solana','#memecoin','#crypto','#Cryptogaming',
+    '#launch','#memecoins','#BNB','#pumpfun','#moonshot',
+    "Let's collaborate","When tg?","Let's collab",
+];
+
+function renderJobs(items, fetchedAt, cached) {
     const main = document.querySelector('.main-content');
     if (!main) return;
     main.innerHTML = '';
+
+    // Last-updated label
+    let updatedLabel = '';
+    if (fetchedAt) {
+        const d = new Date(fetchedAt);
+        const hh = d.getHours().toString().padStart(2,'0');
+        const mm = d.getMinutes().toString().padStart(2,'0');
+        const ss = d.getSeconds().toString().padStart(2,'0');
+        updatedLabel = `${hh}:${mm}:${ss}`;
+    }
 
     const header = document.createElement('div');
     header.className = 'jobber-header';
     header.innerHTML = `
         <div class="jobber-header-title">
             <i class="fa-brands fa-x-twitter"></i>
-            <span>X Job Scanner</span>
-            <small>${items.length} live posts · cached 10m</small>
+            <span>X Scanner</span>
+            <span class="xscan-live-dot" title="Auto-refreshes every 2 minutes"></span>
+            <small>${items.length} posts${updatedLabel ? ' · updated ' + updatedLabel : ''}${cached ? ' · cached' : ''}</small>
         </div>
         <div class="jobber-header-actions">
             <button class="jobber-skills-btn" id="jobberSkillsBtn">
@@ -1631,13 +1667,21 @@ function renderJobs(items) {
         </div>`;
     main.appendChild(header);
 
+    // Search term pills
+    const pillsRow = document.createElement('div');
+    pillsRow.className = 'xscan-terms-row';
+    pillsRow.innerHTML = XSCAN_DEFAULT_TERMS.map(t =>
+        `<span class="xscan-term-pill">${escapeJobHtml(t)}</span>`
+    ).join('');
+    main.appendChild(pillsRow);
+
     if (!items.length) {
         const empty = document.createElement('div');
         empty.className = 'jobber-empty';
         empty.innerHTML = `
             <div class="ai-empty-icon">✦</div>
-            <h4>No hiring posts found</h4>
-            <p>The scanner is live but no fresh posts match the default tags. Click Refresh in a few minutes.</p>`;
+            <h4>No posts found yet</h4>
+            <p>The scanner is live across ${XSCAN_DEFAULT_TERMS.length} terms. Auto-refreshes every 2 min — or hit Refresh now.</p>`;
         main.appendChild(empty);
     } else {
         const grid = document.createElement('div');
@@ -1646,7 +1690,10 @@ function renderJobs(items) {
         main.appendChild(grid);
     }
 
-    document.getElementById('jobberRefreshBtn')?.addEventListener('click', () => fetchJobs(false));
+    document.getElementById('jobberRefreshBtn')?.addEventListener('click', () => {
+        stopXScanPoll();
+        fetchJobs(false);
+    });
     document.getElementById('jobberSkillsBtn')?.addEventListener('click', openSkillsEditor);
 }
 
@@ -1955,7 +2002,9 @@ document.addEventListener('click', (e) => {
 window.addEventListener('alpha:sourceChanged', (e) => {
     const src = e?.detail?.source;
     if (src && src !== 'xjob') {
-        // back to token stats view; let normal flow repopulate
+        // Leaving X Scanner — stop the auto-poll
+        stopXScanPoll();
+        // Back to token stats view; let normal flow repopulate
         try { updateSidebarStats(applySidebarFilters(fetchedTokens)); } catch (_) {}
     }
     try { applyAiPanelMode(src); } catch (_) {}
