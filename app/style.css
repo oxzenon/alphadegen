@@ -107,34 +107,38 @@ body{
 
 .logo{
     align-items: center;
-    padding: .5em;
-    /* background: #00D1FF; */
+    padding: .5em 0;
     top: 0;
     left: 0;
-    align-items: center;
 }
 
 .logo figure{
-    /* width: 150px;
-    height: 150px; */
-    /* background: #00D1FF; */
     align-items: center;
     display: flex;
-    /* margin-top: em; */
-    margin-left: -1.5em;
+    gap: 6px;
+    margin: 0;
     top: 0;
     left: 0;
+    max-width: 100%;
+    min-width: 0;
 }
 
 .logo figure img{
-    width: 150px;
-    height: 100px;
+    width: 44px;
+    height: 44px;
+    flex-shrink: 0;
 }
 
 .logo figcaption{
     color: white;
-    margin-left: -1em;
-    font-size: 25px;
+    margin: 0;
+    font-size: 17px;
+    font-weight: 700;
+    line-height: 1.15;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .logo figcaption span{
@@ -143,7 +147,12 @@ body{
 
 .logo figcaption p{
     color: rgba(128, 128, 128, 0.847);
-    font-size: 15px;
+    font-size: 11px;
+    margin: 2px 0 0;
+    font-weight: 400;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .sidebar{
@@ -154,12 +163,14 @@ body{
     left: 0;
     height: 100vh;
     overflow-y: auto;
+    overflow-x: hidden;
     background: #08131D;
     border-right: 1px solid #163040;
     align-items: center;
     transition: all 0.3s ease;
     z-index: 900;
     scrollbar-width: thin;
+    box-sizing: border-box;
 }
 
 .sidebar .logo {
