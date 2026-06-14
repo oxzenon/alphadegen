@@ -147,19 +147,27 @@ body{
 }
 
 .sidebar{
-    float: left;
-    /* border: 1px solid grey; */
     padding: 1em;
-    width: 300px;
-    position: sticky;
+    width: 220px;
+    position: fixed;
     top: 0;
     left: 0;
-    min-height: 100vh;
+    height: 100vh;
+    overflow-y: auto;
     background: #08131D;
     border-right: 1px solid #163040;
     align-items: center;
-    /* align-content: center; */
     transition: all 0.3s ease;
+    z-index: 900;
+    scrollbar-width: thin;
+}
+
+.sidebar .logo {
+    position: sticky;
+    top: 0;
+    background: #08131D;
+    z-index: 2;
+    padding-bottom: .5em;
 }
 
 .sidebar.collapsed {
@@ -281,7 +289,7 @@ body{
 }
 
 .main-content {
-  margin-left: 300px;
+  margin-left: 220px;
   padding: 90px 20px 20px; /* leave space for fixed navbar */
   min-height: 100vh;
 }
@@ -1030,30 +1038,58 @@ body{
     padding: 10px;
 }
 
+/* Search status (loading / no-match placeholders) */
+.search-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 60px 20px;
+}
+.search-status-inner {
+  color: var(--text-muted);
+  font-size: 0.95rem;
+  text-align: center;
+  padding: 24px 28px;
+  background: var(--bg-card);
+  border: 1px solid rgba(255,255,255,0.06);
+  border-radius: 12px;
+  max-width: 480px;
+}
+
 /* Tokens grid and cards */
 .tokens-grid{
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 18px;
+  align-items: stretch;
 }
 .token-card{
   background: var(--bg-card);
-  border-radius: 14px;
+  border-radius: 12px;
   padding: 16px;
   box-shadow: var(--card-shadow);
-  border: 1px solid rgba(255,255,255,0.02);
+  border: 1px solid rgba(255,255,255,0.06);
   position: relative;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 12px;
+  height: 100%;
 }
 
 .token-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
-  position: relative; /* Allow absolute positioning of score */
+}
+
+.token-header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
 }
 
 .token-image {
@@ -1071,6 +1107,7 @@ body{
   flex-direction: column;
   gap: 4px;
   flex: 1;
+  min-width: 0;
 }
 
 .token-name-row {
@@ -1084,25 +1121,63 @@ body{
   font-weight: 700;
   font-size: 1.05rem;
   color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .token-meta{
   color: var(--text-muted);
   font-size: 0.85rem;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
+
+.risk-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.risk-pill-low      { background: rgba(0, 204, 102, 0.15); color: #00cc66; }
+.risk-pill-minimal  { background: rgba(0, 204, 102, 0.10); color: #00cc66; }
+.risk-pill-medium   { background: rgba(255, 165, 0, 0.15); color: #FFA500; }
+.risk-pill-high     { background: rgba(255, 59, 59, 0.15);  color: #FF3B3B; }
+.risk-pill-extreme  { background: rgba(255, 59, 59, 0.20);  color: #FF3B3B; }
+.risk-pill-unknown  { background: rgba(232,240,235,0.08);   color: rgba(232,240,235,0.6); }
 
 .token-stats{
   display: flex;
-  gap: 12px;
+  gap: 14px;
   color: var(--text-secondary);
   font-size: 0.9rem;
   flex-wrap: wrap;
+  align-items: baseline;
+}
+
+.token-stats .metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.token-stats .metric-label {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  opacity: 0.5;
+  text-transform: uppercase;
 }
 
 .token-actions{
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
+  margin-top: auto;
 }
 
 .btn{
@@ -1133,12 +1208,14 @@ body{
 .score-badge{
   background: var(--green-dark);
   color: var(--green-primary);
-  padding: 4px 10px;
+  padding: 6px 12px;
   border-radius: 999px;
   font-weight: 700;
-  font-size: 0.9rem;
+  font-size: 1rem;
   text-align: center;
-  min-width: 40px;
+  min-width: 44px;
+  flex-shrink: 0;
+  align-self: center;
 }
 
 .quality h4{

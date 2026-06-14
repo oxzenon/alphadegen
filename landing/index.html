@@ -7,6 +7,7 @@
     <link rel="icon" type="image/png" href="/img/alpha-icon.png">
     <link rel="stylesheet" type="text/css" href="/landing/style.css">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
+    <script src="https://cdn.jsdelivr.net/npm/tsparticles@2.12.0/tsparticles.bundle.min.js"></script>
 </head>
 <body>
     <nav class="navbar">
@@ -40,12 +41,14 @@
 
 
     <section id="Home">
+        <div id="tsparticles" style="position:absolute;top:0;left:0;width:100%;height:100%;z-index:0;pointer-events:none;"></div>
+        <div class="hero-inner" style="position:relative;z-index:2;">
         <div class="grid">
             <div class="left">
                 <h4>REAL-TIME MEMECOIN INTELLIGENCE</h4>
 
                 <div class="left-content">
-                    <h1>Find Memcoin <span>Alpha</span> Before Everyone Else</h1>
+                    <h1>Find Memcoin <span class="glitch-text" data-text="Alpha">Alpha</span> Before Everyone Else</h1>
                     <P>Track smart wallet, detect trending memecoins, analyze liquidity
                         movements, and discover early opportunities across solana chain. All in one place, for free.
                     </P>
@@ -114,16 +117,17 @@
                                         
             </div>
         </div>
+        </div>
     </section>
 
 
     <div class="scan">
         <div class="modals">
-            <div class="num-2">1.2M+</div><div class="desc-2">Wallet tracked</div>
+            <div class="num-2" data-target="1200000" data-suffix="M+" data-divisor="1000000" data-decimals="1">0M+</div><div class="desc-2">Wallet tracked</div>
         </div>
 
           <div class="modals">
-            <div class="num-2">40k+</div><div class="desc-2">Token Scanned Daily</div>
+            <div class="num-2" data-target="40000" data-suffix="k+" data-divisor="1000" data-decimals="0">0k+</div><div class="desc-2">Token Scanned Daily</div>
           </div>
 
           <div class="modals">
@@ -131,7 +135,7 @@
           </div>
 
             <div class="modals">
-             <div class="num-2">99.9%</div><div class="desc-2">Uptime</div>
+             <div class="num-2" data-target="99.9" data-suffix="%" data-divisor="1" data-decimals="1">0%</div><div class="desc-2">Uptime</div>
            </div>
 
     </div>
@@ -296,7 +300,7 @@
             </div>
 
             <div class="cta-text">
-              <h2>Stop Chasing Pumps.<br>Start Finding <span class="cta-accent">Alpha</span> First.</h2>
+              <h2>Stop Chasing Pumps.<br>Start Finding <span class="cta-accent glitch-text" data-text="Alpha">Alpha</span> First.</h2>
               <p>Join thousands of degens using Alpha Degen to discover the next 100x memecoin.</p>
             </div>
 
@@ -305,7 +309,7 @@
                 <i class="fa-solid fa-bolt"></i> Launch App
               </button>
               <button class="cta-btn-outline">
-                <i class="fa-solid fa-envelope"></i> Join Waitlist
+                <i class="fa-solid fa-bolt"></i> Ape In Free
               </button>
             </div>
 
@@ -460,6 +464,72 @@
           button.classList.add('active');
         });
       });
+
+      // ── Hero particle network (tsParticles) ──
+      if (window.tsParticles && document.getElementById('tsparticles')) {
+        const isMobile = window.innerWidth < 768;
+        tsParticles.load("tsparticles", {
+          background: { color: { value: "transparent" } },
+          fpsLimit: 60,
+          particles: {
+            number: { value: isMobile ? 30 : 60, density: { enable: true, area: 800 } },
+            color: { value: "#00cc66" },
+            opacity: { value: 0.15 },
+            size: { value: { min: 1, max: 2 } },
+            links: {
+              enable: true,
+              color: "#00cc66",
+              opacity: 0.08,
+              distance: 150,
+              width: 1
+            },
+            move: {
+              enable: true,
+              speed: 0.6,
+              direction: "none",
+              random: true,
+              outModes: { default: "bounce" }
+            }
+          },
+          interactivity: {
+            events: {
+              onHover: { enable: true, mode: "grab" },
+              resize: true
+            },
+            modes: {
+              grab: { distance: 140, links: { opacity: 0.25 } }
+            }
+          },
+          detectRetina: true
+        });
+      }
+
+      // ── Stat counter animation on scroll ──
+      const statEls = document.querySelectorAll('[data-target]');
+      if (statEls.length && 'IntersectionObserver' in window) {
+        const statObserver = new IntersectionObserver((entries) => {
+          entries.forEach(entry => {
+            if (!entry.isIntersecting) return;
+            const el = entry.target;
+            const target = parseFloat(el.dataset.target);
+            const suffix = el.dataset.suffix || '';
+            const divisor = parseFloat(el.dataset.divisor || 1);
+            const decimals = parseInt(el.dataset.decimals || 0);
+            const duration = 1800;
+            const start = performance.now();
+            function update(now) {
+              const progress = Math.min((now - start) / duration, 1);
+              const eased = 1 - Math.pow(1 - progress, 3);
+              const current = (target * eased) / divisor;
+              el.textContent = current.toFixed(decimals) + suffix;
+              if (progress < 1) requestAnimationFrame(update);
+            }
+            requestAnimationFrame(update);
+            statObserver.unobserve(el);
+          });
+        }, { threshold: 0.5 });
+        statEls.forEach(el => statObserver.observe(el));
+      }
 
       // Continue-with-Google: delegated handler covers both signup and signin panels.
       document.addEventListener('click', async (e) => {

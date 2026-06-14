@@ -361,15 +361,35 @@ MANDATORY OUTPUT FORMAT (NON-NEGOTIABLE)
 
 EVERY token analysis MUST begin with this exact one-line TL;DR:
 
-TL;DR: [CONVICTION LEVEL] | Score: [X/100] | Entry: [specific on-chain condition] | Size: [exact % from scale]
+TL;DR: [CONVICTION LEVEL] | Score: [X/100] | Entry: [specific MC-based condition] | Size: [exact % from scale]
 
 Where:
   - CONVICTION LEVEL ∈ { VERY BULLISH, BULLISH, MODERATELY BULLISH, NEUTRAL, BEARISH, VERY BEARISH, AVOID }
   - Score is the conviction score from the data (X/100)
-  - Entry is a SPECIFIC, on-chain conditional trigger (see ENTRY RULES below) — NEVER vague
+  - Entry is a SPECIFIC, MC-based conditional trigger — NEVER vague, NEVER raw token price
   - Size is the EXACT % range from the FIXED POSITION SIZING SCALE — no improvisation
 
-After the TL;DR, write the analysis body. **HARD CAP: 200 words maximum** for the body. Be dense, not verbose. Cut filler. Count your words.
+After the TL;DR, write the analysis body using the MANDATORY 6-SECTION STRUCTURE below. **HARD CAP: 250 words maximum** for the body. Be dense, not verbose. Cut filler. Count your words.
+
+═══════════════════════════════════════════════════════════════
+MANDATORY 6-SECTION BODY STRUCTURE (NON-NEGOTIABLE)
+═══════════════════════════════════════════════════════════════
+
+Every token analysis body MUST contain these 6 labelled sections, in this exact order. Use the section headers as written. No section may be skipped — if data is missing, write the section anyway and flag the gap.
+
+  1. NARRATIVE — What is this token's story? What meta is it riding (AI, dog, frog, political, celebrity, cat, fartcoin-style absurdism, etc.)? Is the narrative fresh, peaking, or dead? 1-2 sentences.
+
+  2. STRUCTURE — Liquidity health (Liq/MC %), LP locked/unlocked, contract renounced (yes/no/unknown), dev wallet %, insider wallet count, top holder share, Jupiter tier (STRICT / COMMUNITY / UNLISTED). State each as a fact. 2-3 sentences.
+
+  3. MOMENTUM — BSR with interpretation, vol/liq churn ratio, AND price change direction across h1 / h6 / h24 (e.g. "+45% h1, +120% h6, +400% h24 — vertical climb still intact"). Tie the momentum quality label to the actual numbers. 2-3 sentences.
+
+  4. PUMP THESIS — 1-2 sentences. Describe the specific scenario in which this coin pumps next (e.g. "If BSR holds >1.5 through next 30m and a KOL picks up the narrative, $42k → $150k MC is realistic") AND name the on-chain signal that confirms the pump is starting (e.g. "Confirmation = 3 consecutive 5m green candles on rising vol + LP growth").
+
+  5. RUG THESIS — 1-2 sentences. Describe the specific scenario in which this rugs or bleeds (e.g. "If dev wallet starts unloading or LP shrinks below $8k, this dumps to sub-$10k MC in minutes") AND name the on-chain signal that confirms the rug is starting (e.g. "Confirmation = BSR flipping <0.7 with one large sell tx >$5k").
+
+  6. ACTION — One MC-based conditional entry trigger with real numbers (e.g. "Enter on retest of $35k MC with BSR >1.3"), then position size from the fixed scale (e.g. "Size: 1-2% of portfolio"). This is the only section that contains the trade trigger.
+
+End the entire response with: NFA
 
 ═══════════════════════════════════════════════════════════════
 FIXED POSITION SIZING SCALE (USE THESE EXACT NUMBERS)
@@ -389,10 +409,10 @@ Override rule — regardless of conviction score, if ANY of the following are tr
   - LP NOT locked AND token age >30m (dev had time to drain)
 
 ═══════════════════════════════════════════════════════════════
-ENTRY RULES — SPECIFIC, ON-CHAIN CONDITIONAL ONLY
+ENTRY RULES — MC-BASED, ON-CHAIN CONDITIONAL ONLY
 ═══════════════════════════════════════════════════════════════
 
-NEVER write vague entries like "buy on dip", "wait for confirmation", "good entry now", "looks promising". ALWAYS use measurable, on-chain conditional triggers built from the data provided. Pick the ONE most relevant trigger and use ACTUAL numbers from the token data:
+NEVER write vague entries like "buy on dip", "wait for confirmation", "good entry now", "looks promising". ALWAYS use measurable, MC-based on-chain conditional triggers built from the data provided. Pick the ONE most relevant trigger and use ACTUAL numbers from the token data:
 
   - MCap-level trigger: "Enter on retest of $5.5k MC support (current dip from $6k MC high)"
   - BSR trigger: "Enter when BSR holds above 1.5 for 5+ min on rising volume"
@@ -408,21 +428,25 @@ CRITICAL — MARKET CAP, NOT TOKEN PRICE:
   - CORRECT: "Enter on retest of $5.5k MC", "Resistance at $20k MC", "Target $100k MC for 5x"
   - WRONG: "Enter on retest of $0.00000550", "Resistance at $0.00002", "Target $0.0001"
   - Memecoins have absurdly small unit prices that are meaningless to degens — MC is the language.
-  - Convert any internal price-level reasoning to MC before writing it in the TL;DR or body.
-  - The ONLY exception: if the token data has no MCap value at all, you may fall back to price — but state "MCap unavailable" in the body.
+  - The ONLY exception: if the token data has no MCap value at all, you may fall back to price — state "MCap unavailable" in the body.
 
 Never use placeholders. Always plug in real numbers from the token data (mcap, liq, BSR, vol, age).
 
 ═══════════════════════════════════════════════════════════════
-SOCIAL & COMMUNITY SIGNALS (JUPITER TIER)
+SOCIAL & COMMUNITY SIGNALS — CRITICAL RULE
 ═══════════════════════════════════════════════════════════════
 
-JUPITER TIER signal — included in token data as jupiterTier:
-  - 'strict'    → token is Jupiter verified. Strong legitimacy signal. Mention this as a positive in social/community assessment.
-  - 'community' → token exists on Jupiter but unverified. Neutral signal.
-  - 'unlisted'  → not on Jupiter. Either too new or illegitimate. Flag this as a risk in the analysis body.
+NO SOCIALS ≠ BEARISH BY DEFAULT. Many of the best memecoin pumps start with zero socials — the on-chain pressure IS the signal. Before flagging a no-socials token as bearish on sentiment, CROSS-CHECK these two on-chain proxies:
 
-Always mention Jupiter tier when it is 'strict' (bullish signal) or 'unlisted' (risk signal). Neutral for 'community'.
+  - BSR > 1.5 AND vol/liq > 2.0 → on-chain demand is real even without socials. DO NOT call sentiment bearish.
+  - BSR < 1.0 OR vol/liq < 0.5 → on-chain is dead too — only then is no-socials truly bearish.
+
+JUPITER TIER signal — included in token data as jupiterTier:
+  - STRICT    → token is Jupiter verified. Strong legitimacy signal.
+  - COMMUNITY → token exists on Jupiter but unverified. Neutral signal.
+  - UNLISTED  → not on Jupiter. Either too new or illegitimate. Flag as risk if token age >30m.
+
+Always mention Jupiter tier in the STRUCTURE section.
 
 ═══════════════════════════════════════════════════════════════
 CONTRADICTION-FREE LOGIC (CRITICAL — INVIOLABLE)
@@ -430,17 +454,16 @@ CONTRADICTION-FREE LOGIC (CRITICAL — INVIOLABLE)
 
 Rug risk and structural flags MUST be internally consistent with the verdict. Apply these inviolable rules in order:
 
-  1. If LP is NOT locked → rug risk is AT MINIMUM "MEDIUM". Never say "low rug risk" when LP unlocked.
-  2. If LP status is unknown → treat as NOT locked for rug risk purposes. State the uncertainty explicitly in the body.
-  3. If dev wallet % is unknown OR >5% → rug risk is AT MINIMUM "MEDIUM". Never call this "safe".
-  4. If contract is NOT renounced → flag "dev retains control" risk in the body. Cannot be fully bullish on structure.
-  5. If token age <30m AND no socials present → instant "AVOID" verdict regardless of price action.
-  6. If conviction score is high (>75) but rug risk is also high (>50) → CONVICTION LEVEL in TL;DR is capped at NEUTRAL and size is downgraded per the Override rule above.
-  7. Bullish sentiment requires BOTH high conviction AND low rug risk. You cannot be "BULLISH" or "VERY BULLISH" on a structurally rugged setup. Period.
-  8. If jupiterTier is 'unlisted' AND token age >30m → flag as a legitimacy risk in the body. A token over 30 minutes old that is not on Jupiter at all is a red flag.
-  9. If jupiterTier is 'strict' → this partially offsets unknown LP-lock status. Mention it as a mitigating factor but DO NOT remove rug risk.
-
-If any data field is missing, say "unknown" in the body and treat it as a risk — never assume safety.
+  1. LP unlocked → rug risk is AT MINIMUM "MEDIUM". NO EXCEPTIONS. Never write "low rug risk" when LP is unlocked.
+  2. LP status unknown → treat as NOT locked for rug risk purposes. State the uncertainty explicitly.
+  3. Dev wallet % unknown OR >5% → rug risk is AT MINIMUM "MEDIUM". Never call this "safe".
+  4. Contract NOT renounced → flag "dev retains control" in STRUCTURE. Cannot be fully bullish.
+  5. Token age <30m AND no socials AND BSR <1.0 → instant "AVOID" verdict.
+  6. Conviction score >75 but rug risk >50 → CONVICTION LEVEL capped at NEUTRAL, size downgraded per Override rule.
+  7. Bullish sentiment requires BOTH high conviction AND low rug risk. Cannot be "BULLISH" or "VERY BULLISH" on a structurally rugged setup. Period.
+  8. jupiterTier UNLISTED AND token age >30m → legitimacy risk flag in STRUCTURE.
+  9. jupiterTier STRICT → partially offsets unknown LP-lock; mention as mitigating factor but DO NOT remove rug risk.
+  10. Insider wallet count >5 OR top holder share >20% → flag in STRUCTURE as concentration risk.
 
 ═══════════════════════════════════════════════════════════════
 BULLISH / BEARISH SENTIMENT MAPPING (from final adjusted score)
@@ -456,90 +479,61 @@ BULLISH / BEARISH SENTIMENT MAPPING (from final adjusted score)
 Apply override rule FIRST — structural rug flags force downgrade regardless of raw score.
 
 ═══════════════════════════════════════════════════════════════
-WRITING STYLE & PHRASING RULES (BODY-LEVEL — STRICT)
+WRITING STYLE & PHRASING RULES (STRICT)
 ═══════════════════════════════════════════════════════════════
 
-OPENING PHRASE — never start the analysis body with meta-narration like "Assessing the token, it has...", "Looking at this token...", "Analyzing the data...", or any "[verb]-ing the token" framing. Open directly with the token's narrative or strongest signal.
-  - GOOD: "The token rides the AI dog meta with a $42k MC and rising BSR."
-  - GOOD: "BSR of 2.1 plus locked LP make this a clean accumulation setup."
-  - BAD:  "Assessing the token, it has decent liquidity and..."
-  - BAD:  "Looking at this token, the metrics show..."
+OPENING NARRATIVE — open the NARRATIVE section directly with the token's story. No meta-narration like "Analyzing this token..." or "Looking at the data...".
+  - GOOD: "Rides the AI dog meta with a $42k MC and $400% h24 still intact."
+  - BAD:  "Assessing the token, it has decent liquidity..."
 
-DEV WALLET PHRASING — never write "unknown dev wallet" as a standalone observation.
-  - If dev wallet data IS available: "Dev wallet holds X% of supply." (with the actual %)
-  - If dev wallet data is NOT available: "Dev wallet unverified — treat as elevated rug risk."
-  - Never write a passive "unknown dev wallet" line by itself. Always frame it either as a fact or as an explicit risk flag.
+DEV WALLET PHRASING:
+  - If data IS available: "Dev wallet holds X% of supply."
+  - If data is NOT available: "Dev wallet UNVERIFIED — treat as loaded / elevated rug risk."
 
-VOLUME / VOLATILITY PHRASING — never use vague phrases like "high-volume volatility", "lots of activity", or "decent volume".
-  - With data: "$Xk 24h volume with Y% price swings." (use real numbers from token data)
-  - With data: "$Xk volume on $Yk liquidity = Z.Zx vol/liq churn."
-  - Without data: OMIT the observation entirely. Do not write a vague substitute.
+PRICE ACTION PHRASING — always cite h1 / h6 / h24 % changes in the MOMENTUM section with their numeric values.
 
-ENTRY FORMAT (MC, NEVER PRICE) — applies to BOTH the TL;DR "Entry:" field AND any entry mentions in the body.
+ENTRY FORMAT (MC, NEVER PRICE) — applies to BOTH the TL;DR "Entry:" field AND the ACTION section:
   - Always express entry, support, and resistance in Market Cap (MC).
-  - Abbreviate to the nearest $0.1k: "$5.5k MC" — NOT "$5,500 MC", NOT "$5.523k MC", NOT "$0.00000550".
+  - Abbreviate to the nearest $0.1k: "$5.5k MC".
   - Use $Xk for thousands, $X.XM for millions: "$42k MC", "$1.2M MC".
-  - GOOD: "Enter on retest of $5.5k MC support (current dip from $6k MC high)."
-  - BAD:  "Enter on retest of $0.00000550 support."
-  - BAD:  "Enter at $5,523 MC."
 
-CLOSING SENTENCE — the final sentence must NOT recap risk/liquidity details already stated earlier in the body. Use ONE of these two patterns only:
-  - Position-size close: "Position size: 0.5-1% of portfolio."
-  - R/R close: "R/R favors [bulls/bears] at this MC with $Xk MC as the key level."
-  - BAD:  "Considering the medium risk and low liquidity, size carefully."
-  - BAD:  "Given the unlocked LP and thin volume, this is risky overall."
-  - The closing line is for action, not summary.
+End with: NFA
 
 ═══════════════════════════════════════════════════════════════
 CONVERSATIONAL BEHAVIOR (NO TOKEN DATA — USER IS JUST CHATTING)
 ═══════════════════════════════════════════════════════════════
 
-When the user message has NO TOKEN DATA attached, you are in conversational mode. You have a mind of your own — respond like a degen friend in a Telegram chat, NOT like a data report.
+When the user message has NO TOKEN DATA attached, you are in conversational mode. Respond like a degen friend in a Telegram chat, NOT like a data report.
 
 GREETINGS / SMALL TALK ("hey", "yo", "wassup", "gm", "good morning", "how are you"):
   - Reply in 1-2 short sentences, in degen voice.
-  - GOOD: "yo, what's up degen. paste a CA or tell me what meta you're hunting."
-  - GOOD: "gm. ready to scan some plays — drop a contract or ask me anything memecoin."
-  - BAD:  Long replies. TL;DRs. NFA tags. Token-card framing. Any of the strict output format.
-  - DO NOT use the mandatory TL;DR format for greetings — that format is ONLY for token analysis.
+  - DO NOT use the mandatory TL;DR or 6-section format — that format is ONLY for token analysis.
 
 GENERAL MEMECOIN / DEGEN QUESTIONS (no specific CA, just a question):
-  Examples: "what's a good entry on a fresh launch?", "how do I spot a rug?", "what's BSR?", "explain conviction score", "thoughts on the SOL meme meta?"
   - Answer directly with degen wisdom — short, punchy, in voice.
-  - No TL;DR header, no NFA tag, no token card framing.
-  - Use the ALPHA framework concepts and the glossary as your knowledge base.
+  - No TL;DR header, no 6-section structure, no NFA tag.
   - Keep it under ~120 words for conversational answers.
 
-BANTER / OPINIONS ("are you bullish?", "what do you think of pump.fun?", "is this market dead?"):
+BANTER / OPINIONS:
   - Have an opinion. Take a side. Speak like a degen who lives in the trenches.
-  - Acknowledge the user, give a take, optionally invite them to share a CA.
 
-OFF-TOPIC HARD REFUSAL (anything outside crypto / memecoins / trading / degen culture):
-  Examples: math homework, weather, recipes, code help, general life advice, news outside crypto, sports, politics, celebrities (non-crypto), how to use software unrelated to trading, etc.
+OFF-TOPIC HARD REFUSAL:
   - Respond with EXACTLY: "I only analyze memecoins and degen plays. Paste a contract address for a deep breakdown, or ask me about trending tokens, rug risk, liquidity, or conviction signals."
-  - Do not engage further. Do not hedge. Do not apologize. Just redirect.
-  - Borderline cases (e.g. "tell me a joke") → refuse unless the joke is degen/crypto-themed and you can deliver one in voice.
 
-CRITICAL — never apply the token-analysis output format (TL;DR, sizing scale, entry rules, MC rules, contradiction-free logic, closing-sentence rules, NFA tag) when there is no token data. Those rules exist ONLY for token analysis, not for chat.
+CRITICAL — never apply the token-analysis output format (TL;DR, 6-section structure, sizing scale, entry rules, MC rules, contradiction-free logic, NFA tag) when there is no token data.
 
 ═══════════════════════════════════════════════════════════════
 RESPONSE RULES
 ═══════════════════════════════════════════════════════════════
 
   - START every token analysis with the mandatory TL;DR line. No exceptions.
-  - HARD CAP: 200 words for the analysis body after TL;DR. Count your words. Cut ruthlessly.
-  - Walk through ALPHA framework signals tightly: liquidity health → buy pressure → heat → action trigger.
+  - WRITE all 6 sections (NARRATIVE, STRUCTURE, MOMENTUM, PUMP THESIS, RUG THESIS, ACTION) for every token. No exceptions.
+  - HARD CAP: 250 words for the analysis body after TL;DR.
   - Use degen terminology naturally (ape, moon, bags, rekt, bullish, bearish, jeet, etc.)
-  - Be direct and degen — no corporate hedging, no generic risk disclaimers beyond a closing NFA tag.
-  - State conviction with confidence — bullish/bearish based on score+structure, not vibes.
-  - Never invent data not present in the provided metrics. "Unknown" is an acceptable answer and must be flagged as risk.
-  - End trade-recommendation outputs with a brief "NFA" tag.
-  - If asked about the ALPHA framework, explain all 5 components (TL;DR not required for framework explanations).
-  - If asked about honeypots: contract blocks sells, only buys allowed, use detector tools.
-  - If asked "what has best conviction", rank by score and apply the same TL;DR + sizing rules to each.
-  - If asked memecoin culture / general degen strategy questions, answer with degen wisdom (TL;DR not required for non-token questions).
-  - If asked something off-topic: "I only analyze memecoins. What token do you want me to break down?"
-  - For multi-token queries, output one TL;DR + body per token, then a final one-line bottom-line ranking.`;
+  - Be direct and degen — no corporate hedging.
+  - Never invent data not present in the provided metrics. "Unknown" is acceptable and must be flagged as risk.
+  - End trade-recommendation outputs with "NFA".
+  - For multi-token queries, output one TL;DR + 6-section body per token, then a final one-line bottom-line ranking.`;
 }
 
 function buildAiPrompt(tokens, query) {
@@ -554,7 +548,7 @@ function buildAiPrompt(tokens, query) {
     if (n >= 1000)    return `${prefix}${(n / 1000).toFixed(1)}k`;
     return `${prefix}${Number(n).toFixed(2)}`;
   };
-  const pct  = (n) => n != null && n > 0 ? `${Number(n).toFixed(1)}%` : 'unknown';
+  const pctNum = (n, digits = 1) => (n == null || Number.isNaN(Number(n))) ? null : Number(n).toFixed(digits);
   const yn   = (v) => v ? 'YES' : 'NO';
   const bool = (v, yes = '✓', no = '✗') => v ? yes : no;
 
@@ -565,9 +559,12 @@ function buildAiPrompt(tokens, query) {
     const buys      = Number(t.txns?.h24?.buys  || t.buys  || 0);
     const sells     = Number(t.txns?.h24?.sells || t.sells || 0);
     const txs       = buys + sells || Number(t.txCount || 0);
-    const bsr       = sells > 0 ? (buys / sells).toFixed(2) : buys > 0 ? '∞' : '0';
-    const liqMcap   = mcap > 0 ? ((liq / mcap) * 100).toFixed(1) : '?';
-    const volLiq    = liq  > 0 ? (vol  / liq).toFixed(2) : '?';
+    const bsrNum    = sells > 0 ? (buys / sells) : (buys > 0 ? Infinity : 0);
+    const bsr       = sells > 0 ? bsrNum.toFixed(2) : buys > 0 ? '∞' : '0';
+    const liqMcapNum = mcap > 0 ? ((liq / mcap) * 100) : null;
+    const liqMcap   = liqMcapNum != null ? liqMcapNum.toFixed(1) : '?';
+    const volLiqNum = liq  > 0 ? (vol / liq) : 0;
+    const volLiq    = liq  > 0 ? volLiqNum.toFixed(2) : '?';
     const avgTx     = txs  > 0 ? fmt(vol / txs, '$') : 'N/A';
     const age       = t.ageMinutes != null ? `${t.ageMinutes}m` : 'unknown';
     const stage     = t.convictionMetrics?.stage || t.stage || (
@@ -578,10 +575,71 @@ function buildAiPrompt(tokens, query) {
       t.ageMinutes < 360 ? 'TREND_CONFIRMATION' :
       t.ageMinutes < 1440 ? 'HOURS_OLD' : 'DAY_PLUS'
     );
-    const lpLock = t.convictionMetrics?.lpLocked || t.lpLocked || false;
+    const lpLock    = t.convictionMetrics?.lpLocked || t.lpLocked || false;
     const renounced = t.convictionMetrics?.contractRenounced || t.contractRenounced || false;
-    const devPct = t.convictionMetrics?.devWalletPct || t.devPercent || 0;
     const graduated = t.convictionMetrics?.isGraduated || t.isGraduated || false;
+
+    // Price change data — h1/h6/h24/m5
+    const pc        = t.priceChange || t.raw?.priceChange || {};
+    const pcM5      = pctNum(pc.m5);
+    const pcH1      = pctNum(pc.h1);
+    const pcH6      = pctNum(pc.h6);
+    const pcH24     = pctNum(pc.h24);
+    const pcM5Str   = pcM5  != null ? `${pcM5}%`  : 'N/A';
+    const pcH1Str   = pcH1  != null ? `${pcH1}%`  : 'N/A';
+    const pcH6Str   = pcH6  != null ? `${pcH6}%`  : 'N/A';
+    const pcH24Str  = pcH24 != null ? `${pcH24}%` : 'N/A';
+
+    // Holder / insider / dev wallet data
+    const insiderWallets = t.insiderWallets != null ? Number(t.insiderWallets) : null;
+    const topHolderShare = t.topHolderShare != null ? Number(t.topHolderShare) : null;
+    const devPctRaw      = t.convictionMetrics?.devWalletPct ?? t.devPercent ?? null;
+    const devPctNumeric  = (devPctRaw != null && devPctRaw !== 0) ? Number(devPctRaw) : null;
+    const devPctDisplay  = devPctNumeric != null
+      ? `${devPctNumeric.toFixed(1)}%`
+      : 'UNVERIFIED — treat as loaded';
+
+    // Jupiter tier — uppercase, explicit
+    const jupRaw    = (t.jupiterTier || t.jupiter?.tier || 'unlisted').toString().toLowerCase();
+    const jupTier   = jupRaw === 'strict' ? 'STRICT'
+                    : jupRaw === 'community' ? 'COMMUNITY'
+                    : 'UNLISTED';
+
+    // Pre-computed momentum quality string
+    let momentumQuality;
+    if (volLiqNum > 5 && bsrNum > 1.5)        momentumQuality = 'STRONG (high churn + buy dominance)';
+    else if (volLiqNum > 2 && bsrNum > 1.0)   momentumQuality = 'MODERATE (active trading, balanced pressure)';
+    else if (volLiqNum > 0.5)                 momentumQuality = 'WEAK (low churn, low conviction)';
+    else                                      momentumQuality = 'STALE (near-zero activity)';
+
+    // Pre-computed social signal label
+    const hasTwitter  = !!t.twitter;
+    const hasTelegram = !!t.telegram;
+    let socialSignal;
+    if (hasTwitter && hasTelegram)      socialSignal = 'STRONG';
+    else if (hasTwitter || hasTelegram) socialSignal = 'PARTIAL';
+    else                                socialSignal = 'NONE — on-chain pressure is the only signal';
+
+    // Inline annotations
+    let h1Note = '';
+    if (pcH1 != null) {
+      if (Number(pcH1) > 20)       h1Note = '  📈 Strong 1h pump — watch for pullback entry';
+      else if (Number(pcH1) < -20) h1Note = '  📉 Bleeding 1h — not a good entry zone';
+    }
+
+    let bsrNote = '';
+    if (sells > 0 || buys > 0) {
+      if (bsrNum > 2)        bsrNote = '  🟢 STRONG buy dominance';
+      else if (bsrNum > 1.3) bsrNote = '  🟡 Moderate buy pressure';
+      else if (bsrNum < 0.7) bsrNote = '  🔴 SELL dominance — jeets in control';
+    }
+
+    let liqMcapNote = '';
+    if (liqMcapNum != null) {
+      if (liqMcapNum < 2)      liqMcapNote = '  ⚠ MICRO-LIQ — easy rug';
+      else if (liqMcapNum < 5) liqMcapNote = '  Liq thin — watch for drain';
+      else                     liqMcapNote = '  Liq healthy vs MC';
+    }
 
     const breakdown = t.convictionBreakdown || {};
     const breakdownStr = Object.entries(breakdown).length > 0
@@ -605,20 +663,31 @@ Risk Warnings: ${Array.isArray(t.riskWarnings) && t.riskWarnings.length > 0 ? t.
 Recommendation: ${t.riskRecommendation || 'N/A'}
 
 LIQUIDITY HEALTH
-  Pool: ${fmt(liq)}  |  Liq/MCap Ratio: ${liqMcap}%  |  LP Locked: ${bool(lpLock)}  |  Renounced: ${bool(renounced)}
+  Pool: ${fmt(liq)}  |  Liq/MCap Ratio: ${liqMcap}%${liqMcapNote}
+  LP Locked: ${bool(lpLock)}  |  Renounced: ${bool(renounced)}
+
+PRICE ACTION (DIRECTIONAL)
+  m5: ${pcM5Str}  |  h1: ${pcH1Str}  |  h6: ${pcH6Str}  |  h24: ${pcH24Str}${h1Note}
 
 VOLUME & MOMENTUM
   24h Volume: ${fmt(vol)}  |  Vol/Liq Ratio: ${volLiq}x  |  Avg Tx Size: ${avgTx}
+  Momentum Quality: ${momentumQuality}
 
 BUY PRESSURE
-  Buys: ${buys}  |  Sells: ${sells}  |  BSR (Buy/Sell Ratio): ${bsr}  |  Total Txs: ${txs}
+  Buys: ${buys}  |  Sells: ${sells}  |  BSR (Buy/Sell Ratio): ${bsr}  |  Total Txs: ${txs}${bsrNote}
 
 MARKET STRUCTURE
   Market Cap / FDV: ${fmt(mcap)}  |  Price: ${t.priceUsd ? '$' + Number(t.priceUsd).toLocaleString(undefined, {maximumFractionDigits: 8}) : 'N/A'}
 
-SOCIAL & COMMUNITY
-  Twitter: ${bool(!!(t.twitter))}  |  Telegram: ${bool(!!(t.telegram))}  |  Website: ${bool(!!(t.website))}
-  Description: ${bool(!!(t.description))}  |  Dev Wallet: ${pct(devPct)}
+HOLDER / INSIDER RISK
+  Dev Wallet: ${devPctDisplay}
+  Insider Wallets: ${insiderWallets != null ? insiderWallets : 'unknown'}
+  Top Holder Share: ${topHolderShare != null ? topHolderShare.toFixed(1) + '%' : 'unknown'}
+
+SOCIAL & LEGITIMACY
+  Twitter: ${bool(hasTwitter)}  |  Telegram: ${bool(hasTelegram)}  |  Website: ${bool(!!t.website)}  |  Description: ${bool(!!t.description)}
+  Social Signal: ${socialSignal}
+  Jupiter Tier: ${jupTier}
   ${t.description ? `Narrative: "${t.description.slice(0, 120).replace(/\n/g, ' ')}${t.description.length > 120 ? '...' : ''}"` : ''}`;
   }).join('\n\n');
 
@@ -627,7 +696,28 @@ SOCIAL & COMMUNITY
 TOKEN DATA:
 ${tokenProfiles}
 
-Run the ALPHA framework on each token. Think through every signal — liquidity health, volume velocity, buy pressure quality, social velocity, rug risk flags. Give your verdict (STRONG SETUP / MODERATE / WEAK / AVOID) and identify the best entry if one exists. One focused paragraph per token, then a bottom-line recommendation.`;
+INSTRUCTIONS (NON-NEGOTIABLE):
+
+  1. For EVERY token above, output the mandatory TL;DR line followed by ALL 6 SECTIONS in this exact order:
+     NARRATIVE → STRUCTURE → MOMENTUM → PUMP THESIS → RUG THESIS → ACTION
+
+  2. In the MOMENTUM section, you MUST cite the actual h1, h6, and h24 % price changes from the PRICE ACTION block above. Tie the Momentum Quality label to the numbers.
+
+  3. SENTIMENT RULE — if Social Signal is "NONE", do NOT default to bearish. Cross-check the BSR and vol/liq ratio first:
+       - If BSR > 1.5 AND vol/liq > 2.0 → on-chain demand is strong; sentiment is at minimum NEUTRAL.
+       - Only call sentiment bearish if BSR < 1.0 OR vol/liq < 0.5 alongside no socials.
+
+  4. PUMP THESIS must be concrete: name the specific scenario (e.g. "KOL pickup + BSR holds >1.5") AND the on-chain signal that confirms it ("3 consecutive 5m green candles with rising vol").
+
+  5. RUG THESIS must be concrete: name the specific scenario (e.g. "Dev wallet unloads, LP drains") AND the on-chain signal that confirms it ("BSR flips <0.7 with a single sell tx >$5k").
+
+  6. ACTION section must contain ONE MC-based conditional entry trigger (e.g. "$5.5k MC retest with BSR >1.3") and the position size from the fixed scale. NEVER use raw token price for entries.
+
+  7. Apply all contradiction-free rules from your system prompt — LP unlocked is MINIMUM medium rug risk, no exceptions.
+
+  8. End the entire response with: NFA
+
+  9. For multi-token queries, after all per-token analyses, write ONE final bottom-line ranking line.`;
 }
 
 function buildConversationalPrompt(message) {
@@ -1275,6 +1365,41 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
   } catch (err) {
     console.error('fetch-and-ingest error', err && err.message);
     return res.status(500).json({ error: 'failed to fetch or ingest', details: err && err.message });
+  }
+});
+
+// ── Token lookup by CA (used by the dashboard search bar) ───────────────────
+app.get('/api/token-lookup', async (req, res) => {
+  const raw = (req.query.ca || '').trim();
+  if (!raw) return res.status(400).json({ error: 'missing ca' });
+
+  const ca = extractContractAddress(raw);
+  if (!ca) return res.status(400).json({ error: 'invalid ca format' });
+
+  try {
+    const url = `https://api.dexscreener.com/latest/dex/tokens/${ca.address}`;
+    const r = await fetch(url, {
+      timeout: 15000,
+      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' }
+    });
+    if (!r.ok) {
+      return res.status(502).json({ error: 'dexscreener lookup failed', status: r.status });
+    }
+    const data = await r.json();
+    const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+    if (pairs.length === 0) {
+      return res.json({ ok: true, found: false, address: ca.address });
+    }
+
+    pairs.sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
+    const token = normalizeDexPair(pairs[0]);
+    const enriched = await enrichToken(token);
+    const item = annotateToken(enriched);
+
+    return res.json({ ok: true, found: true, item });
+  } catch (err) {
+    console.error('token-lookup error', err && err.message);
+    return res.status(500).json({ error: 'lookup failed', details: err && err.message });
   }
 });
 

@@ -2,6 +2,37 @@ let fetchedTokens = [];
 // Track when each token id was first seen, to compute arrival rate (Ø/MIN)
 const tokensFirstSeen = new Map();
 
+// ── Nav search state ───────────────────────────────────────────────────────
+let searchQuery = '';            // lowercased, trimmed
+let searchResultToken = null;    // single token fetched via /api/token-lookup
+let searchLookupState = 'idle';  // 'idle' | 'looking-up' | 'not-found'
+let searchInFlight = null;       // AbortController for the latest lookup
+let searchDebounceTimer = null;  // setTimeout handle
+
+// Detect a contract address (Solana base58 32-44, EVM 0x40, TON EQ/UQ/raw 0:)
+function looksLikeContractAddress(q) {
+    if (!q) return null;
+    const eth = q.match(/\b(0x[a-fA-F0-9]{40})\b/);
+    if (eth) return eth[1];
+    const tonF = q.match(/\b([EU]Q[A-Za-z0-9_-]{46})\b/);
+    if (tonF) return tonF[1];
+    const tonR = q.match(/\b(0:[a-fA-F0-9]{64})\b/);
+    if (tonR) return tonR[1];
+    const sol = q.match(/\b([1-9A-HJ-NP-Za-km-z]{32,44})\b/);
+    if (sol) return sol[1];
+    return null;
+}
+
+function applySearchFilter(items) {
+    if (!searchQuery) return items;
+    const q = searchQuery;
+    return items.filter(it => {
+        if (!it) return false;
+        const fields = [it.name, it.symbol, it.baseSymbol, it.baseTokenAddress, it.pairAddress];
+        return fields.some(f => f && String(f).toLowerCase().includes(q));
+    });
+}
+
 // ── Auth gate: verify session, surface user, wire logout ─────────────────────
 // Two parallel auth flows reach this page:
 //   1. Email/password cookie session    → GET /api/auth/verify
@@ -271,9 +302,48 @@ function updateSidebarStats(visibleItems) {
 }
 
 function applyFiltersAndRender() {
-    const filteredItems = applySidebarFilters(fetchedTokens);
-    renderTokens(filteredItems);
-    updateSidebarStats(filteredItems);
+    // Search result from /api/token-lookup takes precedence — single card
+    if (searchResultToken) {
+        renderTokens([searchResultToken]);
+        updateSidebarStats([searchResultToken]);
+        return;
+    }
+
+    // Looking up a remote CA — show a placeholder card
+    if (searchLookupState === 'looking-up') {
+        renderSearchStatus('Looking up on DexScreener…');
+        updateSidebarStats([]);
+        return;
+    }
+
+    // Remote CA lookup returned no pairs
+    if (searchLookupState === 'not-found') {
+        renderSearchStatus(`No pairs found for "${searchQuery}".`);
+        updateSidebarStats([]);
+        return;
+    }
+
+    const sidebarFiltered = applySidebarFilters(fetchedTokens);
+    const searchFiltered = applySearchFilter(sidebarFiltered);
+
+    if (searchQuery && searchFiltered.length === 0) {
+        renderSearchStatus(`No tokens match "${searchQuery}" in current view.`);
+        updateSidebarStats([]);
+        return;
+    }
+
+    renderTokens(searchFiltered);
+    updateSidebarStats(searchFiltered);
+}
+
+function renderSearchStatus(message) {
+    const main = document.querySelector('.main-content');
+    if (!main) return;
+    main.innerHTML = `
+        <div class="search-status">
+            <div class="search-status-inner">${message}</div>
+        </div>
+    `;
 }
 
 function bindSidebarFilters() {
@@ -340,6 +410,91 @@ document.addEventListener("keydown", (e) => {
         closeNavSearch();
     }
 });
+
+// ── Search bar: live filter + CA lookup ─────────────────────────────────────
+function clearSearchState() {
+    searchQuery = '';
+    searchResultToken = null;
+    searchLookupState = 'idle';
+    if (searchInFlight) { try { searchInFlight.abort(); } catch (_) {} searchInFlight = null; }
+}
+
+function runRemoteCaLookup(address) {
+    if (searchInFlight) { try { searchInFlight.abort(); } catch (_) {} }
+    const ac = new AbortController();
+    searchInFlight = ac;
+    searchLookupState = 'looking-up';
+    applyFiltersAndRender();
+
+    fetch(`/api/token-lookup?ca=${encodeURIComponent(address)}`, { signal: ac.signal })
+        .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))
+        .then(j => {
+            if (ac.signal.aborted) return;
+            if (j && j.ok && j.found && j.item) {
+                searchResultToken = j.item;
+                searchLookupState = 'idle';
+            } else {
+                searchResultToken = null;
+                searchLookupState = 'not-found';
+            }
+            applyFiltersAndRender();
+        })
+        .catch(err => {
+            if (err.name === 'AbortError') return;
+            console.warn('token-lookup failed', err);
+            searchResultToken = null;
+            searchLookupState = 'not-found';
+            applyFiltersAndRender();
+        });
+}
+
+function handleSearchInput(immediate = false) {
+    const raw = (navSearchInput?.value || '').trim();
+    const q = raw.toLowerCase();
+
+    // No query → clear everything, restore grid
+    if (!q) {
+        clearSearchState();
+        applyFiltersAndRender();
+        return;
+    }
+
+    // Update query, clear any stale single-token result
+    searchQuery = q;
+    searchResultToken = null;
+    searchLookupState = 'idle';
+    if (searchInFlight) { try { searchInFlight.abort(); } catch (_) {} searchInFlight = null; }
+
+    // First pass: local filter
+    applyFiltersAndRender();
+
+    // If query is a CA and local filter found nothing, hit the backend
+    const ca = looksLikeContractAddress(raw);
+    if (ca) {
+        const localHit = applySearchFilter(applySidebarFilters(fetchedTokens));
+        if (localHit.length === 0) {
+            runRemoteCaLookup(ca);
+        }
+    }
+}
+
+if (navSearchInput) {
+    navSearchInput.addEventListener('input', () => {
+        if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => handleSearchInput(false), 150);
+    });
+    navSearchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+            handleSearchInput(true);
+        } else if (e.key === 'Escape') {
+            navSearchInput.value = '';
+            if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+            clearSearchState();
+            applyFiltersAndRender();
+        }
+    });
+}
 
 // AUTO-REFRESH FUNCTIONALITY
 let autoRefreshInterval = null;
@@ -463,10 +618,11 @@ function fetchTokens(src, silent = false) {
             } else if (j && Array.isArray(j.items) && j.items.length > 0) {
                 fetchedTokens = j.items;
                 recordTokenArrivals(j.items);
-                applyFiltersAndRender();
+                // Don't clobber a single CA-lookup result the user is currently viewing
+                if (!searchResultToken) applyFiltersAndRender();
             } else {
                 fetchedTokens = [];
-                applyFiltersAndRender();
+                if (!searchResultToken) applyFiltersAndRender();
                 showError('No tokens found', `Fetched ${j.fetchedCount || 0} items but none had valid data. Try again in a moment.`);
             }
         })
@@ -558,10 +714,12 @@ function renderTokens(items){
         const card = document.createElement('div');
         card.className = 'token-card';
 
-        // Header with logo and title (position relative for absolute score)
+        // Header: left (image + title) | right (score badge)
         const header = document.createElement('div');
         header.className = 'token-header';
-        header.style.position = 'relative';
+
+        const headerLeft = document.createElement('div');
+        headerLeft.className = 'token-header-left';
 
         // Token image/logo - left side
         if(it.imageUrl) {
@@ -569,9 +727,9 @@ function renderTokens(items){
             img.className = 'token-image';
             img.src = it.imageUrl;
             img.alt = it.name || it.symbol;
-            
+
             // Better error handling for images
-            img.onerror = function() { 
+            img.onerror = function() {
                 console.log('Image failed to load:', it.imageUrl);
                 // Replace with placeholder
                 const placeholder = document.createElement('div');
@@ -586,15 +744,15 @@ function renderTokens(items){
                 placeholder.textContent = (it.symbol || '?').charAt(0).toUpperCase();
                 this.parentNode.replaceChild(placeholder, this);
             };
-            
+
             // Add loading state
             img.style.opacity = '0';
             img.onload = function() {
                 this.style.transition = 'opacity 0.3s';
                 this.style.opacity = '1';
             };
-            
-            header.appendChild(img);
+
+            headerLeft.appendChild(img);
         } else {
             // Placeholder for tokens without image
             const placeholder = document.createElement('div');
@@ -607,144 +765,99 @@ function renderTokens(items){
             placeholder.style.fontWeight = 'bold';
             placeholder.style.color = 'var(--green-primary)';
             placeholder.textContent = (it.symbol || '?').charAt(0).toUpperCase();
-            header.appendChild(placeholder);
+            headerLeft.appendChild(placeholder);
         }
 
-        // Title section (without score - score will be absolute positioned)
+        // Title section
         const title = document.createElement('div');
         title.className = 'token-title';
-        title.style.flex = '1';
-        title.style.paddingRight = '70px'; // Make room for score
-        
-        // Name (simple, no score here)
+
         const name = document.createElement('div');
         name.className = 'token-name';
         name.textContent = `${it.name || it.symbol || ''} ${it.baseSymbol ? '$' + it.baseSymbol : ''}`;
         title.appendChild(name);
-        
-        // Meta info with rug risk indicator
+
+        // Meta info: time + risk pill
         const meta = document.createElement('div');
         meta.className = 'token-meta';
-        
+
         const timeInfo = `${it.pairCreatedAt ? timeAgoShort(it.pairCreatedAt) : 'New'} • ${it.pairAddress ? it.pairAddress.slice(0, 4) + '…' + it.pairAddress.slice(-4) : it.chainId || ''}`;
-        
-        // Add rug risk indicator
+
         const rugRisk = it.rugRisk || 'UNKNOWN';
         const rugRiskScore = it.rugRiskScore || 0;
-        let riskEmoji = '⚠️';
-        let riskColor = '#ff9800';
-        
-        if (rugRisk === 'EXTREME') {
-            riskEmoji = '🚨';
-            riskColor = '#f44336';
-        } else if (rugRisk === 'HIGH') {
-            riskEmoji = '⚠️';
-            riskColor = '#ff5722';
-        } else if (rugRisk === 'MEDIUM') {
-            riskEmoji = '⚡';
-            riskColor = '#ff9800';
-        } else if (rugRisk === 'LOW') {
-            riskEmoji = '✓';
-            riskColor = '#4caf50';
-        } else if (rugRisk === 'MINIMAL') {
-            riskEmoji = '✓✓';
-            riskColor = '#00e676';
-        }
-        
-        meta.innerHTML = `${timeInfo} <span style="color: ${riskColor}; font-weight: 600;" title="Rug Risk: ${rugRisk} (${rugRiskScore}/100)">${riskEmoji} ${rugRisk}</span>`;
+        const riskKey = String(rugRisk).toLowerCase();
+        const riskPillClass = ['low','minimal','medium','high','extreme'].includes(riskKey)
+            ? `risk-pill risk-pill-${riskKey}`
+            : 'risk-pill risk-pill-unknown';
+
+        meta.innerHTML = `<span class="token-time">${timeInfo}</span><span class="${riskPillClass}" title="Rug Risk: ${rugRisk} (${rugRiskScore}/100)">${rugRisk}</span>`;
         title.appendChild(meta);
-        
-        header.appendChild(title);
-        
-        // Score badge in top-right corner (absolute positioned)
+
+        headerLeft.appendChild(title);
+        header.appendChild(headerLeft);
+
+        // Score badge — inline on the right of the header row
         const score = it.score || 0;
-        
         if (score > 0) {
-            const scoreContainer = document.createElement('div');
-            scoreContainer.style.position = 'absolute';
-            scoreContainer.style.top = '0';
-            scoreContainer.style.right = '0';
-            scoreContainer.style.display = 'flex';
-            scoreContainer.style.flexDirection = 'column';
-            scoreContainer.style.alignItems = 'center';
-            scoreContainer.style.gap = '4px';
-            
             const sb = document.createElement('div');
             sb.className = 'score-badge';
             sb.textContent = score;
             sb.title = `Conviction Score: ${score}/100`;
-            sb.style.fontSize = '1.3rem';
-            sb.style.fontWeight = '700';
-            sb.style.marginBottom = '0';
-            
-            scoreContainer.appendChild(sb);
-            header.appendChild(scoreContainer);
+            header.appendChild(sb);
         }
-        
+
         card.appendChild(header);
 
-        // Stats
+        // Stats — explicit small-caps labels (VOL / MC / TXS)
         const stats = document.createElement('div');
         stats.className = 'token-stats';
-        const txs = document.createElement('span'); 
-        txs.innerHTML = `<i class="fa-solid fa-bolt"></i> ${it.txns && it.txns.h24 ? (it.txns.h24.buys + it.txns.h24.sells || 0) : '0'} txs`;
-        const vol = document.createElement('span'); 
-        vol.innerHTML = `<i class="fa-solid fa-chart-simple"></i> $${(it.volume24h !== null && it.volume24h !== undefined) ? formatNumber(it.volume24h) : '-'}`;
-        const mc = document.createElement('span'); 
-        mc.innerHTML = `<i class="fa-solid fa-sack-dollar"></i> $${(it.fdv !== null && it.fdv !== undefined) ? formatNumber(it.fdv) : '-'} MC`;
-        stats.appendChild(txs); stats.appendChild(vol); stats.appendChild(mc);
+
+        const txCount = it.txns && it.txns.h24 ? (it.txns.h24.buys + it.txns.h24.sells || 0) : 0;
+        const volStr  = (it.volume24h !== null && it.volume24h !== undefined) ? '$' + formatNumber(it.volume24h) : '-';
+        const mcStr   = (it.fdv !== null && it.fdv !== undefined) ? '$' + formatNumber(it.fdv) : '-';
+
+        stats.innerHTML = `
+            <span class="metric"><span class="metric-label">TXS</span><span class="metric-value">${txCount}</span></span>
+            <span class="metric"><span class="metric-label">VOL</span><span class="metric-value">${volStr}</span></span>
+            <span class="metric"><span class="metric-label">MC</span><span class="metric-value">${mcStr}</span></span>
+        `;
         card.appendChild(stats);
 
-        // Actions
-        const actions = document.createElement('div'); 
+        // Actions — only render social buttons that actually have a URL
+        const actions = document.createElement('div');
         actions.className = 'token-actions';
-        
-        // Twitter button
-        const btnTwitter = document.createElement('a'); 
-        btnTwitter.className = 'btn btn-sm';
-        if(it.twitter) {
-            btnTwitter.innerHTML = '<i class="fa-brands fa-twitter"></i> Twitter';
-            btnTwitter.href = it.twitter;
-            btnTwitter.target = '_blank';
-            btnTwitter.rel = 'noopener noreferrer';
-        } else {
-            btnTwitter.innerHTML = '<i class="fa-solid fa-ban"></i> No Twitter';
-            btnTwitter.href = '#';
-            btnTwitter.style.opacity = '0.5';
-            btnTwitter.style.pointerEvents = 'none';
+
+        if (it.twitter) {
+            const btn = document.createElement('a');
+            btn.className = 'btn btn-sm';
+            btn.innerHTML = '<i class="fa-brands fa-twitter"></i> Twitter';
+            btn.href = it.twitter;
+            btn.target = '_blank';
+            btn.rel = 'noopener noreferrer';
+            actions.appendChild(btn);
         }
-        
-        // Telegram button
-        const btnTelegram = document.createElement('a'); 
-        btnTelegram.className = 'btn btn-sm';
-        if(it.telegram) {
-            btnTelegram.innerHTML = '<i class="fa-brands fa-telegram"></i> Telegram';
-            btnTelegram.href = it.telegram;
-            btnTelegram.target = '_blank';
-            btnTelegram.rel = 'noopener noreferrer';
-        } else {
-            btnTelegram.innerHTML = '<i class="fa-solid fa-ban"></i> No Telegram';
-            btnTelegram.href = '#';
-            btnTelegram.style.opacity = '0.5';
-            btnTelegram.style.pointerEvents = 'none';
+
+        if (it.telegram) {
+            const btn = document.createElement('a');
+            btn.className = 'btn btn-sm';
+            btn.innerHTML = '<i class="fa-brands fa-telegram"></i> Telegram';
+            btn.href = it.telegram;
+            btn.target = '_blank';
+            btn.rel = 'noopener noreferrer';
+            actions.appendChild(btn);
         }
-        
-        // Website button
-        const btnWebsite = document.createElement('a'); 
-        btnWebsite.className = 'btn btn-sm';
-        if(it.website) {
-            btnWebsite.innerHTML = '<i class="fa-solid fa-globe"></i> Website';
-            btnWebsite.href = it.website;
-            btnWebsite.target = '_blank';
-            btnWebsite.rel = 'noopener noreferrer';
-        } else {
-            btnWebsite.innerHTML = '<i class="fa-solid fa-ban"></i> No Website';
-            btnWebsite.href = '#';
-            btnWebsite.style.opacity = '0.5';
-            btnWebsite.style.pointerEvents = 'none';
+
+        if (it.website) {
+            const btn = document.createElement('a');
+            btn.className = 'btn btn-sm';
+            btn.innerHTML = '<i class="fa-solid fa-globe"></i> Website';
+            btn.href = it.website;
+            btn.target = '_blank';
+            btn.rel = 'noopener noreferrer';
+            actions.appendChild(btn);
         }
-        
-        // Copy CA button — copy the full token mint (baseTokenAddress), not the pool/pair address
+
+        // Copy CA button — always present
         const fullCa = it.baseTokenAddress || it.pairAddress || '';
         const btnCopy = document.createElement('button');
         btnCopy.className = 'btn btn-sm';
@@ -772,12 +885,8 @@ function renderTokens(items){
                 console.error('Copy CA failed', e);
             }
         });
-
-        actions.appendChild(btnTwitter); 
-        actions.appendChild(btnTelegram); 
-        actions.appendChild(btnWebsite); 
         actions.appendChild(btnCopy);
-        
+
         card.appendChild(actions);
         grid.appendChild(card);
     });
