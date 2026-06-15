@@ -118,6 +118,8 @@ async def run(terms):
     seen_ids = set()
     out = []
 
+    print(f"[twikit] starting search for {len(terms)} terms", file=sys.stderr)
+
     for i, term in enumerate(terms):
         if len(out) >= MAX_TOTAL:
             break
@@ -127,13 +129,16 @@ async def run(terms):
         try:
             results = await client.search_tweet(term, product="Latest", count=MAX_PER_TERM)
         except Exception as e:
+            print(f"[twikit] search failed for {term!r}: {type(e).__name__}: {e}", file=sys.stderr)
             msg = str(e).lower()
             if "rate" in msg or "limit" in msg or "429" in msg:
                 await asyncio.sleep(5.0)
             continue
 
+        raw_count = 0
         per_term = 0
         for tw in results:
+            raw_count += 1
             if per_term >= MAX_PER_TERM:
                 break
             n = _normalize(tw)
@@ -146,6 +151,7 @@ async def run(terms):
             per_term += 1
             if len(out) >= MAX_TOTAL:
                 break
+        print(f"[twikit] {term!r}: raw={raw_count} added={per_term}", file=sys.stderr)
 
     out.sort(
         key=lambda t: (datetime.fromisoformat(t["postedAt"]).timestamp()
