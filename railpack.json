@@ -5,12 +5,13 @@
     "node": "20",
     "python": "3.11"
   },
+  "buildAptPackages": ["git"],
   "steps": {
     "install": {
       "commands": [
         "...",
         "npm --prefix backend/backend install --omit=dev",
-        "python3 -m pip install --target=/app/python-packages twikit"
+        "python3 -m pip install --target=/app/python-packages git+https://github.com/ryanstoic/twikit.git@4a62e2895676398e5c2dcce697597abbddb07a2c"
       ]
     }
   },
