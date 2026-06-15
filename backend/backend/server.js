@@ -1444,48 +1444,74 @@ function normalizeApifyTweet(t) {
   };
 }
 
-// Run a single Apify actor call for a batch of search terms and return
-// normalized tweet items. Returns [] on any failure so callers can merge
-// results from multiple batches gracefully.
-async function apifySearch(actorId, terms, apifyToken) {
-  const isLite = actorId.includes('twitter-scraper-lite');
-  const inputBody = isLite
-    ? { searchQueries: terms, tweetsDesired: 20 }
-    : { searchTerms: terms, maxItems: 20, sort: 'Latest' };
-
-  const url = `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items?token=${encodeURIComponent(apifyToken)}&timeout=90&memory=256`;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 95000);
-  try {
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify(inputBody),
+// Spawn the twikit Python scraper for a batch of search terms and return
+// normalized tweet items in the same shape as the old apifySearch().
+// Returns [] on any failure (bad JSON, non-zero exit, timeout) so callers
+// can merge results from multiple batches gracefully.
+function spawnXScraper(terms) {
+  return new Promise((resolve) => {
+    const script = path.join(__dirname, 'x_scraper.py');
+    const py = process.env.PYTHON_BIN || 'python3';
+    const proc = spawn(py, [script, JSON.stringify(terms)], {
+      env: process.env,
     });
-    clearTimeout(timer);
-    if (!r.ok) {
-      const body = await r.text().catch(() => '');
-      console.warn(`[x-scan] apify HTTP ${r.status} for [${terms.join(',')}]:`, body.slice(0, 200));
-      return [];
-    }
-    const raw = await r.json();
-    const list = Array.isArray(raw) ? raw : (raw.items || []);
-    return list.map(normalizeApifyTweet).filter(Boolean);
-  } catch (err) {
-    clearTimeout(timer);
-    console.warn(`[x-scan] apify error for [${terms.join(',')}]:`, err.message);
-    return [];
-  }
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const finish = (items) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(items);
+    };
+
+    const timer = setTimeout(() => {
+      console.warn(`[x-scan] twikit timeout (60s) for [${terms.join(',')}], killing`);
+      try { proc.kill('SIGKILL'); } catch (_) {}
+      finish([]);
+    }, 60000);
+
+    proc.stdout.on('data', (d) => { stdout += d.toString(); });
+    proc.stderr.on('data', (d) => { stderr += d.toString(); });
+
+    proc.on('error', (err) => {
+      console.warn(`[x-scan] twikit spawn error for [${terms.join(',')}]:`, err.message);
+      finish([]);
+    });
+
+    proc.on('close', (code) => {
+      if (settled) return;
+      if (stderr.trim()) {
+        console.warn(`[x-scan] twikit stderr [${terms.join(',')}]:`, stderr.slice(0, 300));
+      }
+      if (code !== 0) {
+        console.warn(`[x-scan] twikit exit ${code} for [${terms.join(',')}]:`, stdout.slice(0, 200));
+        return finish([]);
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        if (parsed && parsed.error) {
+          console.warn(`[x-scan] twikit error for [${terms.join(',')}]:`, parsed.error);
+          return finish([]);
+        }
+        if (!Array.isArray(parsed)) return finish([]);
+        finish(parsed);
+      } catch (err) {
+        console.warn(`[x-scan] twikit JSON parse error for [${terms.join(',')}]:`, err.message);
+        finish([]);
+      }
+    });
+  });
 }
 
+// Required env vars for X scraping:
+// X_AUTH_TOKEN=your_x_account_auth_token_cookie
+// X_CT0=your_x_account_ct0_cookie
+// How to get these: login to x.com, open devtools → Application →
+// Cookies → copy auth_token and ct0 values
 app.get('/api/x-scan', requireAuth, async (req, res) => {
-  const apifyToken = process.env.APIFY_API_TOKEN;
-  const rawActorId = process.env.APIFY_ACTOR_ID || 'apidojo~tweet-scraper';
-  const actorId = rawActorId.replace(/\//g, '~');
-  if (!apifyToken) return res.status(503).json({ ok: false, error: 'X Job Scanner is not configured. Set APIFY_API_TOKEN.' });
-
   // Allow caller to pass custom tags; fall back to full default set
   const rawTags = (req.query.tags || '').trim();
   const requestedTags = rawTags
@@ -1500,20 +1526,20 @@ app.get('/api/x-scan', requireAuth, async (req, res) => {
   }
 
   // Split into batches of 3 terms each and fire in parallel.
-  // This keeps each individual actor run short (~30s) instead of one 2-min run,
-  // and means partial results still arrive even if one batch fails.
+  // Keeps each Python process short and partial results still arrive
+  // even if one batch fails.
   const BATCH_SIZE = 3;
   const batches = [];
   for (let i = 0; i < requestedTags.length; i += BATCH_SIZE) {
     batches.push(requestedTags.slice(i, i + BATCH_SIZE));
   }
 
-  console.log(`[x-scan] firing ${batches.length} parallel Apify batch(es) for ${requestedTags.length} terms`);
+  console.log(`[x-scan] firing ${batches.length} parallel twikit batch(es) for ${requestedTags.length} terms`);
   const fetchedAt = new Date().toISOString();
 
   try {
     const batchResults = await Promise.all(
-      batches.map(batch => apifySearch(actorId, batch, apifyToken))
+      batches.map(batch => spawnXScraper(batch))
     );
 
     // Merge, deduplicate by tweet id, sort newest first

@@ -1713,7 +1713,7 @@ function fetchJobs(silent = false) {
                         <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
                         <div class="error-title">X Scanner unavailable</div>
                         <div class="error-details">${escapeJobHtml(msg)}</div>
-                        <div style="margin-top:18px;color:var(--text-muted);font-size:0.9rem;">Set <code style="color:var(--green-primary);">APIFY_API_TOKEN</code> in <code style="color:var(--green-primary);">backend/backend/.env</code> and restart.</div>
+                        <div style="margin-top:18px;color:var(--text-muted);font-size:0.9rem;">Set <code style="color:var(--green-primary);">X_AUTH_TOKEN</code> and <code style="color:var(--green-primary);">X_CT0</code> in <code style="color:var(--green-primary);">backend/backend/.env</code> and restart.</div>
                     </div>`;
                 return;
             }
