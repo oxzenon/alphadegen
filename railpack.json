@@ -10,7 +10,7 @@
       "commands": [
         "...",
         "npm --prefix backend/backend install --omit=dev",
-        "pip install -r requirements.txt"
+        "pip install twikit"
       ]
     }
   },
