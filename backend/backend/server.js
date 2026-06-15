@@ -1468,10 +1468,10 @@ function spawnXScraper(terms) {
     };
 
     const timer = setTimeout(() => {
-      console.warn(`[x-scan] twikit timeout (60s) for [${terms.join(',')}], killing`);
+      console.warn(`[x-scan] twikit timeout (180s) for [${terms.join(',')}], killing`);
       try { proc.kill('SIGKILL'); } catch (_) {}
       finish([]);
-    }, 60000);
+    }, 180000);
 
     proc.stdout.on('data', (d) => { stdout += d.toString(); });
     proc.stderr.on('data', (d) => { stderr += d.toString(); });
@@ -1525,43 +1525,27 @@ app.get('/api/x-scan', requireAuth, async (req, res) => {
     return res.json({ ok: true, items: cached.items, cached: true, fetchedAt: cached.fetchedAt });
   }
 
-  // Split into batches of 3 terms each and fire in parallel.
-  // Keeps each Python process short and partial results still arrive
-  // even if one batch fails.
-  const BATCH_SIZE = 3;
-  const batches = [];
-  for (let i = 0; i < requestedTags.length; i += BATCH_SIZE) {
-    batches.push(requestedTags.slice(i, i + BATCH_SIZE));
-  }
-
-  console.log(`[x-scan] firing ${batches.length} parallel twikit batch(es) for ${requestedTags.length} terms`);
+  // Run one Python process, all terms sequential. Parallel processes
+  // each bootstrap a fresh twikit session and X rate-limits them as
+  // concurrent traffic from the same account. The Python script paces
+  // its own inter-query delays (INTER_QUERY_DELAY_S).
+  console.log(`[x-scan] firing single sequential twikit run for ${requestedTags.length} terms`);
   const fetchedAt = new Date().toISOString();
 
   try {
-    const batchResults = await Promise.all(
-      batches.map(batch => spawnXScraper(batch))
-    );
+    const items = await spawnXScraper(requestedTags);
 
-    // Merge, deduplicate by tweet id, sort newest first
-    const seen = new Set();
-    const merged = [];
-    for (const batch of batchResults) {
-      for (const item of batch) {
-        if (!seen.has(item.id)) {
-          seen.add(item.id);
-          merged.push(item);
-        }
-      }
-    }
-    merged.sort((a, b) => {
+    // Python already dedupes by id and sorts newest first, but re-sort
+    // defensively in case any future caller stitches multiple runs.
+    items.sort((a, b) => {
       const ta = a.postedAt ? Date.parse(a.postedAt) : 0;
       const tb = b.postedAt ? Date.parse(b.postedAt) : 0;
       return tb - ta;
     });
 
-    console.log(`[x-scan] merged ${merged.length} unique items from ${batchResults.map(b => b.length).join('+')} raw`);
-    cacheSet(apifyCache, cacheKey, { items: merged, fetchedAt }, APIFY_XSCAN_TTL_MS);
-    return res.json({ ok: true, items: merged, cached: false, fetchedAt });
+    console.log(`[x-scan] got ${items.length} unique items`);
+    cacheSet(apifyCache, cacheKey, { items, fetchedAt }, APIFY_XSCAN_TTL_MS);
+    return res.json({ ok: true, items, cached: false, fetchedAt });
   } catch (err) {
     console.warn('[x-scan] fatal error:', err.message);
     return res.status(502).json({ ok: false, error: err.message || 'apify error' });
