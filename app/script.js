@@ -537,7 +537,7 @@ function startAutoRefresh() {
     autoRefreshInterval = setInterval(() => {
         if (!isPaused) {
             const active = (function(){ try{ return localStorage.getItem('alpha_data_source') || 'dex'; }catch(e){return 'dex';} })();
-            // Skip auto-refresh for X Job Scanner — Apify credits are limited; user refreshes manually.
+            // Skip auto-refresh for X Job Scanner — X rate limits are strict; user refreshes manually.
             if (active === 'xjob') return;
             console.log('Auto-refreshing tokens from:', active);
             secondsUntilRefresh = 30; // Reset countdown

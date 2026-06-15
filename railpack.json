@@ -2,27 +2,17 @@
   "$schema": "https://schema.railpack.com",
   "provider": "node",
   "packages": {
-    "node": "20",
-    "python": "3.11"
+    "node": "20"
   },
-  "buildAptPackages": ["git"],
   "steps": {
     "install": {
       "commands": [
         "...",
-        "npm --prefix backend/backend install --omit=dev",
-        "python3 -m pip install --target=/app/python-packages git+https://github.com/ryanstoic/twikit.git@4a62e2895676398e5c2dcce697597abbddb07a2c"
+        "npm --prefix backend/backend install --omit=dev"
       ]
     }
   },
   "deploy": {
-    "inputs": [
-      "...",
-      { "step": "install", "include": ["/app/python-packages"] }
-    ],
-    "variables": {
-      "PYTHONPATH": "/app/python-packages"
-    },
     "startCommand": "npm start"
   }
 }

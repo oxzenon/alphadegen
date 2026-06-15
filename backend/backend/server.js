@@ -60,9 +60,8 @@ const GROQ_MODELS = [
 const REASONING_MODEL_RE = /deepseek|qwq|qwen3/i;
 
 // ── Jobber-mode caches (X Job Scanner) ───────────────────────────────────────
-const apifyCache = new Map();
+const xScanCache = new Map();
 const devResearchCache = new Map();
-const APIFY_TTL_MS = 10 * 60 * 1000;
 const DEV_TTL_MS = 30 * 60 * 1000;
 
 function cacheGet(map, key) {
@@ -1405,113 +1404,154 @@ app.get('/api/token-lookup', async (req, res) => {
 
 // ── X Job Scanner (Jobber Mode) ──────────────────────────────────────────────
 const JOBBER_DEFAULT_HASHTAGS = [
-  '#solana', '#memecoin', '#crypto', '#Cryptogaming',
-  '#launch', '#memecoins', '#BNB', '#pumpfun', '#moonshot',
+  '#solana',
+  '#memecoin',
+  '#crypto',
+  '#pumpfun',
+  '#BNB',
+  '#memecoins',
 ];
 const JOBBER_DEFAULT_KEYWORDS = [
-  'Let\'s collaborate', 'When tg?', 'Let\'s collab',
+  "hiring",
+  "community manager",
+  "Let's collaborate",
 ];
 // Combine into a single ordered list used for display / cache key
 const JOBBER_DEFAULT_TAGS = [...JOBBER_DEFAULT_HASHTAGS, ...JOBBER_DEFAULT_KEYWORDS];
-// Shorter cache so the feed feels real-time (2 minutes)
-const APIFY_XSCAN_TTL_MS = 2 * 60 * 1000;
+// 5 minute cache — RapidAPI is fast and reliable so we can refresh
+// more often without worrying about rate-limit damage.
+const X_SCAN_TTL_MS = 5 * 60 * 1000;
 
-function normalizeApifyTweet(t) {
+// X scraping now uses RapidAPI (Twitter135) via fetch() — pure Node.js,
+// no Python child process. The old x_scraper.py and requirements.txt are
+// no longer used and can be deleted from the repo.
+const RAPIDAPI_HOST = 'twitter135.p.rapidapi.com';
+const RAPIDAPI_INTER_QUERY_MS = 1000;
+
+// Twitter135 responses vary by endpoint version. Walk likely shapes:
+// flat array, v1.1 globalObjects, GraphQL with legacy/rest_id nodes.
+function extractTweetList(data) {
+  if (!data) return [];
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data.tweets)) return data.tweets;
+  if (Array.isArray(data.statuses)) return data.statuses;
+  if (Array.isArray(data.results)) return data.results;
+  if (data.globalObjects && data.globalObjects.tweets) {
+    return Object.values(data.globalObjects.tweets);
+  }
+  const out = [];
+  const visited = new WeakSet();
+  (function walk(node) {
+    if (!node || typeof node !== 'object' || visited.has(node)) return;
+    visited.add(node);
+    if (node.legacy && (node.rest_id || node.id_str || node.legacy.id_str)) {
+      out.push(node);
+    }
+    if (Array.isArray(node)) {
+      for (const v of node) walk(v);
+    } else {
+      for (const v of Object.values(node)) walk(v);
+    }
+  })(data);
+  return out;
+}
+
+function normalizeRapidTweet(t, fullResponse) {
   if (!t || typeof t !== 'object') return null;
-  const author = t.author || t.user || {};
-  const handle = (author.userName || author.screen_name || author.username || t.username || '').replace(/^@/, '');
+  const legacy = t.legacy || t;
+  let user = legacy.user || t.user;
+  // v1.1 globalObjects shape: tweets carry user_id_str, users live separately
+  if (!user && legacy.user_id_str && fullResponse?.globalObjects?.users) {
+    user = fullResponse.globalObjects.users[legacy.user_id_str];
+  }
+  // GraphQL shape: user under core.user_results.result.legacy
+  if (!user && t.core?.user_results?.result?.legacy) {
+    user = t.core.user_results.result.legacy;
+  }
+  if (!user) return null;
+
+  const handle = String(user.screen_name || user.username || '').replace(/^@/, '');
   if (!handle) return null;
-  const text = t.text || t.full_text || t.content || '';
-  const hashtags = Array.isArray(t.hashtags)
-    ? t.hashtags.map(h => (typeof h === 'string' ? h : h.text)).filter(Boolean)
-    : (text.match(/#[A-Za-z0-9_]+/g) || []);
-  let dmOpen = null;
-  if (typeof author.canDm === 'boolean') dmOpen = author.canDm;
-  else if (typeof author.dmOpen === 'boolean') dmOpen = author.dmOpen;
-  else if (typeof author.can_dm === 'boolean') dmOpen = author.can_dm;
+  const id = String(legacy.id_str || legacy.id || t.rest_id || t.id_str || t.id || '');
+  if (!id) return null;
+
+  const text = legacy.full_text || legacy.text || t.full_text || t.text || '';
+  const hashtags = text.match(/#[A-Za-z0-9_]+/g) || [];
+
   return {
-    id: String(t.id || t.tweetId || t.id_str || t.url || Math.random().toString(36).slice(2)),
+    id,
     handle,
-    displayName: author.name || author.displayName || handle,
-    avatar: author.profileImageUrl || author.profile_image_url_https || author.avatar || '',
+    displayName: user.name || handle,
+    avatar: user.profile_image_url_https || user.profile_image_url || '',
     text,
-    postedAt: t.createdAt || t.created_at || t.date || null,
-    url: t.url || (t.id ? `https://x.com/${handle}/status/${t.id}` : `https://x.com/${handle}`),
-    hashtags: hashtags.map(h => h.startsWith('#') ? h : `#${h}`),
-    dmOpen,
-    profileFollowers: author.followers || author.followersCount || null,
-    profileBio: author.description || author.bio || '',
+    postedAt: legacy.created_at || t.created_at || null,
+    url: `https://x.com/${handle}/status/${id}`,
+    hashtags,
+    dmOpen: null,
+    profileFollowers: user.followers_count ?? null,
+    profileBio: user.description || '',
   };
 }
 
-// Spawn the twikit Python scraper for a batch of search terms and return
-// normalized tweet items in the same shape as the old apifySearch().
-// Returns [] on any failure (bad JSON, non-zero exit, timeout) so callers
-// can merge results from multiple batches gracefully.
-function spawnXScraper(terms) {
-  return new Promise((resolve) => {
-    const script = path.join(__dirname, 'x_scraper.py');
-    const py = process.env.PYTHON_BIN || 'python3';
-    const proc = spawn(py, [script, JSON.stringify(terms)], {
-      env: process.env,
-    });
+// Sequentially fan out search terms to RapidAPI Twitter135 and return
+// deduped, sorted, normalized tweet items. Throws if RAPIDAPI_KEY is
+// missing; per-term fetch errors are logged and skipped, never thrown.
+async function rapidApiSearch(terms) {
+  const key = process.env.RAPIDAPI_KEY;
+  if (!key) {
+    throw new Error('RAPIDAPI_KEY env var not set');
+  }
+  const seen = new Set();
+  const out = [];
 
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-
-    const finish = (items) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(items);
-    };
-
-    const timer = setTimeout(() => {
-      console.warn(`[x-scan] twikit timeout (180s) for [${terms.join(',')}], killing`);
-      try { proc.kill('SIGKILL'); } catch (_) {}
-      finish([]);
-    }, 180000);
-
-    proc.stdout.on('data', (d) => { stdout += d.toString(); });
-    proc.stderr.on('data', (d) => { stderr += d.toString(); });
-
-    proc.on('error', (err) => {
-      console.warn(`[x-scan] twikit spawn error for [${terms.join(',')}]:`, err.message);
-      finish([]);
-    });
-
-    proc.on('close', (code) => {
-      if (settled) return;
-      if (stderr.trim()) {
-        console.warn(`[x-scan] twikit stderr [${terms.join(',')}]:`, stderr.slice(0, 300));
+  for (let i = 0; i < terms.length; i++) {
+    if (i > 0) await new Promise(r => setTimeout(r, RAPIDAPI_INTER_QUERY_MS));
+    const term = terms[i];
+    const url = `https://${RAPIDAPI_HOST}/search/?q=${encodeURIComponent(term)}&count=20&result_type=recent`;
+    try {
+      const r = await fetch(url, {
+        headers: {
+          'X-RapidAPI-Key': key,
+          'X-RapidAPI-Host': RAPIDAPI_HOST,
+        },
+        timeout: 15000,
+      });
+      if (!r.ok) {
+        console.warn(`[x-scan] rapidapi ${r.status} for ${term}`);
+        continue;
       }
-      if (code !== 0) {
-        console.warn(`[x-scan] twikit exit ${code} for [${terms.join(',')}]:`, stdout.slice(0, 200));
-        return finish([]);
+      const data = await r.json();
+      const tweets = extractTweetList(data);
+      let added = 0;
+      for (const t of tweets) {
+        const n = normalizeRapidTweet(t, data);
+        if (!n || seen.has(n.id)) continue;
+        seen.add(n.id);
+        out.push(n);
+        added += 1;
       }
-      try {
-        const parsed = JSON.parse(stdout.trim());
-        if (parsed && parsed.error) {
-          console.warn(`[x-scan] twikit error for [${terms.join(',')}]:`, parsed.error);
-          return finish([]);
-        }
-        if (!Array.isArray(parsed)) return finish([]);
-        finish(parsed);
-      } catch (err) {
-        console.warn(`[x-scan] twikit JSON parse error for [${terms.join(',')}]:`, err.message);
-        finish([]);
-      }
-    });
+      console.log(`[x-scan] '${term}': raw=${tweets.length} added=${added}`);
+    } catch (err) {
+      console.warn(`[x-scan] fetch failed for '${term}':`, err.message);
+    }
+  }
+
+  out.sort((a, b) => {
+    const ta = a.postedAt ? Date.parse(a.postedAt) : 0;
+    const tb = b.postedAt ? Date.parse(b.postedAt) : 0;
+    return tb - ta;
   });
+  return out;
 }
 
-// Required env vars for X scraping:
-// X_AUTH_TOKEN=your_x_account_auth_token_cookie
-// X_CT0=your_x_account_ct0_cookie
-// How to get these: login to x.com, open devtools → Application →
-// Cookies → copy auth_token and ct0 values
 app.get('/api/x-scan', requireAuth, async (req, res) => {
+  if (!process.env.RAPIDAPI_KEY) {
+    return res.status(503).json({
+      ok: false,
+      error: 'X Job Scanner not configured. Set RAPIDAPI_KEY in environment.',
+    });
+  }
+
   // Allow caller to pass custom tags; fall back to full default set
   const rawTags = (req.query.tags || '').trim();
   const requestedTags = rawTags
@@ -1519,36 +1559,23 @@ app.get('/api/x-scan', requireAuth, async (req, res) => {
     : JOBBER_DEFAULT_TAGS;
 
   const cacheKey = [...requestedTags].sort().join('|');
-  const cached = cacheGet(apifyCache, cacheKey);
+  const cached = cacheGet(xScanCache, cacheKey);
   if (cached) {
     console.log('[x-scan] cache hit —', cached.items.length, 'items');
     return res.json({ ok: true, items: cached.items, cached: true, fetchedAt: cached.fetchedAt });
   }
 
-  // Run one Python process, all terms sequential. Parallel processes
-  // each bootstrap a fresh twikit session and X rate-limits them as
-  // concurrent traffic from the same account. The Python script paces
-  // its own inter-query delays (INTER_QUERY_DELAY_S).
-  console.log(`[x-scan] firing single sequential twikit run for ${requestedTags.length} terms`);
+  console.log(`[x-scan] firing rapidapi search for ${requestedTags.length} terms`);
   const fetchedAt = new Date().toISOString();
 
   try {
-    const items = await spawnXScraper(requestedTags);
-
-    // Python already dedupes by id and sorts newest first, but re-sort
-    // defensively in case any future caller stitches multiple runs.
-    items.sort((a, b) => {
-      const ta = a.postedAt ? Date.parse(a.postedAt) : 0;
-      const tb = b.postedAt ? Date.parse(b.postedAt) : 0;
-      return tb - ta;
-    });
-
+    const items = await rapidApiSearch(requestedTags);
     console.log(`[x-scan] got ${items.length} unique items`);
-    cacheSet(apifyCache, cacheKey, { items, fetchedAt }, APIFY_XSCAN_TTL_MS);
+    cacheSet(xScanCache, cacheKey, { items, fetchedAt }, X_SCAN_TTL_MS);
     return res.json({ ok: true, items, cached: false, fetchedAt });
   } catch (err) {
     console.warn('[x-scan] fatal error:', err.message);
-    return res.status(502).json({ ok: false, error: err.message || 'apify error' });
+    return res.status(502).json({ ok: false, error: err.message || 'x-scan error' });
   }
 });
 
