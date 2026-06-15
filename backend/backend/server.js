@@ -1422,78 +1422,46 @@ const JOBBER_DEFAULT_TAGS = [...JOBBER_DEFAULT_HASHTAGS, ...JOBBER_DEFAULT_KEYWO
 // more often without worrying about rate-limit damage.
 const X_SCAN_TTL_MS = 5 * 60 * 1000;
 
-// X scraping now uses RapidAPI (Twitter135) via fetch() — pure Node.js,
+// X scraping now uses RapidAPI (twitter-api45) via fetch() — pure Node.js,
 // no Python child process. The old x_scraper.py and requirements.txt are
 // no longer used and can be deleted from the repo.
-const RAPIDAPI_HOST = 'twitter135.p.rapidapi.com';
+const RAPIDAPI_HOST = 'twitter-api45.p.rapidapi.com';
 const RAPIDAPI_INTER_QUERY_MS = 1000;
 
-// Twitter135 responses vary by endpoint version. Walk likely shapes:
-// flat array, v1.1 globalObjects, GraphQL with legacy/rest_id nodes.
-function extractTweetList(data) {
-  if (!data) return [];
-  if (Array.isArray(data)) return data;
-  if (Array.isArray(data.tweets)) return data.tweets;
-  if (Array.isArray(data.statuses)) return data.statuses;
-  if (Array.isArray(data.results)) return data.results;
-  if (data.globalObjects && data.globalObjects.tweets) {
-    return Object.values(data.globalObjects.tweets);
-  }
-  const out = [];
-  const visited = new WeakSet();
-  (function walk(node) {
-    if (!node || typeof node !== 'object' || visited.has(node)) return;
-    visited.add(node);
-    if (node.legacy && (node.rest_id || node.id_str || node.legacy.id_str)) {
-      out.push(node);
-    }
-    if (Array.isArray(node)) {
-      for (const v of node) walk(v);
-    } else {
-      for (const v of Object.values(node)) walk(v);
-    }
-  })(data);
-  return out;
+// twitter-api45 returns tweets under `data.timeline`. Field names are
+// mostly flat snake_case (tweet_id, text, created_at, screen_name, ...).
+// Some shapes nest user info under `author` or `user`; we try both.
+function pickUser(t) {
+  return t.user || t.author || t;
 }
 
-function normalizeRapidTweet(t, fullResponse) {
+function normalizeRapidTweet(t) {
   if (!t || typeof t !== 'object') return null;
-  const legacy = t.legacy || t;
-  let user = legacy.user || t.user;
-  // v1.1 globalObjects shape: tweets carry user_id_str, users live separately
-  if (!user && legacy.user_id_str && fullResponse?.globalObjects?.users) {
-    user = fullResponse.globalObjects.users[legacy.user_id_str];
-  }
-  // GraphQL shape: user under core.user_results.result.legacy
-  if (!user && t.core?.user_results?.result?.legacy) {
-    user = t.core.user_results.result.legacy;
-  }
-  if (!user) return null;
-
-  const handle = String(user.screen_name || user.username || '').replace(/^@/, '');
+  const u = pickUser(t);
+  const handle = String(u.screen_name || u.username || t.screen_name || '').replace(/^@/, '');
   if (!handle) return null;
-  const id = String(legacy.id_str || legacy.id || t.rest_id || t.id_str || t.id || '');
+  const id = String(t.tweet_id || t.id_str || t.id || '');
   if (!id) return null;
 
-  const text = legacy.full_text || legacy.text || t.full_text || t.text || '';
+  const text = t.text || t.full_text || '';
   const hashtags = text.match(/#[A-Za-z0-9_]+/g) || [];
 
   return {
     id,
     handle,
-    displayName: user.name || handle,
-    avatar: user.profile_image_url_https || user.profile_image_url || '',
+    displayName: u.name || u.display_name || handle,
+    avatar: u.profile_image_url_https || u.profile_image || u.avatar || '',
     text,
-    postedAt: legacy.created_at || t.created_at || null,
+    postedAt: t.created_at || null,
     url: `https://x.com/${handle}/status/${id}`,
     hashtags,
     dmOpen: null,
-    profileFollowers: user.followers_count ?? null,
-    profileBio: user.description || '',
+    profileFollowers: u.followers_count ?? u.followers ?? null,
+    profileBio: u.description || u.bio || '',
   };
 }
 
-// Sequentially fan out search terms to RapidAPI Twitter135 and return
+// Sequentially fan out search terms to RapidAPI twitter-api45 and return
 // deduped, sorted, normalized tweet items. Throws if RAPIDAPI_KEY is
 // missing; per-term fetch errors are logged and skipped, never thrown.
 async function rapidApiSearch(terms) {
@@ -1507,7 +1475,7 @@ async function rapidApiSearch(terms) {
   for (let i = 0; i < terms.length; i++) {
     if (i > 0) await new Promise(r => setTimeout(r, RAPIDAPI_INTER_QUERY_MS));
     const term = terms[i];
-    const url = `https://${RAPIDAPI_HOST}/search/?q=${encodeURIComponent(term)}&count=20&result_type=recent`;
+    const url = `https://${RAPIDAPI_HOST}/search.php?query=${encodeURIComponent(term)}&search_type=Latest`;
     try {
       const r = await fetch(url, {
         headers: {
@@ -1521,10 +1489,13 @@ async function rapidApiSearch(terms) {
         continue;
       }
       const data = await r.json();
-      const tweets = extractTweetList(data);
+      const tweets = Array.isArray(data.timeline) ? data.timeline
+        : Array.isArray(data.tweets) ? data.tweets
+        : Array.isArray(data) ? data
+        : [];
       let added = 0;
       for (const t of tweets) {
-        const n = normalizeRapidTweet(t, data);
+        const n = normalizeRapidTweet(t);
         if (!n || seen.has(n.id)) continue;
         seen.add(n.id);
         out.push(n);
