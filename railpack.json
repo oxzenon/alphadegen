@@ -10,11 +10,18 @@
       "commands": [
         "...",
         "npm --prefix backend/backend install --omit=dev",
-        "python3 -m pip install twikit"
+        "python3 -m pip install --target=/app/python-packages twikit"
       ]
     }
   },
   "deploy": {
+    "inputs": [
+      "...",
+      { "step": "install", "include": ["/app/python-packages"] }
+    ],
+    "variables": {
+      "PYTHONPATH": "/app/python-packages"
+    },
     "startCommand": "npm start"
   }
 }
