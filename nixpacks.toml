@@ -1,0 +1,21 @@
+# Railpack/Nixpacks build configuration.
+#
+# Without this file, Railway sees requirements.txt at the repo root and
+# autodetects the project as Python — which then fails because there is no
+# Python entry point. This file forces a Node app build while ALSO installing
+# Python 3 + pip deps so backend/backend/x_scraper.py (twikit) can run.
+
+providers = ["node"]
+
+[phases.setup]
+nixPkgs = ["nodejs_20", "python3", "python311Packages.pip"]
+
+[phases.install]
+cmds = [
+  "npm install --omit=dev",
+  "npm --prefix backend/backend install --omit=dev",
+  "python3 -m pip install --break-system-packages -r requirements.txt"
+]
+
+[start]
+cmd = "npm start"
