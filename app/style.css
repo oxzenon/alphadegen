@@ -107,7 +107,7 @@ body{
 
 .logo{
     align-items: center;
-    padding: .5em 0;
+    padding: .25em 0 .5em;
     top: 0;
     left: 0;
 }
@@ -115,22 +115,24 @@ body{
 .logo figure{
     align-items: center;
     display: flex;
-    gap: 6px;
+    gap: 10px;
     margin: 0;
     top: 0;
     left: 0;
 }
 
 .logo figure img{
-    width: 150px;
-    height: 100px;
+    width: 56px;
+    height: 56px;
+    flex-shrink: 0;
 }
 
 .logo figcaption{
     color: white;
     margin: 0;
-    font-size: 25px;
+    font-size: 20px;
     font-weight: 700;
+    line-height: 1.15;
 }
 
 .logo figcaption span{
@@ -139,23 +141,35 @@ body{
 
 .logo figcaption p{
     color: rgba(128, 128, 128, 0.847);
-    font-size: 15px;
+    font-size: 12px;
+    margin: 2px 0 0;
 }
 
 .sidebar{
-    float: left;
-    /* border: 1px solid grey; */
     padding: 1em;
     width: 300px;
-    position: sticky;
+    position: fixed;
     top: 0;
     left: 0;
-    min-height: 100vh;
+    height: 100vh;
+    overflow-y: auto;
+    overflow-x: hidden;
     background: #08131D;
     border-right: 1px solid #163040;
     align-items: center;
-    /* align-content: center; */
     transition: all 0.3s ease;
+    z-index: 900;
+    scrollbar-width: thin;
+    scrollbar-color: #1f3444 transparent;
+    box-sizing: border-box;
+}
+
+.sidebar::-webkit-scrollbar {
+    width: 6px;
+}
+.sidebar::-webkit-scrollbar-thumb {
+    background: #1f3444;
+    border-radius: 3px;
 }
 
 .sidebar.collapsed {
@@ -860,10 +874,10 @@ body{
 
 .stats{
     display: flex;
-    gap: 10px;
+    gap: 8px;
     justify-content: space-around;
     border: 1px solid #163040;
-    padding: 1em;
+    padding: .6em .5em;
     margin: .2em auto;
     border-left: none;
     border-right: none;
@@ -874,60 +888,63 @@ body{
 }
 
 .stat-icon {
-    font-size: small;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
 }
 
 .stat-value{
-    padding: .5em;
+    padding: .25em 0 0;
+    font-size: 18px;
+    font-weight: 700;
 }
 
 .source{
     left: 0;
-    margin-top: 1.5em;
-    padding: 5px;
+    margin-top: 1em;
+    padding: 0 4px;
 }
 
 .source h4{
     color: var(--text-muted);
-    font-size: small;
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    margin: 0 0 .5em;
 }
 
 .src-grid{
-    margin-top: 1em;
+    margin-top: .5em;
     display: grid;
     grid-template-columns: 1fr;
-    gap: 10px;
+    gap: 6px;
 }
 
-.pump-btn{
-    text-align: left;
-    padding: .7em;
-    border: 1px solid var(--border-light);
-    background: var(--button-bg);
-    color: var(--text-secondary);
-    border-radius: 15px;
-    cursor: pointer;
-}
-
-.dex-btn{
-    text-align: left;
-    padding: .7em;
-     border: 1px solid var(--border-light);
-    background: var(--button-bg);
-    color: var(--text-secondary);
-    border-radius: 15px;
-    cursor: pointer;
-}
-
+.pump-btn,
+.dex-btn,
 .xjob-btn{
     text-align: left;
-    padding: .7em;
+    padding: .55em .7em;
     border: 1px solid var(--border-light);
     background: var(--button-bg);
     color: var(--text-secondary);
-    border-radius: 15px;
+    border-radius: 10px;
     cursor: pointer;
     font: inherit;
+    font-size: 13px;
+    line-height: 1.25;
+}
+
+.pump-btn p,
+.dex-btn p,
+.xjob-btn p{
+    margin: 2px 0 0;
+}
+
+.pump-btn small,
+.dex-btn small,
+.xjob-btn small{
+    color: var(--text-muted);
+    font-size: 11px;
 }
 
 /* Active styles for data-source buttons */
@@ -943,23 +960,26 @@ body{
 
 
 .socials{
-    margin-top: 1em;
-    padding: 10px;
+    margin-top: .75em;
+    padding: 0 4px;
 }
 
 .socials h4{
     color: var(--text-muted);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    margin: 0 0 .25em;
 }
 
 .toggle-row,
 .tggle-row {
-    margin-top: 1em;
+    margin-top: .6em;
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-bottom: 20px;
+    margin-bottom: 8px;
     color: white;
-    font-size: 16px;
+    font-size: 13px;
 }
 
 /* SWITCH */
@@ -1022,8 +1042,8 @@ body{
 }
 
 .quality{
-    margin-top: .5em;
-    padding: 10px;
+    margin-top: .75em;
+    padding: 0 4px;
 }
 
 /* Search status (loading / no-match placeholders) */
@@ -1207,8 +1227,10 @@ body{
 }
 
 .quality h4{
-    font-size: small;
+    font-size: 11px;
+    letter-spacing: 0.08em;
     color: var(--text-muted);
+    margin: 0 0 .25em;
 }
 
 .navbar{
