@@ -55,6 +55,41 @@ function calculateConviction(token, semanticData = null, snapshot = null) {
   const avgTxSize        = txCount > 0 ? volume24h / Math.max(1, txCount) : 0;
   const txPerMinute      = ageMinutes > 0 ? txCount / ageMinutes : 0;
   const isGraduated      = !!(token.isGraduated || token._pumpfun?.complete);
+
+  // ── Early gate: tokens with no real trading data don't get a number ──────
+  // A "conviction score" computed from 0 txs / $0 vol is noise — it implies
+  // certainty we don't have. Surface TOO_NEW instead so the UI shows a
+  // neutral pill. Risk badges still compute downstream (a dead token CAN
+  // still be high-risk — that's a separate, valid signal).
+  const MIN_TXS_FOR_SCORE = 3;
+  if (txCount < MIN_TXS_FOR_SCORE) {
+    return {
+      score: null,
+      level: 'TOO_NEW',
+      stage: ageMinutes < 10 ? 'SNIPER' : 'NEW_LAUNCH',
+      breakdown: {},
+      flags: [],
+      momentum: { volumeGrowthRate: null, trending: 'unknown' },
+      metrics: {
+        liquidityUsd,
+        volume24h,
+        buySellRatio:      Number(buySellRatio.toFixed(2)),
+        txCount,
+        ageMinutes,
+        marketCap,
+        volumeToLiquidity: Number(volumeToLiquidity.toFixed(2)),
+        liquidityToMcap:   Number(liquidityToMcap.toFixed(1)),
+        avgTxSize:         Number(avgTxSize.toFixed(0)),
+        txPerMinute:       Number(txPerMinute.toFixed(2)),
+        replyCount,
+        isGraduated,
+        topHolderShare,
+        devWalletPct,
+        lpLocked,
+        contractRenounced,
+      },
+    };
+  }
   const lpLocked         = token.lpLocked === true
                            || token.lpLockStatus === 'locked'
                            || token.lpLockStatus === 'burned';

@@ -64,6 +64,12 @@ const xScanCache = new Map();
 const devResearchCache = new Map();
 const DEV_TTL_MS = 30 * 60 * 1000;
 
+// Track previous-cycle tx counts per pump.fun mint so we can detect the
+// "first real activity" transition (0 -> >0). In-memory only — the refresh
+// cadence (30s) means losing this on restart costs at most one cycle.
+const pumpPrevTxs = new Map();
+const PUMP_PREV_MAX = 2000;
+
 function cacheGet(map, key) {
   const v = map.get(key);
   if (!v) return null;
@@ -1192,7 +1198,15 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
               },
               pairAddress: c.mint,
               chainId: 'solana',
-              pairCreatedAt: c.created_timestamp ? c.created_timestamp * 1000 : null,
+              // pump.fun returns created_timestamp in ms. Be defensive: anything
+              // small enough to be Unix seconds gets promoted, otherwise keep
+              // as-is. The old `* 1000` unconditionally turned ms into 1e15
+              // (year 58000) which produced "-1779828711669s ago" in the UI.
+              pairCreatedAt: (() => {
+                const ts = Number(c.created_timestamp);
+                if (!Number.isFinite(ts) || ts <= 0) return null;
+                return ts < 1e11 ? ts * 1000 : ts;
+              })(),
 
               // Image - try multiple sources
               info: {
@@ -1338,6 +1352,48 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
 
     console.log('Mapped', mappedItems.length, 'items for preview');
 
+    // ── Pump.fun-only signals: name collisions + first-activity transitions ──
+    // Copycat tokens (same name+symbol, different CA) are a real degen risk —
+    // scammers clone a trending name to redirect buys. Flag both/all sides so
+    // the UI can warn the user before they copy the wrong CA.
+    // JUST_ACTIVATED: a token whose tx count was 0 last cycle and is now >0.
+    // This is the actual jobber-relevant signal hidden in the TOO_NEW flood.
+    let collisionCount = 0;
+    let justActivatedCount = 0;
+    if (source === 'pump') {
+      const nameKeyCount = new Map();
+      for (const it of mappedItems) {
+        const key = `${String(it.name || '').toLowerCase()}|${String(it.symbol || '').toLowerCase()}`;
+        nameKeyCount.set(key, (nameKeyCount.get(key) || 0) + 1);
+      }
+      for (const it of mappedItems) {
+        const key = `${String(it.name || '').toLowerCase()}|${String(it.symbol || '').toLowerCase()}`;
+        const n = nameKeyCount.get(key) || 1;
+        if (n > 1 && key !== '|') {
+          it.isNameCollision = true;
+          it.collisionCount = n;
+          collisionCount++;
+        }
+        const mint = it.baseTokenAddress || it.pairAddress;
+        const buys = (it.txns && it.txns.h24 && it.txns.h24.buys) || 0;
+        const sells = (it.txns && it.txns.h24 && it.txns.h24.sells) || 0;
+        const cur = Number(buys) + Number(sells);
+        if (mint) {
+          const prev = pumpPrevTxs.get(mint);
+          if (prev === 0 && cur > 0) {
+            it.justActivated = true;
+            justActivatedCount++;
+          }
+          pumpPrevTxs.set(mint, cur);
+        }
+      }
+      // Bound the prev-txs map so it doesn't grow forever
+      if (pumpPrevTxs.size > PUMP_PREV_MAX) {
+        const keys = Array.from(pumpPrevTxs.keys()).slice(0, pumpPrevTxs.size - PUMP_PREV_MAX);
+        for (const k of keys) pumpPrevTxs.delete(k);
+      }
+    }
+
     // If preview requested, return first N mapped items in the response for frontend rendering
     const preview = req.query.preview === '1' || req.query.preview === 'true';
     const previewLimit = parseInt(req.query.limit || '20', 10) || 20;
@@ -1356,6 +1412,15 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
     const allItems = [...enrichedItems, ...remaining];
 
     const previewItems = allItems.map((item) => annotateToken(item));
+    if (source === 'pump') {
+      const tooNewCount = previewItems.filter(p => p && p.convictionLevel === 'TOO_NEW').length;
+      console.log(
+        `[pump] cycle: total=${previewItems.length} `
+        + `tooNew=${tooNewCount} `
+        + `justActivated=${justActivatedCount} `
+        + `collisions=${collisionCount}`
+      );
+    }
     if (preview) {
       resp.items = previewItems.slice(0, previewLimit);
       console.log('Returning', resp.items.length, 'items in preview');

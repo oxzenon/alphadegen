@@ -251,7 +251,7 @@ function applySidebarFilters(items) {
         if (filters.requireTelegram && !item.telegram) return false;
         if (filters.requireWebsite && !item.website) return false;
         if (filters.onlyNew && (item.ageMinutes == null || item.ageMinutes > 5)) return false;
-        if (filters.hideSpam && (item.rugRisk === 'EXTREME' || item.score < 30)) return false;
+        if (filters.hideSpam && (item.rugRisk === 'EXTREME' || (typeof item.score === 'number' && item.score < 30))) return false;
         return true;
     });
 }
@@ -332,8 +332,12 @@ function applyFiltersAndRender() {
         return;
     }
 
-    renderTokens(searchFiltered);
-    updateSidebarStats(searchFiltered);
+    // Bump JUST_ACTIVATED tokens to the top — these are the actual fresh-signal
+    // events worth seeing first. Stable for everything else.
+    const sorted = [...searchFiltered].sort((a, b) => (b.justActivated ? 1 : 0) - (a.justActivated ? 1 : 0));
+
+    renderTokens(sorted);
+    updateSidebarStats(sorted);
 }
 
 function renderSearchStatus(message) {
@@ -790,19 +794,33 @@ function renderTokens(items){
             ? `risk-pill risk-pill-${riskKey}`
             : 'risk-pill risk-pill-unknown';
 
-        meta.innerHTML = `<span class="token-time">${timeInfo}</span><span class="${riskPillClass}" title="Rug Risk: ${rugRisk} (${rugRiskScore}/100)">${rugRisk}</span>`;
+        let metaHtml = `<span class="token-time">${timeInfo}</span>`
+            + `<span class="${riskPillClass}" title="Rug Risk: ${rugRisk} (${rugRiskScore}/100)">${rugRisk}</span>`;
+        if (it.justActivated) {
+            metaHtml += `<span class="activated-badge" title="Got its first real trades this cycle">🔥 JUST ACTIVATED</span>`;
+        }
+        if (it.isNameCollision) {
+            const n = Number(it.collisionCount) || 2;
+            metaHtml += `<span class="collision-badge" title="${n} tokens in the feed share this name+ticker — verify the CA before copying">⚠ NAME REUSED — verify CA</span>`;
+        }
+        meta.innerHTML = metaHtml;
         title.appendChild(meta);
 
         headerLeft.appendChild(title);
         header.appendChild(headerLeft);
 
-        // Score badge — inline on the right of the header row
-        const score = it.score || 0;
-        if (score > 0) {
+        // Score badge — TOO_NEW gets a neutral pill instead of a misleading number
+        if (it.convictionLevel === 'TOO_NEW') {
+            const sb = document.createElement('div');
+            sb.className = 'score-badge score-badge-too-new';
+            sb.textContent = 'TOO NEW';
+            sb.title = 'Not enough trading activity to score yet';
+            header.appendChild(sb);
+        } else if (typeof it.score === 'number' && it.score > 0) {
             const sb = document.createElement('div');
             sb.className = 'score-badge';
-            sb.textContent = score;
-            sb.title = `Conviction Score: ${score}/100`;
+            sb.textContent = it.score;
+            sb.title = `Conviction Score: ${it.score}/100`;
             header.appendChild(sb);
         }
 
@@ -895,7 +913,22 @@ function renderTokens(items){
 }
 
 function formatNumber(n){ if(n === null || n === undefined) return '-'; return Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 }); }
-function timeAgoShort(ts){ const d = Date.now() - (ts || Date.now()); const s = Math.floor(d/1000); if(s<60) return `${s}s ago`; const m=Math.floor(s/60); if(m<60) return `${m}m ago`; const h=Math.floor(m/60); if(h<24) return `${h}h ago`; const day=Math.floor(h/24); return `${day}d ago`; }
+// Defensive: accepts ms OR seconds epoch (anything < 1e11 is treated as
+// seconds and promoted). Returns 'New' on null/future/garbage rather than
+// negative gibberish like "-1779828711669s ago".
+function timeAgoShort(ts){
+    if (ts == null) return 'New';
+    const n = Number(ts);
+    if (!Number.isFinite(n) || n <= 0) return 'New';
+    const createdMs = n < 1e11 ? n * 1000 : n;
+    const diffMs = Date.now() - createdMs;
+    if (diffMs < 0) return 'New';
+    const s = Math.floor(diffMs / 1000);
+    if (s < 60)     return `${s}s ago`;
+    if (s < 3600)   return `${Math.floor(s / 60)}m ago`;
+    if (s < 86400)  return `${Math.floor(s / 3600)}h ago`;
+    return `${Math.floor(s / 86400)}d ago`;
+}
 
 // Ai pop up script
 const aiBot = document.getElementById("aiBot");
