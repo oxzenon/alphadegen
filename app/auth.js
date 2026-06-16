@@ -5,19 +5,22 @@
 // only initializes it and posts the resulting ID token to our backend.
 //
 // Flow:
-//   1. user clicks "Continue with Google"
-//   2. google.accounts.id.prompt() shows the Google One Tap / sign-in chooser
-//   3. on success, GIS calls our `callback` with { credential: <id-token> }
-//   4. we POST that ID token to /api/auth/google/verify; the backend verifies
+//   1. on page load, find every `[data-google-login]` button and overlay an
+//      invisible (opacity 0) Google-rendered button on top of it. Google's
+//      button captures clicks and shows the proper account-picker popup —
+//      One Tap (`prompt()`) is unreliable on small screens and gets
+//      auto-suppressed when the user has multiple accounts.
+//   2. on success, GIS calls our `callback` with { credential: <id-token> }
+//   3. we POST that ID token to /api/auth/google/verify; the backend verifies
 //      it via Google's JWKS and sets the same session cookie everything else
 //      already uses (no need to keep a Bearer token around).
 //
 // IMPORTANT: the origin we serve from MUST be added to "Authorized JavaScript
 // origins" for the OAuth client in the Google Cloud Console, otherwise GIS
-// will refuse to render the prompt.
+// will refuse to render the button.
 //
 // Surface exposed to the rest of the app:
-//   window.AlphaAuth.loginWithGoogle()  — opens the GIS chooser
+//   window.AlphaAuth.loginWithGoogle()  — fallback prompt() if no overlay button
 //   window.AlphaAuth.logout()           — clears local cached user + cookie
 //   window.AlphaAuth.getToken()         — kept for back-compat, always null
 //   window.AlphaAuth.getUser()          — last-known user object (or null)
@@ -26,6 +29,7 @@
 (function () {
   const USER_KEY = 'google:user';
   const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
+  const LANDING_PATHS = ['/', '/index.html', '/landing', '/landing/', '/landing/index.html'];
 
   const state = {
     clientId: null,
@@ -78,6 +82,73 @@
     });
   }
 
+  // Inject the CSS once that forces Google's rendered button to stretch to
+  // fill the overlay container. Google sizes the iframe based on the `width`
+  // option only, so without this rule click-targets are narrower than the
+  // visible custom button.
+  function injectOverlayCss() {
+    if (document.getElementById('google-overlay-css')) return;
+    const s = document.createElement('style');
+    s.id = 'google-overlay-css';
+    s.textContent = `
+      [data-google-overlay] {
+        position: absolute;
+        inset: 0;
+        opacity: 0;
+        z-index: 2;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      [data-google-overlay] > div,
+      [data-google-overlay] iframe {
+        width: 100% !important;
+        height: 100% !important;
+        max-width: none !important;
+      }
+    `;
+    document.head.appendChild(s);
+  }
+
+  // Render an invisible Google button overlay on top of every custom
+  // [data-google-login] button. Clicks on the custom button land on the
+  // Google button instead → proper popup with account chooser.
+  function attachOverlays() {
+    injectOverlayCss();
+    const buttons = document.querySelectorAll('[data-google-login]');
+    buttons.forEach(btn => {
+      if (btn.dataset.googleOverlayAttached === '1') return;
+      btn.dataset.googleOverlayAttached = '1';
+
+      // Parent must be positioned so the overlay's inset:0 works.
+      const cs = window.getComputedStyle(btn);
+      if (cs.position === 'static') btn.style.position = 'relative';
+      btn.style.overflow = 'hidden';
+
+      const overlay = document.createElement('div');
+      overlay.dataset.googleOverlay = '1';
+      btn.appendChild(overlay);
+
+      const width = Math.min(400, Math.max(200, btn.offsetWidth || 320));
+      try {
+        window.google.accounts.id.renderButton(overlay, {
+          type: 'standard',
+          theme: 'outline',
+          size: 'large',
+          text: 'continue_with',
+          shape: 'rectangular',
+          logo_alignment: 'left',
+          width,
+        });
+      } catch (err) {
+        console.warn('[auth] renderButton failed:', err);
+        try { btn.removeChild(overlay); } catch { /* ignore */ }
+        delete btn.dataset.googleOverlayAttached;
+      }
+    });
+  }
+
   async function init() {
     let clientId;
     try {
@@ -120,6 +191,20 @@
       return;
     }
 
+    // Attach overlays once the DOM is ready (it usually is by now since
+    // auth.js is loaded near </body>, but be defensive in case it isn't).
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', attachOverlays, { once: true });
+    } else {
+      attachOverlays();
+    }
+
+    // Re-attach when new login buttons appear (e.g. SPA route changes that
+    // swap the auth modal in/out). MutationObserver is cheap on the body
+    // when the callback short-circuits on the dataset flag.
+    const mo = new MutationObserver(() => attachOverlays());
+    mo.observe(document.body, { childList: true, subtree: true });
+
     finishReady();
 
     if (!state.user) {
@@ -145,6 +230,19 @@
     return new Promise(resolve => onReady(resolve));
   }
 
+  // Decide where to send the user after a successful sign-in. If they're
+  // already on a protected page (e.g. they got bounced to /login from
+  // /dashboard/foo), honor that. Otherwise — including from the landing
+  // page — always go to /dashboard.
+  function postLoginRedirect() {
+    const stored = sessionStorage.getItem('google:returnTo');
+    sessionStorage.removeItem('google:returnTo');
+    if (stored && stored !== '/' && !LANDING_PATHS.includes(stored.split('?')[0])) {
+      return stored;
+    }
+    return '/dashboard';
+  }
+
   async function handleCredentialResponse(response) {
     const credential = response && response.credential;
     if (!credential) {
@@ -163,15 +261,16 @@
         throw new Error(data.error || 'Backend rejected the Google credential.');
       }
       setUser(data.user);
-      const returnTo = sessionStorage.getItem('google:returnTo') || '/dashboard';
-      sessionStorage.removeItem('google:returnTo');
-      window.location.assign(returnTo);
+      window.location.assign(postLoginRedirect());
     } catch (err) {
       console.error('[auth] verify failed:', err);
       alert('Google sign-in failed: ' + (err && err.message ? err.message : 'unknown error'));
     }
   }
 
+  // Fallback only — the overlay button is the primary path. This is used if
+  // a caller invokes loginWithGoogle() programmatically before overlays are
+  // attached, or on a page that doesn't have a `[data-google-login]` button.
   async function loginWithGoogle() {
     await ensureReady();
     if (!state.clientId || !(window.google && window.google.accounts && window.google.accounts.id)) {
@@ -180,7 +279,11 @@
       alert('Cannot start Google sign-in.\n\n' + detail);
       return null;
     }
-    sessionStorage.setItem('google:returnTo', window.location.pathname + window.location.search);
+    // Only record return path if it's a protected page — never the landing.
+    const path = window.location.pathname;
+    if (path && !LANDING_PATHS.includes(path)) {
+      sessionStorage.setItem('google:returnTo', path + window.location.search);
+    }
     try {
       window.google.accounts.id.prompt();
     } catch (err) {

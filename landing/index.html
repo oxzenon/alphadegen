@@ -529,31 +529,31 @@
         statEls.forEach(el => statObserver.observe(el));
       }
 
-      // Continue-with-Google: delegated handler covers both signup and signin panels.
+      // Continue-with-Google: the Google-rendered button overlaid by auth.js
+      // catches the click and opens the proper account picker. We only need
+      // a fallback here for the rare case where the overlay didn't attach
+      // (e.g. GIS script blocked by an ad-blocker).
       document.addEventListener('click', async (e) => {
         const btn = e.target.closest('[data-google-login]');
         if (!btn) return;
+        // If the overlay is attached the click already went to Google's
+        // button; firing prompt() on top of that would open One Tap on top
+        // of the popup. Bail.
+        if (btn.dataset.googleOverlayAttached === '1') return;
         if (!window.AlphaAuth) {
           console.warn('[auth] AlphaAuth not ready yet');
           return;
         }
         const status = document.getElementById('authStatus');
-        btn.disabled = true;
         if (status) { status.textContent = 'Opening Google sign-in…'; status.className = 'auth-status'; }
         try {
-          const user = await window.AlphaAuth.loginWithGoogle();
-          if (user) {
-            if (status) { status.textContent = 'Signed in. Redirecting…'; }
-            window.location.href = '/dashboard';
-          }
+          await window.AlphaAuth.loginWithGoogle();
         } catch (err) {
           console.warn('[auth] google login failed:', err);
           if (status) {
             status.textContent = 'Google sign-in failed: ' + (err && err.message ? err.message : 'unknown error');
             status.classList.add('error');
           }
-        } finally {
-          btn.disabled = false;
         }
       });
     </script>
