@@ -63,6 +63,8 @@ const REASONING_MODEL_RE = /deepseek|qwq|qwen3/i;
 const xScanCache = new Map();
 const devResearchCache = new Map();
 const DEV_TTL_MS = 30 * 60 * 1000;
+const handleLookupCache = new Map();
+const HANDLE_LOOKUP_TTL_MS = 10 * 60 * 1000;
 
 // Track previous-cycle tx counts per pump.fun mint so we can detect the
 // "first real activity" transition (0 -> >0). In-memory only — the refresh
@@ -323,6 +325,11 @@ WHAT YOU DON'T DO IN JOBBER MODE:
 - Don't give token-buying advice or price predictions. If they ask about a token's chart, say "switch to dexscreener mode for that, I'll go full degen there"
 - Don't output the "Score: X/100" or "TL;DR:" trader format
 - Don't pretend to know real-time job posts unless given context
+
+HANDLES — critical:
+- If the user references @somehandle, ONLY analyze that specific handle. Look for it in the dashboard posts list OR a "Handle lookup — @somehandle:" block.
+- If neither exists, or the lookup block says NOT FOUND, just say so plainly ("I don't have anything on @somehandle right now — could be a fresh account, private, or the lookup is rate-limited"). Then ask if they want you to dig into one of the visible posts instead.
+- NEVER substitute a different handle's data and pretend it's about the one they asked about. That's the worst thing you can do here — they're making real outreach decisions off your reads.
 
 If they ask something off-topic, just answer like a normal person would and pivot back if it's useful.
 
@@ -1625,6 +1632,67 @@ async function rapidApiSearch(terms) {
   return out;
 }
 
+// Fetch a single user's profile + recent timeline from twitter-api45.
+// Used by jobber chat so the AI can give a real read on handles the user
+// mentions but that aren't in the dashboard's visible posts. 10-min cache.
+async function rapidApiUserLookup(handle) {
+  const apiKey = process.env.RAPIDAPI_KEY;
+  if (!apiKey) return null;
+  const clean = String(handle || '').replace(/^@/, '').trim();
+  if (!clean || !/^[A-Za-z0-9_]{1,15}$/.test(clean)) return null;
+
+  const cached = cacheGet(handleLookupCache, clean.toLowerCase());
+  if (cached) return cached;
+
+  try {
+    const url = `https://${RAPIDAPI_HOST}/screenname.php?screenname=${encodeURIComponent(clean)}`;
+    const r = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'X-RapidAPI-Key': apiKey,
+        'X-RapidAPI-Host': RAPIDAPI_HOST,
+      },
+      timeout: 12000,
+    });
+    if (!r.ok) {
+      console.warn(`[handle-lookup] @${clean} returned ${r.status}`);
+      return null;
+    }
+    const data = await r.json();
+    if (!data || typeof data !== 'object') return null;
+    if (data.status === 'error' || data.error) {
+      console.warn(`[handle-lookup] @${clean} api error:`, data.error || data.message);
+      return null;
+    }
+
+    const profile = {
+      handle: data.screen_name || data.username || clean,
+      displayName: data.name || data.display_name || clean,
+      bio: String(data.desc || data.description || '').slice(0, 300),
+      followers: Number(data.sub_count || data.followers_count || data.followers || 0),
+      following: Number(data.friends || data.friends_count || data.following || 0),
+      verified: !!(data.blue_verified || data.verified),
+      createdAt: data.created_at || null,
+      avatar: upscaleAvatar(data.avatar || data.profile_image_url_https || ''),
+    };
+
+    const timelineRaw = Array.isArray(data.timeline) ? data.timeline
+      : Array.isArray(data.tweets) ? data.tweets
+      : [];
+    const recentTweets = timelineRaw.slice(0, 5).map(t => ({
+      text: String(t.text || t.full_text || '').replace(/\s+/g, ' ').slice(0, 240),
+      postedAt: t.created_at || null,
+    })).filter(t => t.text);
+
+    const result = { profile, recentTweets };
+    cacheSet(handleLookupCache, clean.toLowerCase(), result, HANDLE_LOOKUP_TTL_MS);
+    return result;
+  } catch (err) {
+    console.warn(`[handle-lookup] @${clean} failed:`, err && err.message);
+    return null;
+  }
+}
+
 // ── X Job Scanner spam/intent filter ────────────────────────────────────────
 // Stage 1: cheap regex rejection of pump/signal spam
 // Stage 2: hiring-intent + role-keyword whitelist
@@ -2329,6 +2397,21 @@ app.post('/api/ai', async (req, res) => {
       const skills = Array.isArray(ctx.skills) ? ctx.skills.slice(0, 8) : [];
       const posts = Array.isArray(ctx.recentPosts) ? ctx.recentPosts.slice(0, 5) : [];
 
+      // Detect @handles in the user's message that aren't in the dashboard
+      // context — fetch them so the AI gives a real read instead of guessing
+      // about whichever handle happens to be visible. Cap at 3 lookups per
+      // message to keep latency + RapidAPI usage in check.
+      const mentionedHandles = Array.from(new Set(
+        (message.match(/@([A-Za-z0-9_]{1,15})/g) || []).map(h => h.slice(1).toLowerCase())
+      ));
+      const contextHandles = new Set(
+        posts.map(p => String(p.handle || '').toLowerCase()).filter(Boolean)
+      );
+      const missingHandles = mentionedHandles.filter(h => !contextHandles.has(h)).slice(0, 3);
+      const lookups = missingHandles.length
+        ? await Promise.all(missingHandles.map(h => rapidApiUserLookup(h)))
+        : [];
+
       let userContent = `User message: ${message}\n`;
       if (skills.length) userContent += `\nMy jobber skills: ${skills.join(', ')}`;
       if (posts.length) {
@@ -2340,6 +2423,31 @@ app.post('/api/ai', async (req, res) => {
           userContent += `\n${i + 1}. ${handle} [${dm}] — ${text}`;
         });
       }
+
+      // Handle-lookup blocks: explicit grounding for handles outside the dashboard
+      for (let i = 0; i < missingHandles.length; i++) {
+        const h = missingHandles[i];
+        const data = lookups[i];
+        if (data) {
+          const p = data.profile;
+          userContent += `\n\nHandle lookup — @${h}:`;
+          userContent += `\n  name: ${p.displayName || '(unknown)'}`;
+          if (p.bio) userContent += `\n  bio: ${p.bio}`;
+          userContent += `\n  followers: ${p.followers.toLocaleString()}, following: ${p.following.toLocaleString()}`;
+          if (p.verified) userContent += ` (blue verified)`;
+          if (data.recentTweets.length) {
+            userContent += `\n  recent tweets:`;
+            data.recentTweets.slice(0, 4).forEach((t, j) => {
+              userContent += `\n    ${j + 1}. ${t.text}`;
+            });
+          } else {
+            userContent += `\n  recent tweets: (none returned)`;
+          }
+        } else {
+          userContent += `\n\nHandle lookup — @${h}: NOT FOUND. Could not fetch this profile (account may be private, suspended, never existed, or X is rate-limiting). Do NOT analyze a different handle as if it were this one — tell the user you don't have data on @${h} yet.`;
+        }
+      }
+
       userContent += `\n\nReply like a real person. Keep it short unless I asked you to explain.`;
 
       try {
