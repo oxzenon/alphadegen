@@ -2986,23 +2986,57 @@ body.ai-panel-open .ai-bot {
 }
 .settings-back-link:hover { color: var(--text-secondary); }
 
+/* Desktop sign-out link (sits below back-to-dashboard in the left nav) */
+.settings-logout-link {
+  display: flex; align-items: center; gap: 8px;
+  padding: 12px 20px;
+  background: transparent; border: none; border-top: 1px solid var(--border-color);
+  color: var(--text-muted); font-size: 13px; font-weight: 500;
+  text-align: left; width: 100%; cursor: pointer;
+  font-family: inherit;
+  transition: color 0.15s, background 0.15s;
+}
+.settings-logout-link:hover { color: #ff6b6b; background: rgba(255, 107, 107, 0.06); }
+.settings-logout-link i { width: 14px; text-align: center; }
+@media (max-width: 768px) {
+  .settings-logout-link { display: none; }
+}
+
 /* Main content */
 .settings-main { flex: 1; padding: 32px; max-width: 800px; }
 .settings-section { display: none; }
 .settings-section.active { display: block; }
 .settings-section-title { font-size: 22px; font-weight: 700; margin-bottom: 24px; }
 
-/* Mobile back link */
+/* Mobile top bar (back link + sign-out) */
+.settings-mobile-bar {
+  display: none;
+  align-items: center; justify-content: space-between;
+  gap: 12px; margin-bottom: 14px;
+}
 .settings-mobile-back {
-  display: none; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 8px;
   color: var(--text-secondary); text-decoration: none;
-  font-size: 13px; font-weight: 500; margin-bottom: 14px;
+  font-size: 13px; font-weight: 500;
   transition: color 0.15s;
 }
 .settings-mobile-back:hover { color: var(--text-main); }
 .settings-mobile-back i { font-size: 12px; }
+.settings-mobile-logout {
+  display: flex; align-items: center; gap: 6px;
+  padding: 7px 12px;
+  background: transparent; border: 1px solid var(--border-color); border-radius: 8px;
+  color: var(--text-secondary); font-size: 13px; font-weight: 500;
+  font-family: inherit; cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+.settings-mobile-logout:hover {
+  color: #ff6b6b; border-color: rgba(255, 107, 107, 0.4);
+  background: rgba(255, 107, 107, 0.08);
+}
+.settings-mobile-logout i { font-size: 12px; }
 @media (max-width: 768px) {
-  .settings-mobile-back { display: flex; }
+  .settings-mobile-bar { display: flex; }
 }
 
 /* Mobile pill tabs */

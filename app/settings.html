@@ -23,15 +23,21 @@
         <li><a href="#preferences" class="settings-nav-link"        data-section="preferences"><i class="fa-solid fa-sliders"></i> Preferences</a></li>
       </ul>
       <a href="/dashboard" class="settings-back-link"><i class="fa-solid fa-arrow-left"></i> Back to Dashboard</a>
+      <button type="button" class="settings-logout-link" data-logout><i class="fa-solid fa-arrow-right-from-bracket"></i> Sign out</button>
     </nav>
 
     <!-- Main content -->
     <main class="settings-main">
 
-      <!-- Mobile back link -->
-      <a href="/dashboard" class="settings-mobile-back">
-        <i class="fa-solid fa-arrow-left"></i> Back to Dashboard
-      </a>
+      <!-- Mobile top bar -->
+      <div class="settings-mobile-bar">
+        <a href="/dashboard" class="settings-mobile-back">
+          <i class="fa-solid fa-arrow-left"></i> Back to Dashboard
+        </a>
+        <button type="button" class="settings-mobile-logout" data-logout>
+          <i class="fa-solid fa-arrow-right-from-bracket"></i> Sign out
+        </button>
+      </div>
 
       <!-- Mobile pill tabs -->
       <div class="settings-tabs">

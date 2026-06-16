@@ -18,7 +18,25 @@
     const user = await checkCookie();
     if (!user) { window.location.href = '/'; return; }
     await loadAll();
+    wireLogout();
   })();
+
+  // ── Sign-out (desktop nav link + mobile top-bar button) ────────────────────
+  function wireLogout() {
+    document.querySelectorAll('[data-logout]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          await fetch('/api/auth/signout', { method: 'POST', credentials: 'same-origin' });
+        } catch (_) { /* ignore — we'll redirect either way */ }
+        try { localStorage.removeItem('google:user'); } catch (_) {}
+        if (window.AlphaAuth && typeof window.AlphaAuth.logout === 'function') {
+          try { await window.AlphaAuth.logout(); } catch (_) {}
+        }
+        window.location.href = '/';
+      });
+    });
+  }
 
   // ── Data loading ────────────────────────────────────────────────────────────
   async function loadAll() {
