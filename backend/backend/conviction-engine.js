@@ -55,6 +55,11 @@ function calculateConviction(token, semanticData = null, snapshot = null) {
   const avgTxSize        = txCount > 0 ? volume24h / Math.max(1, txCount) : 0;
   const txPerMinute      = ageMinutes > 0 ? txCount / ageMinutes : 0;
   const isGraduated      = !!(token.isGraduated || token._pumpfun?.complete);
+  const lpLocked         = token.lpLocked === true
+                           || token.lpLockStatus === 'locked'
+                           || token.lpLockStatus === 'burned';
+  const lpPartial        = token.lpLockStatus === 'partial';
+  const contractRenounced = !!(token.contractRenounced || token.mintRenounced);
 
   // ── Early gate: tokens with no real trading data don't get a number ──────
   // A "conviction score" computed from 0 txs / $0 vol is noise — it implies
@@ -90,11 +95,6 @@ function calculateConviction(token, semanticData = null, snapshot = null) {
       },
     };
   }
-  const lpLocked         = token.lpLocked === true
-                           || token.lpLockStatus === 'locked'
-                           || token.lpLockStatus === 'burned';
-  const lpPartial        = token.lpLockStatus === 'partial';
-  const contractRenounced = !!(token.contractRenounced || token.mintRenounced);
 
   // ═══════════════════════════════════════════════════════════════════════════
   // 1. LIQUIDITY / MCAP HEALTH RATIO  (0-20)
