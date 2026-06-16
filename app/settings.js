@@ -1,5 +1,4 @@
 (function () {
-  const PRIVY_TOKEN_KEY = 'privy:accessToken';
   let _settingsData = null;
 
   function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;'); }
@@ -8,16 +7,6 @@
 
   // ── Auth gate ───────────────────────────────────────────────────────────────
   (async function authGate() {
-    async function checkPrivy() {
-      try {
-        const token = localStorage.getItem(PRIVY_TOKEN_KEY);
-        if (!token) return null;
-        const r = await fetch('/api/auth/privy/me', { headers: { Authorization: 'Bearer ' + token } });
-        if (!r.ok) { if (r.status === 401) localStorage.removeItem(PRIVY_TOKEN_KEY); return null; }
-        const j = await r.json();
-        return (j && j.authenticated && j.user) ? j.user : null;
-      } catch { return null; }
-    }
     async function checkCookie() {
       try {
         const r = await fetch('/api/auth/verify', { credentials: 'same-origin' });
@@ -26,7 +15,7 @@
         return (j && j.authenticated) ? { email: j.email } : null;
       } catch { return null; }
     }
-    const user = (await checkPrivy()) || (await checkCookie());
+    const user = await checkCookie();
     if (!user) { window.location.href = '/'; return; }
     await loadAll();
   })();
@@ -112,14 +101,14 @@
         </div>
         <div class="s-field">
           <label class="s-label" for="pEmail">Email</label>
-          <input class="s-input" id="pEmail" type="email" value="${esc(s.email || '')}" ${s.privyUserId ? 'disabled title="Managed by Google sign-in"' : ''} />
+          <input class="s-input" id="pEmail" type="email" value="${esc(s.email || '')}" ${s.googleUserId ? 'disabled title="Managed by Google sign-in"' : ''} />
         </div>
         <button class="s-btn s-btn-primary" id="pSaveBtn">Save Profile</button>
       </div>
 
       <div class="s-card">
         <h3 style="font-size:15px;font-weight:600;margin-bottom:16px">Change Password</h3>
-        ${s.privyUserId ? `<p style="color:var(--text-muted);font-size:14px">Password is managed by Google sign-in.</p>` : `
+        ${s.googleUserId ? `<p style="color:var(--text-muted);font-size:14px">Password is managed by Google sign-in.</p>` : `
         <div class="s-field">
           <label class="s-label" for="pCurPw">Current Password</label>
           <input class="s-input" id="pCurPw" type="password" placeholder="••••••••" />
@@ -157,7 +146,7 @@
       btn.disabled = false;
     });
 
-    if (!s.privyUserId) {
+    if (!s.googleUserId) {
       document.getElementById('pPwBtn').addEventListener('click', async () => {
         const btn  = document.getElementById('pPwBtn');
         const cur  = document.getElementById('pCurPw').value;

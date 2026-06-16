@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS users (
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   session_token         TEXT,
   username              TEXT,
-  privy_user_id         TEXT,
+  google_user_id        TEXT,
   annual_plan           BOOLEAN NOT NULL DEFAULT FALSE,
   default_data_source   TEXT NOT NULL DEFAULT 'pump',
   jobber_skills         TEXT[] NOT NULL DEFAULT '{}',
@@ -45,3 +45,7 @@ CREATE TABLE IF NOT EXISTS credit_txns (
   reason     TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Idempotent migrations for databases initialized before column renames.
+-- Safe to re-run.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_user_id TEXT;

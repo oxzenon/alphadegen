@@ -583,7 +583,7 @@ html{
   margin-top: 0.5rem;
 }
 
-/* Continue-with-Google button (Privy OAuth entry point) */
+/* Continue-with-Google button (Google Identity Services entry point) */
 .auth-google {
   width: 100%;
   display: inline-flex;

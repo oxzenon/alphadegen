@@ -451,10 +451,8 @@
     </div>
 
     <script src="/landing/script.js"></script>
-    <!-- Privy SDK, prebundled to window.__PrivySdk. Rebuild with:
-         cd backend/backend && npm run build:auth-bundle -->
-    <script src="/app/auth.bundle.js"></script>
-    <!-- Privy auth bootstrap (vanilla JS, no React). Must come after auth.bundle.js. -->
+    <!-- Google Identity Services auth bootstrap. The GIS script itself is
+         loaded on demand from accounts.google.com inside auth.js. -->
     <script src="/app/auth.js"></script>
     <script>
       const rightButtons = document.querySelectorAll('.right-head-btn button');

@@ -1,38 +1,34 @@
-// Privy auth for AlphaDegen — vanilla JS, no React, no build step at runtime.
+// Google auth for AlphaDegen — vanilla JS, no React, no build step.
 //
-// The Privy SDK is prebundled to /app/auth.bundle.js and attached to
-// window.__PrivySdk. Rebuild that bundle with:
-//   cd backend/backend && npm run build:auth-bundle
+// Uses Google Identity Services (GIS). The GIS client library is loaded from
+// https://accounts.google.com/gsi/client (script tag in the HTML); this file
+// only initializes it and posts the resulting ID token to our backend.
 //
-// Uses the documented @privy-io/js-sdk-core redirect flow:
+// Flow:
 //   1. user clicks "Continue with Google"
-//   2. privy.auth.oauth.generateURL('google', redirectURI) → we redirect to it
-//   3. Privy hosts Google's consent screen, then redirects back to redirectURI
-//      with ?privy_oauth_code=...&privy_oauth_state=...
-//   4. on that callback, we call privy.auth.oauth.loginWithCode(code, state)
-//      to exchange the code for a session, then hand the access token to our
-//      own backend's /api/auth/privy/verify endpoint.
+//   2. google.accounts.id.prompt() shows the Google One Tap / sign-in chooser
+//   3. on success, GIS calls our `callback` with { credential: <id-token> }
+//   4. we POST that ID token to /api/auth/google/verify; the backend verifies
+//      it via Google's JWKS and sets the same session cookie everything else
+//      already uses (no need to keep a Bearer token around).
 //
-// IMPORTANT: the redirect URL we use here (window.location.origin + '/login-callback')
-// MUST be added to the "Allowed redirect URLs" in your Privy dashboard, otherwise
-// generateURL will reject it.
+// IMPORTANT: the origin we serve from MUST be added to "Authorized JavaScript
+// origins" for the OAuth client in the Google Cloud Console, otherwise GIS
+// will refuse to render the prompt.
 //
 // Surface exposed to the rest of the app:
-//   window.AlphaAuth.loginWithGoogle()  — kicks off the redirect
-//   window.AlphaAuth.logout()           — clears local session
-//   window.AlphaAuth.getToken()         — current access token (or null)
+//   window.AlphaAuth.loginWithGoogle()  — opens the GIS chooser
+//   window.AlphaAuth.logout()           — clears local cached user + cookie
+//   window.AlphaAuth.getToken()         — kept for back-compat, always null
 //   window.AlphaAuth.getUser()          — last-known user object (or null)
-//   window.AlphaAuth.onReady(fn)        — fires once SDK is loaded
-//
-// All same-origin /api/* fetch calls automatically get a Bearer header.
+//   window.AlphaAuth.onReady(fn)        — fires once GIS is loaded + configured
 
 (function () {
-  const TOKEN_KEY = 'privy:accessToken';
-  const USER_KEY = 'privy:user';
-  const CALLBACK_PATH = '/login-callback';
+  const USER_KEY = 'google:user';
+  const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 
   const state = {
-    privy: null,
+    clientId: null,
     ready: false,
     readyWaiters: [],
     user: safeParse(localStorage.getItem(USER_KEY)),
@@ -42,14 +38,6 @@
   function safeParse(raw) {
     try { return raw ? JSON.parse(raw) : null; } catch { return null; }
   }
-
-  function setToken(token) {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  }
-  function getToken() {
-    return localStorage.getItem(TOKEN_KEY);
-  }
   function setUser(user) {
     state.user = user;
     if (user) localStorage.setItem(USER_KEY, JSON.stringify(user));
@@ -57,74 +45,76 @@
     window.dispatchEvent(new CustomEvent('alpha-auth-change', { detail: { user } }));
   }
 
-  // ── Bearer-token injection for /api/* calls ────────────────────────────────
   const originalFetch = window.fetch.bind(window);
-  window.fetch = function patchedFetch(input, init) {
-    try {
-      const url = typeof input === 'string' ? input : (input && input.url) || '';
-      const isApi = url.startsWith('/api/') ||
-                    url.startsWith(window.location.origin + '/api/');
-      const token = getToken();
-      if (isApi && token) {
-        init = init || {};
-        const headers = new Headers(init.headers || (typeof input !== 'string' ? input.headers : undefined));
-        if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + token);
-        init.headers = headers;
-      }
-    } catch { /* fall through to original fetch */ }
-    return originalFetch(input, init);
-  };
 
-  // ── SDK + Privy instance bootstrap ────────────────────────────────────────
-  async function fetchAppId() {
+  async function fetchClientId() {
     try {
       const r = await originalFetch('/api/config', { credentials: 'same-origin' });
       if (!r.ok) return null;
       const j = await r.json();
-      return j && j.privyAppId ? j.privyAppId : null;
+      return j && j.googleClientId ? j.googleClientId : null;
     } catch { return null; }
   }
 
-  async function init() {
-    const sdk = window.__PrivySdk;
-    if (!sdk) {
-      state.initError = 'Privy SDK bundle not loaded. Make sure /app/auth.bundle.js is included before /app/auth.js, and rebuild it with `cd backend/backend && npm run build:auth-bundle`.';
-      console.warn('[auth]', state.initError);
-      finishReady();
-      return;
-    }
+  function loadGisScript() {
+    return new Promise((resolve, reject) => {
+      if (window.google && window.google.accounts && window.google.accounts.id) {
+        resolve();
+        return;
+      }
+      const existing = document.querySelector(`script[src="${GIS_SCRIPT_URL}"]`);
+      if (existing) {
+        existing.addEventListener('load', () => resolve());
+        existing.addEventListener('error', () => reject(new Error('GIS script failed to load')));
+        return;
+      }
+      const s = document.createElement('script');
+      s.src = GIS_SCRIPT_URL;
+      s.async = true;
+      s.defer = true;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error('GIS script failed to load'));
+      document.head.appendChild(s);
+    });
+  }
 
-    let appId;
+  async function init() {
+    let clientId;
     try {
-      appId = await fetchAppId();
+      clientId = await fetchClientId();
     } catch (err) {
       state.initError = 'Failed to fetch /api/config (' + (err && err.message ? err.message : err) + ').';
       console.warn('[auth]', state.initError);
       finishReady();
       return;
     }
-    if (!appId) {
-      state.initError = 'PRIVY_APP_ID is not set on the server. Add it to backend/backend/.env and restart the backend.';
+    if (!clientId) {
+      state.initError = 'GOOGLE_CLIENT_ID is not set on the server. Add it to backend/backend/.env and restart the backend.';
+      console.warn('[auth]', state.initError);
+      finishReady();
+      return;
+    }
+    state.clientId = clientId;
+
+    try {
+      await loadGisScript();
+    } catch (err) {
+      state.initError = 'Google Identity Services failed to load: ' + (err && err.message ? err.message : err);
       console.warn('[auth]', state.initError);
       finishReady();
       return;
     }
 
-    const Privy = sdk.Privy || sdk.default;
-    const LocalStorage = sdk.LocalStorage;
-    if (typeof Privy !== 'function') {
-      state.initError = 'Privy SDK export shape unexpected. Keys: ' + Object.keys(sdk).join(', ');
-      console.warn('[auth]', state.initError);
-      finishReady();
-      return;
-    }
     try {
-      state.privy = new Privy({
-        appId,
-        storage: LocalStorage ? new LocalStorage() : undefined,
+      window.google.accounts.id.initialize({
+        client_id: clientId,
+        callback: handleCredentialResponse,
+        ux_mode: 'popup',
+        auto_select: false,
+        cancel_on_tap_outside: true,
       });
     } catch (err) {
-      state.initError = 'new Privy() threw: ' + (err && err.message ? err.message : err);
+      state.initError = 'google.accounts.id.initialize threw: ' + (err && err.message ? err.message : err);
       console.warn('[auth]', state.initError);
       finishReady();
       return;
@@ -132,22 +122,12 @@
 
     finishReady();
 
-    // If we just landed on the OAuth callback, finish the exchange now.
-    await maybeHandleOAuthCallback();
-
-    // If we already had a token, verify it with the backend.
-    const token = getToken();
-    if (token && !state.user) {
+    if (!state.user) {
       try {
-        const r = await originalFetch('/api/auth/privy/me', {
-          headers: { Authorization: 'Bearer ' + token },
-        });
+        const r = await originalFetch('/api/auth/verify', { credentials: 'same-origin' });
         if (r.ok) {
           const data = await r.json();
-          setUser(data.user || null);
-        } else if (r.status === 401) {
-          setToken(null);
-          setUser(null);
+          if (data && data.authenticated) setUser({ email: data.email || '' });
         }
       } catch { /* offline — keep stored user */ }
     }
@@ -157,7 +137,6 @@
     state.ready = true;
     state.readyWaiters.splice(0).forEach(fn => fn());
   }
-
   function onReady(fn) {
     if (state.ready) fn();
     else state.readyWaiters.push(fn);
@@ -166,92 +145,70 @@
     return new Promise(resolve => onReady(resolve));
   }
 
-  // ── OAuth flow ────────────────────────────────────────────────────────────
-  async function loginWithGoogle() {
-    await ensureReady();
-    if (!state.privy) {
-      const detail = state.initError ||
-        'Privy SDK never initialized. Open the browser console for the warning logged at page load.';
-      alert('Cannot start Google sign-in.\n\n' + detail);
-      return null;
+  async function handleCredentialResponse(response) {
+    const credential = response && response.credential;
+    if (!credential) {
+      console.warn('[auth] GIS callback fired without credential');
+      return;
     }
-    const redirectURI = window.location.origin + CALLBACK_PATH;
     try {
-      // SDK returns { url: string } — must not pass the whole object to
-      // window.location.assign, which would stringify it to "[object Object]"
-      // and silently 404 back to the landing page.
-      const result = await state.privy.auth.oauth.generateURL('google', redirectURI);
-      const oauthURL = typeof result === 'string' ? result : (result && result.url);
-      if (!oauthURL) {
-        throw new Error('Privy generateURL returned no url. Response: ' + JSON.stringify(result));
-      }
-      sessionStorage.setItem('privy:returnTo', window.location.pathname + window.location.search);
-      window.location.assign(oauthURL);
-      return null;
-    } catch (err) {
-      console.error('[auth] generateURL failed:', err);
-      throw new Error(
-        'Privy could not start the Google login. Most common cause: "' +
-        redirectURI + '" is not added to your app\'s Allowed redirect URLs ' +
-        'in the Privy dashboard. (Underlying: ' + (err && err.message ? err.message : err) + ')'
-      );
-    }
-  }
-
-  async function maybeHandleOAuthCallback() {
-    const qs = new URLSearchParams(window.location.search);
-    const code = qs.get('privy_oauth_code');
-    const stateParam = qs.get('privy_oauth_state');
-    if (!code || !stateParam) return;
-
-    try {
-      // Signature: loginWithCode(authorizationCode, returnedStateCode, provider?, codeType?, mode?, opts?)
-      // Passing the provider gives clearer analytics on PKCE state mismatch.
-      const session = await state.privy.auth.oauth.loginWithCode(code, stateParam, 'google');
-      const token =
-        (session && (session.accessToken || session.access_token)) ||
-        (typeof state.privy.getAccessToken === 'function'
-          ? await state.privy.getAccessToken()
-          : null);
-      if (!token) throw new Error('Privy callback returned no access token.');
-      setToken(token);
-
-      const r = await originalFetch('/api/auth/privy/verify', {
+      const r = await originalFetch('/api/auth/google/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token }),
+        credentials: 'same-origin',
+        body: JSON.stringify({ credential }),
       });
       const data = await r.json();
       if (!r.ok || !data.authenticated) {
-        setToken(null);
-        throw new Error(data.error || 'Backend rejected the Privy token.');
+        throw new Error(data.error || 'Backend rejected the Google credential.');
       }
       setUser(data.user);
-
-      const returnTo = sessionStorage.getItem('privy:returnTo') || '/dashboard';
-      sessionStorage.removeItem('privy:returnTo');
-      const target = window.location.pathname === CALLBACK_PATH ? '/dashboard' : returnTo;
-      window.location.replace(target);
+      const returnTo = sessionStorage.getItem('google:returnTo') || '/dashboard';
+      sessionStorage.removeItem('google:returnTo');
+      window.location.assign(returnTo);
     } catch (err) {
-      console.error('[auth] OAuth callback failed:', err);
-      const cleanUrl = window.location.pathname;
-      history.replaceState(null, '', cleanUrl);
+      console.error('[auth] verify failed:', err);
       alert('Google sign-in failed: ' + (err && err.message ? err.message : 'unknown error'));
     }
   }
 
-  async function logout() {
-    setToken(null);
-    setUser(null);
-    if (state.privy && typeof state.privy.logout === 'function') {
-      try { await state.privy.logout(); } catch { /* ignore */ }
+  async function loginWithGoogle() {
+    await ensureReady();
+    if (!state.clientId || !(window.google && window.google.accounts && window.google.accounts.id)) {
+      const detail = state.initError ||
+        'Google Identity Services never initialized. Open the browser console for the warning logged at page load.';
+      alert('Cannot start Google sign-in.\n\n' + detail);
+      return null;
     }
+    sessionStorage.setItem('google:returnTo', window.location.pathname + window.location.search);
+    try {
+      window.google.accounts.id.prompt();
+    } catch (err) {
+      console.error('[auth] prompt failed:', err);
+      throw new Error(
+        'Google could not open the sign-in chooser. Most common cause: "' +
+        window.location.origin + '" is not added to "Authorized JavaScript origins" ' +
+        'for the OAuth client in the Google Cloud Console. (Underlying: ' +
+        (err && err.message ? err.message : err) + ')'
+      );
+    }
+    return null;
+  }
+
+  async function logout() {
+    setUser(null);
+    try {
+      if (window.google && window.google.accounts && window.google.accounts.id &&
+          typeof window.google.accounts.id.disableAutoSelect === 'function') {
+        window.google.accounts.id.disableAutoSelect();
+      }
+    } catch { /* ignore */ }
   }
 
   window.AlphaAuth = {
     loginWithGoogle,
     logout,
-    getToken,
+    getToken: () => null,
     getUser: () => state.user,
     onReady,
   };

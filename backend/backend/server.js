@@ -10,7 +10,7 @@ const fetch = require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
 const { sendResetCode } = require('./mailer');
-const { requirePrivyAuth, verifyPrivyToken } = require('./middleware/privyAuth');
+const { requireGoogleAuth, verifyGoogleToken } = require('./middleware/googleAuth');
 const pool = require('./db');
 
 let _multer;
@@ -2620,7 +2620,7 @@ function dbRowToUser(row) {
     sessionToken: row.session_token,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
     username: row.username || null,
-    privyUserId: row.privy_user_id || null,
+    googleUserId: row.google_user_id || null,
     isEarlyAdopter: !!row.is_early_adopter,
     earlyAdopterNumber: row.early_adopter_number || null,
     annualPlan: !!row.annual_plan,
@@ -2646,7 +2646,7 @@ function dbRowToUser(row) {
 
 const USER_SELECT = `
   SELECT u.id, u.email, u.password_hash, u.is_early_adopter, u.early_adopter_number,
-         u.created_at, u.session_token, u.username, u.privy_user_id, u.annual_plan,
+         u.created_at, u.session_token, u.username, u.google_user_id, u.annual_plan,
          u.default_data_source, u.jobber_skills, u.notification_prefs,
          u.active_jobber_session, u.reset_code, u.reset_code_expires_at, u.reset_code_attempts,
          s.plan AS subscription_tier, s.status AS subscription_status,
@@ -2911,7 +2911,7 @@ function publicUserSettings(user) {
     notificationPrefs: user.notificationPrefs || {},
     activeJobberSession: user.activeJobberSession || null,
     creditHistory: (user.creditHistory || []).slice(0, 10),
-    privyUserId: user.privyUserId || null,
+    googleUserId: user.googleUserId || null,
   };
 }
 
@@ -3190,62 +3190,34 @@ setInterval(runMonthlyResetSweep, 60 * 60 * 1000);
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-// ── Privy authentication (parallel to email/password above) ──────────────────
+// ── Google authentication (parallel to email/password above) ─────────────────
+//
+// Google ID tokens are self-contained JWTs — once verified via JWKS they already
+// carry email + name + picture + sub, so no REST lookup is needed (unlike
+// Privy, which required a second call to /users/{id}). The /verify route
+// receives the ID token from Google Identity Services on the client, verifies
+// signature/issuer/audience, upserts the user by email, and sets the same
+// cookie session everything else already uses.
 
-async function fetchPrivyUser(userId) {
-  const appId = process.env.PRIVY_APP_ID;
-  const appSecret = process.env.PRIVY_APP_SECRET;
-  if (!appId || !appSecret ||
-      appId === 'your_privy_app_id_here' ||
-      appSecret === 'your_privy_app_secret_here') {
-    const err = new Error('Privy is not configured on the server.');
-    err.status = 503;
-    throw err;
-  }
-  const auth = Buffer.from(`${appId}:${appSecret}`).toString('base64');
-  const res = await fetch(`https://auth.privy.io/api/v1/users/${encodeURIComponent(userId)}`, {
-    headers: {
-      'Authorization': `Basic ${auth}`,
-      'privy-app-id': appId,
-      'Accept': 'application/json',
-    },
-  });
-  if (!res.ok) {
-    const err = new Error(`Privy REST ${res.status}`);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
-
-function shapePrivyUser(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const accounts = Array.isArray(raw.linked_accounts) ? raw.linked_accounts : [];
-  const email =
-    accounts.find(a => a.type === 'email')?.address ||
-    accounts.find(a => a.type === 'google_oauth')?.email ||
-    null;
-  const wallet =
-    accounts.find(a => a.type === 'wallet' && a.chain_type === 'solana')?.address ||
-    accounts.find(a => a.type === 'wallet')?.address ||
-    null;
+function shapeGoogleUser(payload) {
+  if (!payload || typeof payload !== 'object') return null;
   return {
-    userId: raw.id,
-    email,
-    wallet,
-    createdAt: raw.created_at || null,
-    linkedAccounts: accounts.map(a => ({ type: a.type, address: a.address || a.email || null })),
+    userId: payload.sub,
+    email: payload.email || null,
+    emailVerified: !!payload.email_verified,
+    name: payload.name || null,
+    picture: payload.picture || null,
+    createdAt: null,
   };
 }
 
-app.post('/api/auth/privy/verify', async (req, res) => {
-  const token = (req.body && req.body.token) ||
+app.post('/api/auth/google/verify', async (req, res) => {
+  const token = (req.body && (req.body.credential || req.body.token)) ||
                 (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
   if (!token) return res.status(400).json({ error: 'missing_token' });
   try {
-    const payload = await verifyPrivyToken(token);
-    const raw = await fetchPrivyUser(payload.sub);
-    const shaped = shapePrivyUser(raw);
+    const payload = await verifyGoogleToken(token);
+    const shaped = shapeGoogleUser(payload);
 
     if (shaped && shaped.email) {
       const key = shaped.email.toLowerCase().trim();
@@ -3265,7 +3237,7 @@ app.post('/api/auth/privy/verify', async (req, res) => {
           await client.query('BEGIN');
           const { rows: [user] } = await client.query(
             `INSERT INTO users (email, is_early_adopter, early_adopter_number, created_at,
-                                session_token, privy_user_id)
+                                session_token, google_user_id)
              VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
             [key, earlyAdopter, earlyAdopter ? count : null, now, sessionToken, payload.sub]
           );
@@ -3288,7 +3260,7 @@ app.post('/api/auth/privy/verify', async (req, res) => {
         }
       } else {
         await pool.query(
-          'UPDATE users SET privy_user_id = $1, session_token = $2 WHERE id = $3',
+          'UPDATE users SET google_user_id = $1, session_token = $2 WHERE id = $3',
           [payload.sub, sessionToken, rows[0].id]
         );
       }
@@ -3297,31 +3269,22 @@ app.post('/api/auth/privy/verify', async (req, res) => {
 
     res.json({ authenticated: true, user: shaped });
   } catch (err) {
-    if (err && err.code === 'PRIVY_NOT_CONFIGURED') {
-      return res.status(503).json({ error: 'privy_not_configured' });
+    if (err && err.code === 'GOOGLE_NOT_CONFIGURED') {
+      return res.status(503).json({ error: 'google_not_configured' });
     }
-    if (err && err.status === 503) {
-      return res.status(503).json({ error: 'privy_not_configured' });
-    }
-    return res.status(401).json({ error: 'invalid_privy_token', detail: err && err.message });
+    return res.status(401).json({ error: 'invalid_google_token', detail: err && err.message });
   }
 });
 
-app.get('/api/auth/privy/me', requirePrivyAuth, async (req, res) => {
-  try {
-    const raw = await fetchPrivyUser(req.privyUser.userId);
-    res.json({ authenticated: true, user: shapePrivyUser(raw) });
-  } catch (err) {
-    res.status(err && err.status ? err.status : 500)
-       .json({ error: 'privy_lookup_failed', detail: err && err.message });
-  }
+app.get('/api/auth/google/me', requireGoogleAuth, async (req, res) => {
+  res.json({ authenticated: true, user: shapeGoogleUser(req.googleUser.raw) });
 });
 
-// Public Privy app id is fine to expose — only the secret stays server-side.
+// Public Google client id is safe to expose — it's designed to be on the client.
 app.get('/api/config', (req, res) => {
-  const appId = process.env.PRIVY_APP_ID;
+  const clientId = process.env.GOOGLE_CLIENT_ID;
   res.json({
-    privyAppId: (appId && appId !== 'your_privy_app_id_here') ? appId : null,
+    googleClientId: (clientId && clientId !== 'your_google_client_id_here') ? clientId : null,
   });
 });
 

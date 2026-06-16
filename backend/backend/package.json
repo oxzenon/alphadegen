@@ -5,11 +5,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "nodemon server.js",
-    "build:auth-bundle": "node scripts/build-auth-bundle.mjs"
+    "dev": "nodemon server.js"
   },
   "dependencies": {
-    "@privy-io/js-sdk-core": "^0.67.0",
     "body-parser": "^1.20.2",
     "cors": "^2.8.5",
     "dotenv": "^17.4.2",

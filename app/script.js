@@ -34,36 +34,11 @@ function applySearchFilter(items) {
 }
 
 // ── Auth gate: verify session, surface user, wire logout ─────────────────────
-// Two parallel auth flows reach this page:
-//   1. Email/password cookie session    → GET /api/auth/verify
-//   2. Privy OAuth (Google) bearer token → GET /api/auth/privy/me
-// Either one is sufficient. We check Privy first when a token is present so a
-// freshly-Privy-signed-in user is not bounced back to landing.
-const PRIVY_TOKEN_KEY = 'privy:accessToken';
-const PRIVY_USER_KEY = 'privy:user';
+// Both auth flows (email/password and Google OAuth) end up with the same
+// session cookie, so a single /api/auth/verify check is all we need here.
+const GOOGLE_USER_KEY = 'google:user';
 
 (async function authGate() {
-    async function checkPrivy() {
-        let token;
-        try { token = localStorage.getItem(PRIVY_TOKEN_KEY); } catch { return null; }
-        if (!token) return null;
-        try {
-            const r = await fetch('/api/auth/privy/me', {
-                headers: { Authorization: 'Bearer ' + token },
-            });
-            if (!r.ok) {
-                // Stale token — clear it so we don't keep retrying.
-                if (r.status === 401) {
-                    try { localStorage.removeItem(PRIVY_TOKEN_KEY); } catch {}
-                }
-                return null;
-            }
-            const j = await r.json();
-            if (!j || !j.authenticated || !j.user) return null;
-            return { email: j.user.email || '' };
-        } catch { return null; }
-    }
-
     async function checkCookieSession() {
         try {
             const r = await fetch('/api/auth/verify', { credentials: 'same-origin' });
@@ -74,7 +49,7 @@ const PRIVY_USER_KEY = 'privy:user';
         } catch { return null; }
     }
 
-    const user = (await checkPrivy()) || (await checkCookieSession());
+    const user = await checkCookieSession();
     if (!user) { window.location.href = '/'; return; }
 
     const pill = document.getElementById('userPill');
@@ -86,14 +61,10 @@ const PRIVY_USER_KEY = 'privy:user';
 })();
 
 document.getElementById('logoutBtn')?.addEventListener('click', async () => {
-    // Clear cookie session and Privy token in parallel — whichever the user has.
     try {
         await fetch('/api/auth/signout', { method: 'POST', credentials: 'same-origin' });
     } catch (_) {}
-    try {
-        localStorage.removeItem(PRIVY_TOKEN_KEY);
-        localStorage.removeItem(PRIVY_USER_KEY);
-    } catch (_) {}
+    try { localStorage.removeItem(GOOGLE_USER_KEY); } catch (_) {}
     window.location.href = '/';
 });
 
