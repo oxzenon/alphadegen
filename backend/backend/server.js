@@ -1430,10 +1430,37 @@ const RAPIDAPI_INTER_QUERY_MS = 1000;
 
 // twitter-api45 returns tweets under `data.timeline`. Field names are
 // mostly flat snake_case (tweet_id, text, created_at, screen_name, ...).
-// Some shapes nest user info under `author` or `user`; we try both.
+// User fields can live flat on the tweet, nested under `user`/`author`,
+// or under a `user_info` sibling — we try them all.
 function pickUser(t) {
-  return t.user || t.author || t;
+  if (!t || typeof t !== 'object') return {};
+  // Merge candidates so any single field found in any of them wins.
+  // Order matters: later sources only fill gaps from earlier ones.
+  const candidates = [
+    t.user_info,
+    t.author,
+    t.user,
+    t,
+  ].filter(c => c && typeof c === 'object');
+  const merged = {};
+  for (const c of candidates) {
+    for (const k of Object.keys(c)) {
+      if (merged[k] === undefined || merged[k] === null || merged[k] === '') {
+        merged[k] = c[k];
+      }
+    }
+  }
+  return merged;
 }
+
+// Normalize twitter-api45's avatar URL. The API often returns the 48x48
+// "_normal" variant; upscale to 400x400 so cards look sharp.
+function upscaleAvatar(url) {
+  if (!url || typeof url !== 'string') return '';
+  return url.replace(/_normal(\.(jpe?g|png|gif|webp))(\?|$)/i, '_400x400$1$3');
+}
+
+let _xScanShapeLogged = false;
 
 function normalizeRapidTweet(t) {
   if (!t || typeof t !== 'object') return null;
@@ -1446,11 +1473,29 @@ function normalizeRapidTweet(t) {
   const text = t.text || t.full_text || '';
   const hashtags = text.match(/#[A-Za-z0-9_]+/g) || [];
 
+  const rawAvatar =
+    u.profile_image_url_https ||
+    u.profile_image_url ||
+    u.profile_image ||
+    u.avatar ||
+    u.image ||
+    u.profile_pic ||
+    u.profile_picture ||
+    t.profile_image ||
+    t.avatar ||
+    '';
+
+  if (!_xScanShapeLogged && !rawAvatar) {
+    _xScanShapeLogged = true;
+    console.warn('[x-scan] no avatar found — top-level tweet keys:', Object.keys(t).join(','));
+    console.warn('[x-scan] merged user keys:', Object.keys(u).join(','));
+  }
+
   return {
     id,
     handle,
     displayName: u.name || u.display_name || handle,
-    avatar: u.profile_image_url_https || u.profile_image || u.avatar || '',
+    avatar: upscaleAvatar(rawAvatar),
     text,
     postedAt: t.created_at || null,
     url: `https://x.com/${handle}/status/${id}`,
@@ -1515,6 +1560,187 @@ async function rapidApiSearch(terms) {
   return out;
 }
 
+// ── X Job Scanner spam/intent filter ────────────────────────────────────────
+// Stage 1: cheap regex rejection of pump/signal spam
+// Stage 2: hiring-intent + role-keyword whitelist
+// Stage 3: Groq tiebreaker for ambiguous cases
+const SPAM_PHRASES = [
+  /futures? trader/i,
+  /high[\s-]?probability setup/i,
+  /entries?\s*\/\s*exits?/i,
+  /stop watching from the side/i,
+  /while you'?re sleeping/i,
+  /free signals?/i,
+];
+const HIRING_PHRASES = [
+  /\bhiring\b/i,
+  /we'?re looking for/i,
+  /open position/i,
+  /open role/i,
+  /join our team/i,
+  /looking for a\b/i,
+  /seeking a\b/i,
+  /dm if interested in working/i,
+];
+const ROLE_KEYWORDS = [
+  /\bdevelopers?\b/i,
+  /\bdevs?\b/i,
+  /\bdesigners?\b/i,
+  /\bartists?\b/i,
+  /\bmods?\b/i,
+  /\bmoderators?\b/i,
+  /community manager/i,
+  /\bmarketers?\b/i,
+  /\bgrowth\b/i,
+  /\bwriters?\b/i,
+  /\bambassadors?\b/i,
+  /\binterns?\b/i,
+  /\bfreelan[cs]e\w*\b/i,
+  /\bcontractors?\b/i,
+];
+const GENERIC_PUMP_TAGS = /#(memecoin|memecoins|pumpfun|crypto|bnb)\b/i;
+
+// In-memory cache of Groq classifications keyed by tweet id.
+// Survives only as long as the process; rebuilds on restart.
+const groqJobClassCache = new Map();
+const GROQ_CLASS_CACHE_MAX = 5000;
+
+function isStage1Spam(text) {
+  if (!text) return true;
+  const t = String(text);
+  let signals = 0;
+
+  const cashtags = t.match(/\$[A-Z]{2,6}\b/g) || [];
+  if (cashtags.length >= 2) signals++;
+
+  if (SPAM_PHRASES.some(re => re.test(t))) signals++;
+
+  if (/t\.co\//i.test(t) && /telegram/i.test(t)) signals++;
+
+  if (GENERIC_PUMP_TAGS.test(t)) {
+    const hasJobWord = HIRING_PHRASES.some(re => re.test(t))
+      || ROLE_KEYWORDS.some(re => re.test(t));
+    if (!hasJobWord) signals++;
+  }
+
+  return signals >= 2;
+}
+
+function passesStage2(text) {
+  if (!text) return false;
+  const hasHiringVerb = HIRING_PHRASES.some(re => re.test(text));
+  const hasRoleWord = ROLE_KEYWORDS.some(re => re.test(text));
+  return hasHiringVerb && hasRoleWord;
+}
+
+function isStage2Ambiguous(text) {
+  if (!text) return false;
+  return ROLE_KEYWORDS.some(re => re.test(text))
+    && !HIRING_PHRASES.some(re => re.test(text));
+}
+
+// Call Groq once asking for a strict JOB_POST / NOT_JOB_POST label.
+// Returns true if classified JOB_POST, false otherwise (including
+// any failure — fail closed so we don't surface spam during outages).
+async function groqClassifyJob(tweetId, text) {
+  if (groqJobClassCache.has(tweetId)) {
+    return groqJobClassCache.get(tweetId);
+  }
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey) return false;
+
+  const system = 'You classify tweets as either JOB_POST (a real hiring/freelance opportunity) or NOT_JOB_POST (pump/signal spam, shilling, unrelated). Respond with only one of those two strings, nothing else.';
+  const user = String(text).slice(0, 1200);
+
+  let result = false;
+  for (const model of GROQ_MODELS) {
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: system },
+            { role: 'user', content: user },
+          ],
+          temperature: 0,
+          max_tokens: 8,
+        }),
+        timeout: 15000,
+      });
+      if (!r.ok) { continue; }
+      const data = await r.json();
+      const out = (data?.choices?.[0]?.message?.content || '')
+        .replace(/<think>[\s\S]*?<\/think>/i, '')
+        .trim()
+        .toUpperCase();
+      if (out.startsWith('JOB_POST')) { result = true; break; }
+      if (out.startsWith('NOT_JOB_POST')) { result = false; break; }
+    } catch (err) {
+      // try next model
+    }
+  }
+
+  if (groqJobClassCache.size >= GROQ_CLASS_CACHE_MAX) {
+    // drop oldest ~1k entries
+    const keys = Array.from(groqJobClassCache.keys()).slice(0, 1000);
+    for (const k of keys) groqJobClassCache.delete(k);
+  }
+  groqJobClassCache.set(tweetId, result);
+  return result;
+}
+
+async function filterJobPosts(items) {
+  let spamRejected = 0;
+  let stage2Rejected = 0;
+  let groqAsked = 0;
+  let groqKept = 0;
+
+  const stage1Survivors = [];
+  for (const it of items) {
+    if (isStage1Spam(it.text)) { spamRejected++; continue; }
+    stage1Survivors.push(it);
+  }
+
+  const kept = [];
+  const ambiguous = [];
+  for (const it of stage1Survivors) {
+    if (passesStage2(it.text)) {
+      kept.push(it);
+    } else if (isStage2Ambiguous(it.text)) {
+      ambiguous.push(it);
+    } else {
+      stage2Rejected++;
+    }
+  }
+
+  // Stage 3 in parallel — Groq calls are independent and idempotent
+  if (ambiguous.length) {
+    groqAsked = ambiguous.length;
+    const verdicts = await Promise.all(
+      ambiguous.map(it => groqClassifyJob(it.id, it.text).catch(() => false))
+    );
+    for (let i = 0; i < ambiguous.length; i++) {
+      if (verdicts[i]) {
+        kept.push(ambiguous[i]);
+        groqKept++;
+      } else {
+        stage2Rejected++;
+      }
+    }
+  }
+
+  console.log(
+    `[x-scan] filter: fetched=${items.length} `
+    + `spamRejected=${spamRejected} `
+    + `stage2Rejected=${stage2Rejected} `
+    + `groqClassified=${groqAsked} (kept=${groqKept}) `
+    + `final=${kept.length}`
+  );
+  return kept;
+}
+
 app.get('/api/x-scan', requireAuth, async (req, res) => {
   if (!process.env.RAPIDAPI_KEY) {
     return res.status(503).json({
@@ -1542,8 +1768,9 @@ app.get('/api/x-scan', requireAuth, async (req, res) => {
   try {
     const items = await rapidApiSearch(requestedTags);
     console.log(`[x-scan] got ${items.length} unique items`);
-    cacheSet(xScanCache, cacheKey, { items, fetchedAt }, X_SCAN_TTL_MS);
-    return res.json({ ok: true, items, cached: false, fetchedAt });
+    const filtered = await filterJobPosts(items);
+    cacheSet(xScanCache, cacheKey, { items: filtered, fetchedAt }, X_SCAN_TTL_MS);
+    return res.json({ ok: true, items: filtered, cached: false, fetchedAt });
   } catch (err) {
     console.warn('[x-scan] fatal error:', err.message);
     return res.status(502).json({ ok: false, error: err.message || 'x-scan error' });
