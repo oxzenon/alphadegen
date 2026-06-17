@@ -9,7 +9,7 @@ require('dotenv').config();
 const fetch = require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
-const { sendResetCode } = require('./mailer');
+const { sendResetCode, verifyTransport: verifyMailer } = require('./mailer');
 const { requireGoogleAuth, verifyGoogleToken } = require('./middleware/googleAuth');
 const pool = require('./db');
 
@@ -3293,6 +3293,10 @@ app.get('/api/config', (req, res) => {
 if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`Backend server listening on port ${PORT}`);
+    // Fire-and-forget — never block server startup waiting on the OAuth
+    // handshake. Failure here is logged but doesn't crash; sends fail
+    // individually instead.
+    verifyMailer().catch(() => {});
   });
 }
 
