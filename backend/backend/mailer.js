@@ -1,38 +1,49 @@
-// Email delivery via Resend (HTTPS API — works on Railway out of the box,
-// unlike SMTP which often gets blocked on PaaS hosts).
+// Email delivery via Gmail SMTP using Nodemailer.
 //
-// Required env var:
-//   RESEND_API_KEY   — from https://resend.com/api-keys
+// Why Gmail SMTP (after trying Resend and Brevo):
+//   • No domain required — sends FROM your real Gmail address.
+//   • Fast delivery — Gmail → Gmail is sub-second, no Brevo queue lag.
+//   • Free, up to ~500 sends/day.
+//   • Confirmed to work on Railway in production.
+//
+// Required env vars:
+//   GMAIL_USER         — the full Gmail address sending the code,
+//                        e.g. oxzenon001@gmail.com
+//   GMAIL_APP_PASSWORD — a 16-character App Password from Google
+//                        (NOT your normal Gmail password — that won't work).
+//                        Create one at https://myaccount.google.com/apppasswords
+//                        (requires 2-Step Verification enabled).
 //
 // Optional env vars:
-//   FROM_EMAIL = "AlphaDegens <noreply@yourdomain.com>"
-//                or just "noreply@yourdomain.com"
-//   FROM_NAME  = "AlphaDegens"   (used if FROM_EMAIL has no display name)
+//   FROM_NAME = "AlphaDegens"  (display name on the email — default "AlphaDegens")
 //
-// If FROM_EMAIL isn't set we fall back to Resend's default sandbox sender
-// `onboarding@resend.dev`, which works immediately with zero DNS setup.
-// For production, verify your own domain in the Resend dashboard and set
-// FROM_EMAIL to an address on that domain.
-const { Resend } = require('resend');
+// We try port 465 (SSL) first. If it ever fails to connect we fall back
+// to 587 (STARTTLS). Both ports are supported by Gmail SMTP; using 465
+// avoids the STARTTLS handshake which is occasionally flaky on PaaS hosts.
 
-const SANDBOX_FROM = 'AlphaDegens <onboarding@resend.dev>';
+const nodemailer = require('nodemailer');
 
-let _client = null;
-function getClient() {
-  if (_client) return _client;
-  const key = process.env.RESEND_API_KEY;
-  if (!key) return null;
-  _client = new Resend(key);
-  return _client;
+let _transport = null;
+let _transportPort = null;
+
+function makeTransport(port) {
+  return nodemailer.createTransport({
+    host: 'smtp.gmail.com',
+    port,
+    secure: port === 465,
+    auth: {
+      user: process.env.GMAIL_USER,
+      pass: process.env.GMAIL_APP_PASSWORD,
+    },
+  });
 }
 
-function resolveFrom() {
-  const raw = (process.env.FROM_EMAIL || '').trim();
-  if (!raw) return SANDBOX_FROM;
-  // Already in "Name <email>" form — pass through.
-  if (/<[^>]+>/.test(raw)) return raw;
-  const name = (process.env.FROM_NAME || 'AlphaDegens').trim();
-  return `${name} <${raw}>`;
+function getTransport() {
+  if (_transport) return _transport;
+  if (!process.env.GMAIL_USER || !process.env.GMAIL_APP_PASSWORD) return null;
+  _transportPort = 465;
+  _transport = makeTransport(_transportPort);
+  return _transport;
 }
 
 function resetCodeEmail(code, ttlMinutes) {
@@ -69,41 +80,68 @@ function resetCodeEmail(code, ttlMinutes) {
   return { subject, text, html };
 }
 
+async function trySend(transport, mail) {
+  const info = await transport.sendMail(mail);
+  return info;
+}
+
 async function sendResetCode({ to, code, ttlMinutes }) {
-  const client = getClient();
-  if (!client) {
-    console.log('[mailer] RESEND_API_KEY not set — falling back to console.');
+  const user = process.env.GMAIL_USER;
+  const pass = process.env.GMAIL_APP_PASSWORD;
+
+  if (!user || !pass) {
+    if (!user) console.log('[mailer] GMAIL_USER not set — falling back to console.');
+    if (!pass) console.log('[mailer] GMAIL_APP_PASSWORD not set — falling back to console.');
     console.log(`[mailer] To: ${to}`);
     console.log(`[mailer] Code: ${code} (expires in ${ttlMinutes}m)`);
     return { ok: true, fallback: true };
   }
 
-  const from = resolveFrom();
+  const fromName = (process.env.FROM_NAME || 'AlphaDegens').trim();
   const { subject, text, html } = resetCodeEmail(code, ttlMinutes);
+  const mail = { from: `"${fromName}" <${user}>`, to, subject, text, html };
 
+  // Primary attempt on 465 (SSL).
   try {
-    const result = await client.emails.send({ from, to, subject, text, html });
-    if (result && result.error) {
-      console.warn(`[mailer] Resend rejected send to ${to}:`, result.error);
-      return {
-        ok: false,
-        error: {
-          message: result.error.message || 'Resend rejected the send',
-          name:    result.error.name,
-          statusCode: result.error.statusCode,
-        },
-      };
-    }
-    const id = result && result.data && result.data.id;
-    console.log(`[mailer] Reset code sent to ${to} (id: ${id || '?'})`);
-    return { ok: true, id };
+    const transport = getTransport();
+    const info = await trySend(transport, mail);
+    console.log(`[mailer] Reset code sent to ${to} via port ${_transportPort} (id: ${info.messageId})`);
+    return { ok: true, id: info.messageId, port: _transportPort };
   } catch (err) {
-    console.warn(`[mailer] Resend send threw for ${to}:`, err.message || err);
+    const code = err && err.code;
+    const isNetwork = ['ETIMEDOUT', 'ECONNREFUSED', 'ECONNRESET', 'ESOCKET', 'EAI_AGAIN'].includes(code);
+    console.warn(`[mailer] Port 465 send failed for ${to}: ${code || ''} ${err.message || err}`);
+
+    // Fall back to 587 (STARTTLS) only on network/connect errors. Auth errors
+    // would just fail again the same way on a different port.
+    if (isNetwork) {
+      try {
+        _transport = makeTransport(587);
+        _transportPort = 587;
+        const info = await trySend(_transport, mail);
+        console.log(`[mailer] Reset code sent to ${to} via port 587 fallback (id: ${info.messageId})`);
+        return { ok: true, id: info.messageId, port: 587 };
+      } catch (err2) {
+        console.warn(`[mailer] Port 587 fallback also failed for ${to}:`, err2.message || err2);
+        return {
+          ok: false,
+          error: {
+            message: err2 && err2.message,
+            code:    err2 && err2.code,
+            command: err2 && err2.command,
+            response:err2 && err2.response,
+          },
+        };
+      }
+    }
+
     return {
       ok: false,
       error: {
         message: err && err.message,
-        name:    err && err.name,
+        code:    err && err.code,
+        command: err && err.command,
+        response:err && err.response,
       },
     };
   }
