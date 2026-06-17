@@ -1,19 +1,38 @@
-// Email delivery via Gmail SMTP using nodemailer.
-// Requires GMAIL_USER and GMAIL_APP_PASSWORD in .env (App Password from Google account
-// with 2FA enabled). Falls back to console-logging if credentials are missing.
-const nodemailer = require('nodemailer');
+// Email delivery via Resend (HTTPS API — works on Railway out of the box,
+// unlike SMTP which often gets blocked on PaaS hosts).
+//
+// Required env var:
+//   RESEND_API_KEY   — from https://resend.com/api-keys
+//
+// Optional env vars:
+//   FROM_EMAIL = "AlphaDegens <noreply@yourdomain.com>"
+//                or just "noreply@yourdomain.com"
+//   FROM_NAME  = "AlphaDegens"   (used if FROM_EMAIL has no display name)
+//
+// If FROM_EMAIL isn't set we fall back to Resend's default sandbox sender
+// `onboarding@resend.dev`, which works immediately with zero DNS setup.
+// For production, verify your own domain in the Resend dashboard and set
+// FROM_EMAIL to an address on that domain.
+const { Resend } = require('resend');
 
-let _transport = null;
-function getTransport() {
-  if (_transport) return _transport;
-  const user = process.env.GMAIL_USER;
-  const pass = process.env.GMAIL_APP_PASSWORD;
-  if (!user || !pass) return null;
-  _transport = nodemailer.createTransport({
-    service: 'gmail',
-    auth: { user, pass },
-  });
-  return _transport;
+const SANDBOX_FROM = 'AlphaDegens <onboarding@resend.dev>';
+
+let _client = null;
+function getClient() {
+  if (_client) return _client;
+  const key = process.env.RESEND_API_KEY;
+  if (!key) return null;
+  _client = new Resend(key);
+  return _client;
+}
+
+function resolveFrom() {
+  const raw = (process.env.FROM_EMAIL || '').trim();
+  if (!raw) return SANDBOX_FROM;
+  // Already in "Name <email>" form — pass through.
+  if (/<[^>]+>/.test(raw)) return raw;
+  const name = (process.env.FROM_NAME || 'AlphaDegens').trim();
+  return `${name} <${raw}>`;
 }
 
 function resetCodeEmail(code, ttlMinutes) {
@@ -50,50 +69,41 @@ function resetCodeEmail(code, ttlMinutes) {
   return { subject, text, html };
 }
 
-function parseSender(defaultEmail) {
-  // FROM_EMAIL supports "Name <email@host>" or just "email@host".
-  // Falls back to the Gmail account address if FROM_EMAIL is unset.
-  const raw = (process.env.FROM_EMAIL || '').trim();
-  const match = raw.match(/^\s*(.+?)\s*<([^>]+)>\s*$/);
-  if (match) return { name: match[1], email: match[2] };
-  if (raw) return { name: process.env.FROM_NAME || 'AlphaDegens', email: raw };
-  if (defaultEmail) return { name: process.env.FROM_NAME || 'AlphaDegens', email: defaultEmail };
-  return null;
-}
-
 async function sendResetCode({ to, code, ttlMinutes }) {
-  const transport = getTransport();
-  const user = process.env.GMAIL_USER;
-  const sender = parseSender(user);
-  const { subject, text, html } = resetCodeEmail(code, ttlMinutes);
-
-  if (!transport || !sender) {
-    if (!transport) console.log('[mailer] GMAIL_USER / GMAIL_APP_PASSWORD not set — falling back to console.');
-    if (!sender) console.log('[mailer] No sender resolvable — falling back to console.');
+  const client = getClient();
+  if (!client) {
+    console.log('[mailer] RESEND_API_KEY not set — falling back to console.');
     console.log(`[mailer] To: ${to}`);
     console.log(`[mailer] Code: ${code} (expires in ${ttlMinutes}m)`);
     return { ok: true, fallback: true };
   }
 
+  const from = resolveFrom();
+  const { subject, text, html } = resetCodeEmail(code, ttlMinutes);
+
   try {
-    const info = await transport.sendMail({
-      from: `"${sender.name}" <${sender.email}>`,
-      to,
-      subject,
-      text,
-      html,
-    });
-    console.log(`[mailer] Reset code sent to ${to} (id: ${info.messageId})`);
-    return { ok: true, id: info.messageId };
+    const result = await client.emails.send({ from, to, subject, text, html });
+    if (result && result.error) {
+      console.warn(`[mailer] Resend rejected send to ${to}:`, result.error);
+      return {
+        ok: false,
+        error: {
+          message: result.error.message || 'Resend rejected the send',
+          name:    result.error.name,
+          statusCode: result.error.statusCode,
+        },
+      };
+    }
+    const id = result && result.data && result.data.id;
+    console.log(`[mailer] Reset code sent to ${to} (id: ${id || '?'})`);
+    return { ok: true, id };
   } catch (err) {
-    console.warn(`[mailer] Gmail SMTP send failed for ${to}:`, err.message || err);
+    console.warn(`[mailer] Resend send threw for ${to}:`, err.message || err);
     return {
       ok: false,
       error: {
         message: err && err.message,
-        code:    err && err.code,
-        command: err && err.command,
-        response:err && err.response,
+        name:    err && err.name,
       },
     };
   }
