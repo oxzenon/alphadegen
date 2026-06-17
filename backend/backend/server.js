@@ -2884,6 +2884,47 @@ app.post('/api/auth/reset', async (req, res) => {
   }
 });
 
+// ── Mailer diagnostics (temporary — remove once forgot-password works) ──────
+// Returns the actual transport state and any send error in the HTTP response
+// so we can debug without grepping Railway logs. Admin-gated.
+app.get('/api/mailer/diag', requireAuth, async (req, res) => {
+  if (!isAdmin(req.user)) return res.status(403).json({ error: 'admin_only' });
+
+  const to = (req.query.to || req.user.email || '').toString().trim();
+  if (!to) return res.status(400).json({ error: 'missing_to_query_param' });
+
+  const env = {
+    GMAIL_USER:         process.env.GMAIL_USER ? `set (${process.env.GMAIL_USER})` : 'UNSET',
+    GMAIL_APP_PASSWORD: process.env.GMAIL_APP_PASSWORD
+      ? `set (length ${process.env.GMAIL_APP_PASSWORD.length}, has-spaces: ${/\s/.test(process.env.GMAIL_APP_PASSWORD)})`
+      : 'UNSET',
+    FROM_EMAIL:         process.env.FROM_EMAIL || '(unset — will fall back to GMAIL_USER)',
+    FROM_NAME:          process.env.FROM_NAME  || '(unset — default "AlphaDegens")',
+  };
+
+  let sendResult = null;
+  let threw = null;
+  try {
+    sendResult = await sendResetCode({ to, code: '000000', ttlMinutes: 10 });
+  } catch (err) {
+    threw = {
+      message: err && err.message,
+      code:    err && err.code,
+      command: err && err.command,
+      response:err && err.response,
+      stack:   err && err.stack && err.stack.split('\n').slice(0, 4),
+    };
+  }
+
+  res.json({
+    to,
+    env,
+    sendResult,
+    threw,
+    note: 'If sendResult.fallback=true, env vars are missing (or not loaded). If threw is non-null, SMTP itself failed — read the message/code.',
+  });
+});
+
 // ── Credits / Subscription / Settings ───────────────────────────────────────
 
 function totalCredits(user) {

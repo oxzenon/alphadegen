@@ -87,7 +87,15 @@ async function sendResetCode({ to, code, ttlMinutes }) {
     return { ok: true, id: info.messageId };
   } catch (err) {
     console.warn(`[mailer] Gmail SMTP send failed for ${to}:`, err.message || err);
-    return { ok: false, error: err };
+    return {
+      ok: false,
+      error: {
+        message: err && err.message,
+        code:    err && err.code,
+        command: err && err.command,
+        response:err && err.response,
+      },
+    };
   }
 }
 
