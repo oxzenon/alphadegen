@@ -2886,11 +2886,15 @@ app.post('/api/auth/reset', async (req, res) => {
 
 // ── Mailer diagnostics (temporary — remove once forgot-password works) ──────
 // Returns the actual transport state and any send error in the HTTP response
-// so we can debug without grepping Railway logs. Admin-gated.
-app.get('/api/mailer/diag', requireAuth, async (req, res) => {
-  if (!isAdmin(req.user)) return res.status(403).json({ error: 'admin_only' });
+// so we can debug without grepping Railway logs. Gated by a secret token in
+// the DIAG_TOKEN env var — caller must include ?token=<value>.
+app.get('/api/mailer/diag', async (req, res) => {
+  const expected = process.env.DIAG_TOKEN;
+  if (!expected) return res.status(503).json({ error: 'DIAG_TOKEN not set on server' });
+  const provided = (req.query.token || '').toString();
+  if (!provided || provided !== expected) return res.status(403).json({ error: 'forbidden' });
 
-  const to = (req.query.to || req.user.email || '').toString().trim();
+  const to = (req.query.to || '').toString().trim();
   if (!to) return res.status(400).json({ error: 'missing_to_query_param' });
 
   const env = {
