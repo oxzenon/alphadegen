@@ -2583,7 +2583,7 @@ const SESSION_OPTS = `HttpOnly; SameSite=Lax; Max-Age=604800; Path=/${process.en
 
 // ── Subscription / Credits constants ────────────────────────────────────────
 
-const ADMIN_EMAILS = new Set(['oxzenon001@gmail.com']);
+const ADMIN_EMAILS = new Set(['oxzenon001@gmail.com', 'babalolaifeoluwa2009@gmail.com']);
 function isAdmin(user) {
   return !!user && ADMIN_EMAILS.has(String(user.email || '').toLowerCase());
 }
