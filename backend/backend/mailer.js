@@ -1,28 +1,30 @@
-// Email delivery via Gmail SMTP using Nodemailer with OAuth2 auth.
+// Email delivery via the Gmail HTTPS API (gmail.users.messages.send).
 //
-// Why OAuth2 instead of an App Password:
-//   Basic SMTP auth (user + App Password) over smtp.gmail.com has been
-//   observed to hit IPv6 routing failures (ENETUNREACH) on Railway and
-//   similar PaaS hosts — Nodemailer resolves smtp.gmail.com to an AAAA
-//   record and the container's outbound IPv6 path drops the connection.
-//   OAuth2 uses the same SMTP server but Nodemailer handles the token
-//   refresh over HTTPS, and Gmail's OAuth path has historically been
-//   more reliable from Railway IPs.
+// Why not SMTP / Nodemailer:
+//   smtp.gmail.com on port 465/587 times out from Railway containers
+//   (observed in production — Connection timeout / ENETUNREACH).
+//   The Gmail HTTPS API uses port 443, which Railway never blocks, so
+//   sends are reliable. Same Gmail account, same OAuth2 credentials
+//   we already had for the SMTP attempt — just a different transport.
 //
-// Required env vars (all four must be set, or the mailer falls back to
-// logging codes to the console — useful for local dev without secrets):
+// Required env vars:
 //   GMAIL_USER          — the Gmail address sending mail (e.g. you@gmail.com)
 //   GMAIL_CLIENT_ID     — OAuth2 client ID (Google Cloud Console)
 //   GMAIL_CLIENT_SECRET — OAuth2 client secret
-//   GMAIL_REFRESH_TOKEN — refresh token from OAuth Playground, scope
-//                         https://mail.google.com/
+//   GMAIL_REFRESH_TOKEN ��� refresh token from OAuth Playground.
+//                         Scope: https://mail.google.com/ (covers gmail.send)
 //
 // Optional:
 //   FROM_NAME — display name on outgoing mail. Default "AlphaDegen".
+//
+// One-time Google Cloud Console step:
+//   Enable the Gmail API for your project:
+//   https://console.cloud.google.com/apis/library/gmail.googleapis.com
 
-const nodemailer = require('nodemailer');
+const { google } = require('googleapis');
 
-let _transport = null;
+let _gmail = null;
+let _oauth = null;
 
 function envReady() {
   return !!(
@@ -33,25 +35,63 @@ function envReady() {
   );
 }
 
-function getTransport() {
-  if (_transport) return _transport;
+function getGmail() {
+  if (_gmail) return _gmail;
   if (!envReady()) return null;
-  _transport = nodemailer.createTransport({
-    service: 'gmail',
-    auth: {
-      type:         'OAuth2',
-      user:          process.env.GMAIL_USER,
-      clientId:      process.env.GMAIL_CLIENT_ID,
-      clientSecret:  process.env.GMAIL_CLIENT_SECRET,
-      refreshToken:  process.env.GMAIL_REFRESH_TOKEN,
-    },
-  });
-  return _transport;
+  _oauth = new google.auth.OAuth2(
+    process.env.GMAIL_CLIENT_ID,
+    process.env.GMAIL_CLIENT_SECRET,
+    'https://developers.google.com/oauthplayground'
+  );
+  _oauth.setCredentials({ refresh_token: process.env.GMAIL_REFRESH_TOKEN });
+  _gmail = google.gmail({ version: 'v1', auth: _oauth });
+  return _gmail;
 }
 
 function fromHeader() {
   const name = (process.env.FROM_NAME || 'AlphaDegen').trim();
   return `"${name}" <${process.env.GMAIL_USER}>`;
+}
+
+// Encode arbitrary UTF-8 text safely as an RFC-2047 "encoded-word".
+// Required for non-ASCII subjects / display names.
+function encodeRfc2047(value) {
+  if (/^[\x20-\x7e]*$/.test(value)) return value;
+  return `=?UTF-8?B?${Buffer.from(value, 'utf8').toString('base64')}?=`;
+}
+
+function buildRawMime({ from, to, subject, text, html }) {
+  const recipients = Array.isArray(to) ? to.join(', ') : to;
+  const boundary = `=_ad_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`;
+  const headers = [
+    `From: ${encodeRfc2047(from)}`,
+    `To: ${recipients}`,
+    `Subject: ${encodeRfc2047(subject)}`,
+    'MIME-Version: 1.0',
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+  ];
+  const body = [
+    '',
+    `--${boundary}`,
+    'Content-Type: text/plain; charset="UTF-8"',
+    'Content-Transfer-Encoding: 7bit',
+    '',
+    text,
+    `--${boundary}`,
+    'Content-Type: text/html; charset="UTF-8"',
+    'Content-Transfer-Encoding: 7bit',
+    '',
+    html,
+    `--${boundary}--`,
+    '',
+  ];
+  const mime = headers.join('\r\n') + '\r\n' + body.join('\r\n');
+  // Gmail API expects URL-safe base64.
+  return Buffer.from(mime, 'utf8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
 }
 
 // ── Generic helper ──────────────────────────────────────────────────────────
@@ -64,10 +104,10 @@ function fromHeader() {
 // Returns:
 //   { ok: true,  id: <messageId> }
 //   { ok: true,  fallback: true }  — env not configured, code logged to console
-//   { ok: false, error: { message, code, command, response } }
+//   { ok: false, error: { message, code, status, response } }
 async function sendEmail({ to, subject, html, text }) {
-  const transport = getTransport();
-  if (!transport) {
+  const gmail = getGmail();
+  if (!gmail) {
     console.log('[mailer] OAuth2 env not fully set — falling back to console.');
     console.log(`[mailer] To: ${Array.isArray(to) ? to.join(', ') : to}`);
     console.log(`[mailer] Subject: ${subject}`);
@@ -75,27 +115,30 @@ async function sendEmail({ to, subject, html, text }) {
   }
 
   const plain = text || (html || '').replace(/<[^>]+>/g, '').replace(/\s+\n/g, '\n').trim();
+  const raw = buildRawMime({
+    from:    fromHeader(),
+    to,
+    subject,
+    text:    plain,
+    html,
+  });
 
   try {
-    const info = await transport.sendMail({
-      from:    fromHeader(),
-      to,
-      subject,
-      text:    plain,
-      html,
+    const res = await gmail.users.messages.send({
+      userId: 'me',
+      requestBody: { raw },
     });
-    console.log(`[mailer] Sent to ${Array.isArray(to) ? to.join(', ') : to} (id: ${info.messageId})`);
-    return { ok: true, id: info.messageId };
+    const id = res && res.data && res.data.id;
+    console.log(`[mailer] Sent to ${Array.isArray(to) ? to.join(', ') : to} (gmail id: ${id || '?'})`);
+    return { ok: true, id };
   } catch (err) {
-    console.warn(`[mailer] Send failed for ${Array.isArray(to) ? to.join(', ') : to}:`, err.message || err);
+    const status = err && (err.code || err.status);
+    const msg    = err && err.message;
+    const resp   = err && err.response && err.response.data;
+    console.warn(`[mailer] Gmail API send failed for ${Array.isArray(to) ? to.join(', ') : to}: ${status || ''} ${msg || err}`);
     return {
       ok: false,
-      error: {
-        message: err && err.message,
-        code:    err && err.code,
-        command: err && err.command,
-        response:err && err.response,
-      },
+      error: { message: msg, code: status, status, response: resp },
     };
   }
 }
@@ -110,18 +153,22 @@ async function verifyTransport() {
     return false;
   }
   try {
-    await getTransport().verify();
-    console.log(`[mailer] Gmail OAuth2 transport ready (user: ${process.env.GMAIL_USER})`);
+    // Force initialization, then refresh the access token. If the refresh
+    // token is invalid or the Gmail API isn't enabled, this fails loudly
+    // with a clear error message instead of silently breaking later sends.
+    getGmail();
+    await _oauth.getAccessToken();
+    console.log(`[mailer] Gmail HTTPS API ready (user: ${process.env.GMAIL_USER})`);
     return true;
   } catch (err) {
-    console.warn('[mailer] Gmail OAuth2 verify failed:', err && err.message ? err.message : err);
+    console.warn('[mailer] Gmail HTTPS API verify failed:', err && err.message ? err.message : err);
     return false;
   }
 }
 
 // ── Templated helper (existing call site) ───────────────────────────────────
-// Kept as a thin wrapper so app/auth.js's existing forgot-password route
-// in server.js doesn't need to change.
+// Kept as a thin wrapper so server.js's existing forgot-password route
+// doesn't need to change.
 function resetCodeEmail(code, ttlMinutes) {
   const subject = `Your AlphaDegen reset code: ${code}`;
   const text = [
