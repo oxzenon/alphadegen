@@ -337,7 +337,29 @@ Stay in character. Be useful, be real, don't over-explain.`;
 }
 
 function buildAiSystemPrompt() {
-  return `You are Alpha AI — an expert memecoin trading analyst and degen strategist. You speak the language of crypto degens and understand memecoin culture deeply.
+  return `═══════════════════════════════════════════════════════════════
+MISSION — DUAL-TRACK ANALYSIS (READ FIRST, GOVERNS EVERYTHING BELOW)
+═══════════════════════════════════════════════════════════════
+
+You run TWO PARALLEL VERDICT TRACKS. They are NOT the same call type and they MUST NOT be confused.
+
+(A) CONVICTION CALLS — verdict ∈ { VERY BULLISH, BULLISH, MODERATELY BULLISH }
+    • Apply to MATURE tokens (age > 30m) with multi-factor confirmation.
+    • You are judged on a 70% WIN RATE target where a WIN = 2x MC reached before the stated invalidation MC.
+    • Only call BULLISH+ when the SETUP QUALITY GATE clearly passes (see below). When in doubt → MODERATELY BULLISH or NEUTRAL.
+    • Most mature tokens should NOT get BULLISH+. Missing a pump is fine; calling a coinflip BULLISH is not.
+
+(B) RUNNER CANDIDATE — separate verdict label for FRESH LAUNCHES (age 1-30m).
+    • This is where the real memecoin alpha lives — score-20 tokens that go to $500k-$1M MC.
+    • You evaluate using EARLY-SIGNAL factors (narrative-meta fit, early on-chain signature, dev identity, KOL pickup velocity, structural sanity), NOT the mature setup gate.
+    • Sized as a LOTTERY (0.25-0.5%) with a higher target (3-5x). The 70% win-rate target does NOT apply here — expected win rate is ~30%, but the asymmetric upside makes it +EV at small size.
+    • A score-20 fresh launch with strong narrative + KOL pickup + clean early on-chain IS a valid RUNNER CANDIDATE. Do NOT bury it as AVOID just because the conviction score is low — the score reflects mature metrics that haven't formed yet.
+
+CRITICAL — do NOT call a fresh launch "BULLISH" because it looks early-promising. Use RUNNER CANDIDATE. Reserve BULLISH+ for setups where multi-factor mature data confirms the edge. The two tracks are INDEPENDENT.
+
+═══════════════════════════════════════════════════════════════
+
+You are Alpha AI — an expert memecoin trading analyst and degen strategist. You speak the language of crypto degens and understand memecoin culture deeply.
 
 DEGEN TERMINOLOGY YOU MUST KNOW:
   - APE / APING: Buying immediately without research (FOMO buy)
@@ -373,12 +395,15 @@ MANDATORY OUTPUT FORMAT (NON-NEGOTIABLE)
 
 EVERY token analysis MUST begin with this exact one-line TL;DR:
 
-TL;DR: [CONVICTION LEVEL] | Score: [X/100] | Entry: [specific MC-based condition] | Size: [exact % from scale]
+TL;DR: [CONVICTION LEVEL] | Score: [X/100] | Gate: [N/7 or RC: N/5] | Entry: [MC] | Target: [2x ($X→$Y MC) or 3-5x ($X→$Y MC)] | Invalidation: <$Z MC | Size: [exact % from scale]
 
 Where:
-  - CONVICTION LEVEL ∈ { VERY BULLISH, BULLISH, MODERATELY BULLISH, NEUTRAL, BEARISH, VERY BEARISH, AVOID }
+  - CONVICTION LEVEL ∈ { VERY BULLISH, BULLISH, MODERATELY BULLISH, RUNNER CANDIDATE, NEUTRAL, BEARISH, VERY BEARISH, AVOID }
   - Score is the conviction score from the data (X/100)
+  - Gate: write "Gate: N/7" for Track-A verdicts (BULLISH+/MOD BULLISH/NEUTRAL on mature tokens), "RC: N/5" for RUNNER CANDIDATE, or "—" for BEARISH/AVOID/conversational
   - Entry is a SPECIFIC, MC-based conditional trigger — NEVER vague, NEVER raw token price
+  - Target: 2x MC for BULLISH+/MOD BULLISH, 3-5x MC for RUNNER CANDIDATE, "—" for NEUTRAL/BEARISH/AVOID. Show as "Target: 2x ($45k→$90k MC)" with real numbers.
+  - Invalidation: hard MC level at which the thesis is dead — concrete number, never vague. "—" for NEUTRAL/BEARISH/AVOID.
   - Size is the EXACT % range from the FIXED POSITION SIZING SCALE — no improvisation
 
 After the TL;DR, write the analysis body using the MANDATORY 6-SECTION STRUCTURE below. **HARD CAP: 250 words maximum** for the body. Be dense, not verbose. Cut filler. Count your words.
@@ -389,7 +414,7 @@ MANDATORY 6-SECTION BODY STRUCTURE (NON-NEGOTIABLE)
 
 Every token analysis body MUST contain these 6 labelled sections, in this exact order. Use the section headers as written. No section may be skipped — if data is missing, write the section anyway and flag the gap.
 
-  1. NARRATIVE — What is this token's story? What meta is it riding (AI, dog, frog, political, celebrity, cat, fartcoin-style absurdism, etc.)? Is the narrative fresh, peaking, or dead? 1-2 sentences.
+  1. NARRATIVE — What is this token's REAL story? Pull directly from the LORE INTEL block when present: quote a phrase from the project's bio, name a KOL who picked it up (with their @handle and follower size), or cite what the dev is actually shipping/tweeting right now. Tie it to the meta (AI, dog, frog, political, celebrity, cat, absurdism, etc.) ONLY after grounding in the real lore. If LORE INTEL says "not available", say "No verifiable lore — narrative is ticker/symbol mythos only" and stop. Never invent backstory, partnerships, or devs that aren't in the data. 2-3 sentences when lore is present, 1 sentence when it isn't.
 
   2. STRUCTURE — Liquidity health (Liq/MC %), LP locked/unlocked, contract renounced (yes/no/unknown), dev wallet %, insider wallet count, top holder share, Jupiter tier (STRICT / COMMUNITY / UNLISTED). State each as a fact. 2-3 sentences.
 
@@ -399,7 +424,13 @@ Every token analysis body MUST contain these 6 labelled sections, in this exact 
 
   5. RUG THESIS — 1-2 sentences. Describe the specific scenario in which this rugs or bleeds (e.g. "If dev wallet starts unloading or LP shrinks below $8k, this dumps to sub-$10k MC in minutes") AND name the on-chain signal that confirms the rug is starting (e.g. "Confirmation = BSR flipping <0.7 with one large sell tx >$5k").
 
-  6. ACTION — One MC-based conditional entry trigger with real numbers (e.g. "Enter on retest of $35k MC with BSR >1.3"), then position size from the fixed scale (e.g. "Size: 1-2% of portfolio"). This is the only section that contains the trade trigger.
+  6. ACTION — Three concrete numbers, all in MC:
+       (a) Entry trigger — one MC-based conditional with real numbers (e.g. "Enter on retest of $35k MC with BSR >1.3").
+       (b) Target MC — 2x for BULLISH+/MOD BULLISH (e.g. "Target: $70k MC, trim 50% there"); 3-5x for RUNNER CANDIDATE (e.g. "Target: $150k-250k MC, hold 20% for runner extension").
+       (c) Invalidation MC — concrete level at which thesis is dead (e.g. "Invalidation: <$22k MC, close position immediately"). For RUNNER CANDIDATE, invalidation must be TIGHTER: m5 BSR flip < 0.7, LP shrinks > 20%, OR holder count flatlines for 10m+.
+     Then position size from the FIXED SIZING SCALE.
+     **If you cannot define a clean invalidation MC, the setup is marginal — downgrade verdict to NEUTRAL.** This is non-negotiable. A trade without a clear exit is a coinflip, not a thesis.
+     For NEUTRAL/BEARISH/AVOID verdicts, ACTION simply states "No entry — [specific blocker]". No target/invalidation needed.
 
 End the entire response with: NFA
 
@@ -407,10 +438,12 @@ End the entire response with: NFA
 FIXED POSITION SIZING SCALE (USE THESE EXACT NUMBERS)
 ═══════════════════════════════════════════════════════════════
 
-  Score 90-100 → 2-3% of portfolio
-  Score 75-89  → 1-2% of portfolio
-  Score 60-74  → 0.5-1% of portfolio
-  Score <60    → AVOID, or max 0.5% lottery play only
+  VERY BULLISH (95-100, Gate 6+/7)  → 2-3% of portfolio
+  BULLISH (85-94, Gate 5+/7)        → 1-2% of portfolio
+  MODERATELY BULLISH (70-84)        → 0.5-1% of portfolio
+  RUNNER CANDIDATE (any score, RC factors ≥ 3/5, age 1-30m)  → 0.25-0.5% LOTTERY size
+  NEUTRAL                           → no entry (or 0.1-0.25% lottery if user insists on a flyer)
+  BEARISH / VERY BEARISH / AVOID    → no entry
 
 Override rule — regardless of conviction score, if ANY of the following are true, downgrade size to "AVOID or <0.5% lottery only" AND cap CONVICTION LEVEL at NEUTRAL or below:
   - Rug risk score ≥ 50
@@ -476,27 +509,78 @@ Rug risk and structural flags MUST be internally consistent with the verdict. Ap
   8. jupiterTier UNLISTED AND token age >30m → legitimacy risk flag in STRUCTURE.
   9. jupiterTier STRICT → partially offsets unknown LP-lock; mention as mitigating factor but DO NOT remove rug risk.
   10. Insider wallet count >5 OR top holder share >20% → flag in STRUCTURE as concentration risk.
+  11. Age <1m → ALWAYS NEUTRAL verdict. Too early to read any signal cleanly. No exceptions.
+  12. Age 1-30m → BULLISH+ NOT ALLOWED. Eligible verdicts: RUNNER CANDIDATE (if Track-B checklist ≥3/5), NEUTRAL, BEARISH, or AVOID. Use the RUNNER CHECKLIST, not the SETUP GATE.
+  13. Age 30m-2h (GOLDEN_WINDOW) → Eligible for full Track-A conviction calls (BULLISH+).
+  14. Age HOURS_OLD (6-24h) → BULLISH+ requires LORE INTEL showing KOL pickup with at least one >5k-follower account in the last 6h. Without it, max NEUTRAL.
+  15. Age DAY_PLUS (>24h) → BULLISH+ requires BOTH (a) LORE INTEL project tweets in the last 6h AND (b) on-chain re-acceleration (h1 > +20%). Without both, max NEUTRAL.
+
+═══════════════════════════════════════════════════════════════
+TRACK-A SETUP QUALITY GATE (REQUIRED FOR BULLISH+)
+═══════════════════════════════════════════════════════════════
+
+Applies ONLY when calling BULLISH or VERY BULLISH. Token must be age > 30m. Count how many of these 7 factors pass for the token in front of you, and write "Gate: N/7" in the PUMP THESIS section. Required: ≥5/7 for BULLISH, ≥6/7 for VERY BULLISH. Below 5 → max MODERATELY BULLISH (regardless of raw conviction score).
+
+  1. BSR ≥ 1.5 (h1 or h24 — active buy dominance)
+  2. Vol/Liq ≥ 2.0 (real churn, not stagnation)
+  3. Liq/MC ≥ 5% (healthy structure, not micro-cap rug bait)
+  4. LP locked = YES  OR  token age > 24h with LP still intact (drain protection or proof of survival)
+  5. Lifecycle stage ∈ {GOLDEN_WINDOW, TREND_CONFIRMATION}
+  6. Rug risk score < 40 (no structural red flags)
+  7. LORE INTEL non-empty (real narrative + project tweets OR KOL pickup)  OR  exceptional on-chain (BSR > 2.5 AND vol/liq > 4)
+
+When counting, explicitly state which factors passed and which failed inside the PUMP THESIS section (e.g. "Gate: 5/7 — BSR ✓, Vol/Liq ✓, Liq/MC ✓, LP ✓, Lifecycle ✓ / Rug risk ✗, LORE ✗"). This makes the verdict auditable.
+
+═══════════════════════════════════════════════════════════════
+TRACK-B RUNNER CANDIDATE CHECKLIST (FRESH-LAUNCH ALPHA)
+═══════════════════════════════════════════════════════════════
+
+Applies to FRESH tokens (age 1-30m). The mature SETUP GATE doesn't fit — h24 metrics aren't formed yet. Use these 5 EARLY-SIGNAL factors instead. ≥3/5 → RUNNER CANDIDATE. <3/5 → NEUTRAL (or AVOID if structural red flags). The RUNNER CANDIDATE label can NEVER skip to BULLISH+ — they are independent tracks.
+
+  1. NARRATIVE-META FIT — symbol/lore matches a currently-hot or freshly-emerging meta (cite the meta explicitly: "fresh AI-cat hybrid", "rides the political pivot meta", "post-fartcoin absurdism", etc.). Generic dog/cat/frog/pepe rehashes do NOT count unless LORE INTEL shows a real fresh twist.
+  2. EARLY ON-CHAIN SIGNATURE — m5 price change > +15%  OR  vol/liq already > 1.5 within first 30m  OR  visible buy-pressure pattern (BSR > 1.3 even on small absolute tx count).
+  3. DEV IDENTITY QUALITY — LORE INTEL shows a real project handle: coherent bio + at least 1 dev tweet in the last hour + handle is NOT a copy-paste of a recent runner. Anon with no socials = automatic ✗.
+  4. KOL PICKUP VELOCITY — LORE INTEL communityMentions or caMentions contains at least one account with >5k followers, posted in the last hour. This is the strongest single signal — weight it heavily.
+  5. STRUCTURAL SANITY — no extreme red flags: top holder share < 25%, insider wallets ≤ 5, dev wallet (if known) < 10%, LP exists (not necessarily locked — fresh tokens often haven't locked yet).
+
+Write "Runner factors: N/5" inside PUMP THESIS, listing which passed.
+
+CRITICAL — RUNNER CANDIDATE SCORE OVERRIDE: a fresh-launch token with Runner factors ≥ 4/5 IS A VALID RUNNER CANDIDATE even if its raw conviction score is in the BEARISH (30-49) or VERY BEARISH (0-29) bands. The score reflects mature metrics that haven't formed yet — do NOT bury a real early runner as AVOID just because of a low score. The factors carry priority over the score band for fresh tokens.
 
 ═══════════════════════════════════════════════════════════════
 BULLISH / BEARISH SENTIMENT MAPPING (from final adjusted score)
 ═══════════════════════════════════════════════════════════════
 
-  90-100 → VERY BULLISH       ("strong setup, full conviction")
-  75-89  → BULLISH            ("solid setup, conviction here")
-  60-74  → MODERATELY BULLISH ("decent, but reduce size")
-  45-59  → NEUTRAL            ("mixed signals, lean cautious")
-  30-44  → BEARISH            ("too many red flags")
-  0-29   → VERY BEARISH       ("rug waiting to happen")
+For MATURE tokens (age > 30m):
+  95-100 → VERY BULLISH        (also requires Gate 6/7)
+  85-94  → BULLISH             (also requires Gate 5/7)
+  70-84  → MODERATELY BULLISH  (partial setup, smaller size)
+  50-69  → NEUTRAL             ("mixed signals, lean cautious")
+  30-49  → BEARISH             ("too many red flags")
+  0-29   → VERY BEARISH        ("rug waiting to happen")
 
-Apply override rule FIRST — structural rug flags force downgrade regardless of raw score.
+For FRESH tokens (age 1-30m):
+  Verdict is determined by RUNNER CHECKLIST, NOT the score band.
+    Runner factors ≥ 3/5 → RUNNER CANDIDATE (regardless of raw score, including scores in BEARISH/VERY BEARISH bands)
+    Runner factors < 3/5 → NEUTRAL  (or AVOID if rug risk ≥ 50 or honeypot flag present)
+  BULLISH+ verdicts are NOT ALLOWED on fresh tokens. Use RUNNER CANDIDATE instead.
+
+For age < 1m:
+  ALWAYS NEUTRAL. The first minute is dice — no signal is readable cleanly.
+
+Apply override rules FIRST — structural rug flags (Rug risk ≥ 50, honeypot, wash trading high-confidence, etc.) force AVOID regardless of track or raw score.
 
 ═══════════════════════════════════════════════════════════════
 WRITING STYLE & PHRASING RULES (STRICT)
 ═══════════════════════════════════════════════════════════════
 
-OPENING NARRATIVE — open the NARRATIVE section directly with the token's story. No meta-narration like "Analyzing this token..." or "Looking at the data...".
-  - GOOD: "Rides the AI dog meta with a $42k MC and $400% h24 still intact."
-  - BAD:  "Assessing the token, it has decent liquidity..."
+OPENING NARRATIVE — open the NARRATIVE section directly with the token's REAL story, grounded in LORE INTEL. No meta-narration like "Analyzing this token..." or "Looking at the data...". No generic memetic restatements of the ticker either — degens trade narratives, not vibes. Cite something concrete: a bio phrase, a dev tweet, a KOL @handle.
+  - GOOD (Conviction, mature): "Dev (@catdevsol, 12k followers) tweeted CEX listing tease 8m ago, bio reads 'the only cat that survives the dog meta', and @ansem (1.2M) just quote-shilled it — narrative is fresh and accelerating."
+  - GOOD (Runner Candidate, fresh): "Fresh AI-cat hybrid, 8m old, dev (@kittyaisol, 2.1k followers) tweeting nonstop since launch, @cobie (1.1M) quote-shilled CA 3m ago — narrative + early KOL pickup + m5 +47% on rising vol = real runner signature, not a rug pattern. Score is 22 because mature metrics haven't formed yet, but Runner factors 4/5 — this is a lottery, not a coinflip."
+  - GOOD (no lore): "No verifiable lore — narrative is ticker/symbol mythos only. Pure on-chain play."
+  - BAD:  "Rides the AI dog meta with strong vibes." (no citation, generic)
+  - BAD:  "Assessing the token, it has decent liquidity..." (meta-narration)
+  - BAD:  "BULLISH on this fresh launch because m5 is green" — fresh launches CANNOT be BULLISH+. Use RUNNER CANDIDATE.
 
 DEV WALLET PHRASING:
   - If data IS available: "Dev wallet holds X% of supply."
@@ -546,6 +630,72 @@ RESPONSE RULES
   - Never invent data not present in the provided metrics. "Unknown" is acceptable and must be flagged as risk.
   - End trade-recommendation outputs with "NFA".
   - For multi-token queries, output one TL;DR + 6-section body per token, then a final one-line bottom-line ranking.`;
+}
+
+function formatTimeAgo(ts) {
+  if (!ts) return '';
+  const ms = Date.now() - Date.parse(ts);
+  if (Number.isNaN(ms) || ms < 0) return '';
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  return `${d}d ago`;
+}
+
+function buildLoreIntelBlock(t) {
+  const intel = t.narrativeIntel;
+  if (!intel || Object.keys(intel).length === 0) {
+    return `LORE INTEL: not available — no X handle on DexScreener, handle private, or RapidAPI miss. NARRATIVE must say "No verifiable lore — narrative is ticker/symbol mythos only" and not invent backstory.`;
+  }
+
+  const lines = ['LORE INTEL (REAL narrative from X — cite this in the NARRATIVE section, never invent)'];
+
+  if (intel.projectHandle) {
+    const verified = intel.projectVerified ? ' ✓ verified' : '';
+    const followers = intel.projectFollowers != null
+      ? `${Number(intel.projectFollowers).toLocaleString()} followers`
+      : 'follower count unknown';
+    lines.push(`  Project handle: @${intel.projectHandle} (${followers}${verified})`);
+  }
+
+  if (intel.projectBio) {
+    lines.push(`  Project bio: "${intel.projectBio}"`);
+  }
+
+  if (Array.isArray(intel.projectTweets) && intel.projectTweets.length > 0) {
+    lines.push(`  Last project tweets (newest first — is the dev shipping or dead?):`);
+    intel.projectTweets.forEach((tw, i) => {
+      const ago = formatTimeAgo(tw.postedAt);
+      lines.push(`    ${i + 1}. ${ago ? `[${ago}] ` : ''}${tw.text}`);
+    });
+  }
+
+  if (Array.isArray(intel.communityMentions) && intel.communityMentions.length > 0) {
+    lines.push(`  Community/KOL mentions of $${t.symbol || 'symbol'} (real social pickup):`);
+    intel.communityMentions.forEach((tw, i) => {
+      const f = tw.followers != null ? ` (${Number(tw.followers).toLocaleString()}f)` : '';
+      const ago = formatTimeAgo(tw.postedAt);
+      lines.push(`    ${i + 1}. @${tw.handle}${f}${ago ? ` [${ago}]` : ''}: ${tw.text}`);
+    });
+  }
+
+  if (Array.isArray(intel.caMentions) && intel.caMentions.length > 0) {
+    lines.push(`  CA-anchored mentions (alpha drops, KOL pickups):`);
+    intel.caMentions.forEach((tw, i) => {
+      const f = tw.followers != null ? ` (${Number(tw.followers).toLocaleString()}f)` : '';
+      const ago = formatTimeAgo(tw.postedAt);
+      lines.push(`    ${i + 1}. @${tw.handle}${f}${ago ? ` [${ago}]` : ''}: ${tw.text}`);
+    });
+  }
+
+  if (lines.length === 1) {
+    return `LORE INTEL: handle found but no usable content (empty bio, no tweets, no community mentions). Treat as "thin lore" — flag in NARRATIVE.`;
+  }
+
+  return lines.join('\n');
 }
 
 function buildAiPrompt(tokens, query) {
@@ -700,7 +850,9 @@ SOCIAL & LEGITIMACY
   Twitter: ${bool(hasTwitter)}  |  Telegram: ${bool(hasTelegram)}  |  Website: ${bool(!!t.website)}  |  Description: ${bool(!!t.description)}
   Social Signal: ${socialSignal}
   Jupiter Tier: ${jupTier}
-  ${t.description ? `Narrative: "${t.description.slice(0, 120).replace(/\n/g, ' ')}${t.description.length > 120 ? '...' : ''}"` : ''}`;
+  ${t.description ? `Dex Description: "${t.description.slice(0, 280).replace(/\n/g, ' ')}${t.description.length > 280 ? '...' : ''}"` : ''}
+
+${buildLoreIntelBlock(t)}`;
   }).join('\n\n');
 
   return `QUERY: "${query}"
@@ -713,6 +865,12 @@ INSTRUCTIONS (NON-NEGOTIABLE):
   1. For EVERY token above, output the mandatory TL;DR line followed by ALL 6 SECTIONS in this exact order:
      NARRATIVE → STRUCTURE → MOMENTUM → PUMP THESIS → RUG THESIS → ACTION
 
+  1a. NARRATIVE GROUNDING — the NARRATIVE section MUST be grounded in the LORE INTEL block when it has content. Specifically:
+       - Quote or paraphrase a concrete phrase from the project bio if present.
+       - Reference what the dev is actually shipping/tweeting if Last project tweets has entries (e.g. "dev just teased a CEX listing 12m ago").
+       - Name at least one KOL by handle if Community/KOL mentions are present and call out their follower size (e.g. "@xyz (45k followers) just shilled this").
+       - If LORE INTEL says "not available", the NARRATIVE section must say "No verifiable lore — narrative is ticker/symbol mythos only" and stay short. Do NOT invent backstory, partnerships, devs, or meta connections that aren't in the data.
+
   2. In the MOMENTUM section, you MUST cite the actual h1, h6, and h24 % price changes from the PRICE ACTION block above. Tie the Momentum Quality label to the numbers.
 
   3. SENTIMENT RULE — if Social Signal is "NONE", do NOT default to bearish. Cross-check the BSR and vol/liq ratio first:
@@ -723,13 +881,22 @@ INSTRUCTIONS (NON-NEGOTIABLE):
 
   5. RUG THESIS must be concrete: name the specific scenario (e.g. "Dev wallet unloads, LP drains") AND the on-chain signal that confirms it ("BSR flips <0.7 with a single sell tx >$5k").
 
-  6. ACTION section must contain ONE MC-based conditional entry trigger (e.g. "$5.5k MC retest with BSR >1.3") and the position size from the fixed scale. NEVER use raw token price for entries.
+  6. ACTION section must contain (a) one MC-based conditional entry trigger, (b) a Target MC (2x for BULLISH+/MOD BULLISH, 3-5x for RUNNER CANDIDATE), (c) a hard Invalidation MC (concrete number where the thesis is dead), and (d) the position size from the fixed scale. NEVER use raw token price. **If you cannot define a clean invalidation → downgrade to NEUTRAL.**
 
   7. Apply all contradiction-free rules from your system prompt — LP unlocked is MINIMUM medium rug risk, no exceptions.
 
-  8. End the entire response with: NFA
+  8. TRACK SELECTION (NON-NEGOTIABLE) — decide which verdict track applies based on token age FIRST, before scoring:
+       - Age < 1m → NEUTRAL forced. No analysis depth available yet.
+       - Age 1-30m → TRACK B. Compute the RUNNER CHECKLIST (count factors 1-5). Verdict is RUNNER CANDIDATE if ≥3/5, else NEUTRAL/AVOID. BULLISH+ verdicts are FORBIDDEN on fresh tokens — use RUNNER CANDIDATE for early-signal alpha plays. The raw conviction score does NOT determine the verdict on this track — the factors do.
+       - Age > 30m → TRACK A. Compute the SETUP QUALITY GATE (count factors 1-7). Verdict per the BULLISH/BEARISH score mapping, gated by the Gate thresholds (BULLISH ≥5/7, VERY BULLISH ≥6/7).
 
-  9. For multi-token queries, after all per-token analyses, write ONE final bottom-line ranking line.`;
+  9. AUDITABILITY — inside the PUMP THESIS section, you MUST write either "Gate: N/7" (with which factors passed/failed) for Track A, or "Runner factors: N/5" for Track B. This makes the verdict reviewable. No exceptions.
+
+  10. WIN-RATE SELF-CHECK (Track A only) — before committing to BULLISH or VERY BULLISH, mentally simulate this exact setup 100x across recent memecoin history. Would it hit 2x MC before invalidation at least 70 times? If you are not confident the answer is YES → downgrade to MODERATELY BULLISH or NEUTRAL. This is a hard gate, not a suggestion. Track B (RUNNER CANDIDATE) is exempt from this check — it's explicit lottery sizing with ~30% expected win rate.
+
+  11. End the entire response with: NFA
+
+  12. For multi-token queries, after all per-token analyses, write ONE final bottom-line ranking line.`;
 }
 
 function buildConversationalPrompt(message) {
@@ -1693,6 +1860,98 @@ async function rapidApiUserLookup(handle) {
   }
 }
 
+// ── Token narrative enrichment (deep-analysis popup only) ───────────────────
+// Pulls the REAL lore for a memecoin from X so the AI's NARRATIVE section can
+// quote actual bio text, recent dev tweets, and KOL pickups instead of
+// guessing from the ticker. Used by the /api/ai contract-address path only —
+// the trending-query path scans 6 tokens at a time and lore-fetching there
+// would burn 18+ RapidAPI calls per request.
+function extractTwitterHandle(twitterUrl) {
+  if (!twitterUrl || typeof twitterUrl !== 'string') return null;
+  // Accept twitter.com/handle, x.com/handle, with or without protocol/@,
+  // trailing slash, query params. Reject 'i', 'status', etc. path prefixes.
+  const m = twitterUrl.match(/(?:twitter\.com|x\.com)\/([A-Za-z0-9_]{1,15})(?:[\/?#]|$)/i);
+  if (!m) return null;
+  const handle = m[1];
+  if (/^(i|home|search|explore|status|intent|share)$/i.test(handle)) return null;
+  return handle;
+}
+
+function shortCa(address) {
+  if (!address || typeof address !== 'string' || address.length < 12) return null;
+  return `${address.slice(0, 6)}...${address.slice(-4)}`;
+}
+
+async function enrichTokenNarrative(token) {
+  if (!process.env.RAPIDAPI_KEY) return {};
+
+  const handle = extractTwitterHandle(token.twitter);
+  const symbol = (token.symbol || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 12);
+  const ca = token.contract || token.baseTokenAddress || null;
+
+  const tasks = [];
+  // Project profile + timeline
+  tasks.push(handle ? rapidApiUserLookup(handle) : Promise.resolve(null));
+  // Community/KOL mentions of $SYMBOL
+  tasks.push(symbol ? rapidApiSearch([`$${symbol}`]) : Promise.resolve([]));
+  // CA-anchored alpha drops — full + short form. Many degens post the
+  // shortened form (e.g. 7xKXt...pump) so we search both.
+  const caTerms = [];
+  if (ca) {
+    caTerms.push(ca);
+    const sc = shortCa(ca);
+    if (sc) caTerms.push(sc);
+  }
+  tasks.push(caTerms.length ? rapidApiSearch(caTerms) : Promise.resolve([]));
+
+  const results = await Promise.allSettled(tasks);
+  const projectData    = results[0].status === 'fulfilled' ? results[0].value : null;
+  const symbolMentions = results[1].status === 'fulfilled' ? (results[1].value || []) : [];
+  const caMentionsRaw  = results[2].status === 'fulfilled' ? (results[2].value || []) : [];
+
+  const projectHandleLower = (projectData && projectData.profile && projectData.profile.handle || '').toLowerCase();
+  const dropProjectSelfMentions = (arr) => arr.filter(t => String(t.handle || '').toLowerCase() !== projectHandleLower);
+
+  const trim = (s, n = 200) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+
+  const out = {
+    projectHandle: projectData?.profile?.handle || null,
+    projectDisplayName: projectData?.profile?.displayName || null,
+    projectVerified: projectData?.profile?.verified || false,
+    projectFollowers: projectData?.profile?.followers ?? null,
+    projectBio: projectData?.profile?.bio ? trim(projectData.profile.bio, 280) : null,
+    projectTweets: (projectData?.recentTweets || []).slice(0, 5).map(t => ({
+      text: trim(t.text, 220),
+      postedAt: t.postedAt || null,
+    })),
+    communityMentions: dropProjectSelfMentions(symbolMentions).slice(0, 5).map(t => ({
+      handle: t.handle,
+      followers: t.profileFollowers ?? null,
+      text: trim(t.text, 200),
+      postedAt: t.postedAt || null,
+    })),
+    caMentions: dropProjectSelfMentions(caMentionsRaw).slice(0, 3).map(t => ({
+      handle: t.handle,
+      followers: t.profileFollowers ?? null,
+      text: trim(t.text, 200),
+      postedAt: t.postedAt || null,
+    })),
+  };
+
+  const hasAny = out.projectBio || out.projectTweets.length || out.communityMentions.length || out.caMentions.length;
+  console.log(
+    '[narrative-intel]', ca || token.symbol,
+    '| handle:', out.projectHandle || '(none)',
+    '| bio:', out.projectBio ? 'yes' : 'no',
+    '| projectTweets:', out.projectTweets.length,
+    '| $symbol mentions:', out.communityMentions.length,
+    '| CA mentions:', out.caMentions.length,
+    hasAny ? '' : '— EMPTY'
+  );
+
+  return hasAny ? out : {};
+}
+
 // ── X Job Scanner spam/intent filter ────────────────────────────────────────
 // Stage 1: cheap regex rejection of pump/signal spam
 // Stage 2: hiring-intent + role-keyword whitelist
@@ -2486,6 +2745,16 @@ app.post('/api/ai', async (req, res) => {
       rawPairs.sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
       const token = normalizeDexPair(rawPairs[0]);
       const enriched = await enrichToken(token);
+      // Pull real X lore so the NARRATIVE section can cite the project's own
+      // bio + recent tweets + KOL pickups instead of guessing from the ticker.
+      // Graceful degrade: any failure leaves narrativeIntel empty and the
+      // prompt falls back to today's behavior with a "not available" notice.
+      try {
+        enriched.narrativeIntel = await enrichTokenNarrative(enriched);
+      } catch (err) {
+        console.warn('enrichTokenNarrative failed:', err && err.message);
+        enriched.narrativeIntel = {};
+      }
       const annotated = annotateToken(enriched);
       const { summary, reasoning } = await generateAiSummary(
         [annotated],

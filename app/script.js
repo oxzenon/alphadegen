@@ -1266,13 +1266,24 @@ function renderConversation() {
                         if (el.firstElementChild) aiBody.appendChild(el.firstElementChild);
                     }
                 }
-                // Verdict badge
-                const verdictMatch = (item.text || '').match(/\b(STRONG SETUP|MODERATE|WEAK|AVOID)\b/i);
+                // Verdict badge — order matters: longer multi-word labels first
+                const verdictMatch = (item.text || '').match(/\b(VERY BULLISH|VERY BEARISH|MODERATELY BULLISH|RUNNER CANDIDATE|BULLISH|BEARISH|NEUTRAL|AVOID)\b/i);
                 if (verdictMatch) {
                     const verdict = verdictMatch[1].toUpperCase();
-                    const verdictClassMap = { 'STRONG SETUP': 'high', 'MODERATE': 'moderate', 'WEAK': 'low', 'AVOID': 'bearish' };
+                    const verdictStyleMap = {
+                        'VERY BULLISH':       { cls: 'high',     bg: '#00e676', fg: '#0a1f0e' },
+                        'BULLISH':            { cls: 'high',     bg: '#4caf50', fg: '#0a1f0e' },
+                        'MODERATELY BULLISH': { cls: 'moderate', bg: '#aed581', fg: '#1a2e10' },
+                        'RUNNER CANDIDATE':   { cls: 'runner',   bg: '#ffb300', fg: '#1a1300' },
+                        'NEUTRAL':            { cls: 'low',      bg: '#bdbdbd', fg: '#1a1a1a' },
+                        'BEARISH':            { cls: 'bearish',  bg: '#ff7043', fg: '#1a0a04' },
+                        'VERY BEARISH':       { cls: 'bearish',  bg: '#f44336', fg: '#1a0404' },
+                        'AVOID':              { cls: 'bearish',  bg: '#b71c1c', fg: '#ffebeb' },
+                    };
+                    const s = verdictStyleMap[verdict] || { cls: '', bg: '#444', fg: '#fff' };
                     verdictBadge = document.createElement('div');
-                    verdictBadge.className = `conviction-chip ${verdictClassMap[verdict] || ''}`;
+                    verdictBadge.className = `conviction-chip ${s.cls}`;
+                    verdictBadge.style.cssText = `display:inline-block;margin-top:8px;padding:4px 10px;border-radius:12px;font-size:0.75rem;font-weight:700;letter-spacing:0.5px;background:${s.bg};color:${s.fg};`;
                     verdictBadge.textContent = verdict;
                 }
             }

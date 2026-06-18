@@ -23,6 +23,10 @@ app.get('/reset', (req, res) => {
   res.sendFile(path.join(__dirname, 'landing', 'reset.html'));
 });
 
+app.get('/docs', (req, res) => {
+  res.sendFile(path.join(__dirname, 'landing', 'docs.html'));
+});
+
 app.listen(PORT, () => {
   console.log(`Static server running at http://localhost:${PORT}`);
   console.log('Note: auth/API endpoints live in backend/backend/server.js — run via `npm run dev`.');

@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Docs | Alpha Degen</title>
+    <link rel="icon" type="image/png" href="/img/alpha-icon.png">
+    <link rel="stylesheet" type="text/css" href="/landing/style.css">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
+</head>
+<body>
+    <nav class="navbar">
+        <div class="logo">
+            <figure>
+                <a href="/" style="display:flex;align-items:center;gap:5px;text-decoration:none;color:inherit;">
+                    <img src="/img/logo.png">
+                    <figcaption>Alpha <span>Degen</span></figcaption>
+                </a>
+            </figure>
+        </div>
+
+        <div class="nav-links">
+            <a href="/#feature">Features</a>
+            <a href="/#Home">Home</a>
+            <a href="/#Scanner">Scanner</a>
+            <a href="/#Leader-board">Leaderboard</a>
+            <a href="/docs" class="active">Docs</a>
+        </div>
+
+        <div class="cta-buttons">
+            <button class="log-in" onclick="window.location.href='/dashboard'">Login</button>
+            <button class="app-btn" onclick="window.location.href='/dashboard'">Launch App</button>
+        </div>
+    </nav>
+
+    <main class="docs-shell">
+        <aside class="docs-side">
+            <div class="docs-side-inner">
+                <div class="docs-side-label">On this page</div>
+                <a href="#overview" class="docs-side-link">Overview</a>
+                <a href="#about" class="docs-side-link">About Alpha Degen</a>
+                <a href="#problem" class="docs-side-link">What it solves</a>
+                <a href="#payment" class="docs-side-link">Payment (coming soon)</a>
+                <a href="#start" class="docs-side-link">Get started</a>
+            </div>
+        </aside>
+
+        <article class="docs-body">
+            <div class="docs-hero">
+                <span class="docs-eyebrow">Docs · v0.1</span>
+                <h1>Alpha Degen <span class="docs-h1-accent">Documentation</span></h1>
+                <p class="docs-lede">
+                    The terminal degens use when they want to stop staring at a chart and start trading off something real — live on-chain pressure, the project's own lore, KOL pickup, and a per-token verdict that names its own exit.
+                </p>
+            </div>
+
+            <section id="overview" class="docs-section">
+                <h2><span class="docs-section-num">01</span> Overview</h2>
+                <p>
+                    Alpha Degen is a memecoin intelligence terminal built for the trenches. It pulls live token data from DexScreener, enriches it with Rugcheck contract safety and Jupiter listing tier, layers on real narrative intel scraped from X (the project's actual bio, recent dev tweets, KOL pickups, contract-address mentions), and pipes the whole package through an AI analyst trained on degen vocabulary and memecoin lifecycle behavior.
+                </p>
+                <p>
+                    The output is not a generic "this looks bullish" blurb. Every analysis comes back as a six-section breakdown — Narrative, Structure, Momentum, Pump Thesis, Rug Thesis, Action — with a one-line TL;DR carrying the verdict, the conviction score, the auditable factor gate, an entry market cap, a target market cap, an invalidation level, and a position size pulled from a fixed scale. Nothing vague. Nothing left for the trader to guess at.
+                </p>
+
+                <div class="docs-feature-grid">
+                    <div class="docs-feature">
+                        <div class="docs-feature-icon"><i class="fa-solid fa-radar"></i></div>
+                        <h4>Live Scanner</h4>
+                        <p>Trending pairs across Solana surfaced in real time, filtered through a conviction engine that ignores wash trading, micro-liq traps, and honeypot patterns.</p>
+                    </div>
+                    <div class="docs-feature">
+                        <div class="docs-feature-icon"><i class="fa-solid fa-shield-halved"></i></div>
+                        <h4>Rug Risk Layer</h4>
+                        <p>LP lock status, contract renouncement, dev wallet share, insider wallet count, top holder concentration — all pulled per token and surfaced as hard flags, not soft warnings.</p>
+                    </div>
+                    <div class="docs-feature">
+                        <div class="docs-feature-icon"><i class="fa-solid fa-comments"></i></div>
+                        <h4>Lore Intel</h4>
+                        <p>The project's actual X bio, the dev's last five tweets, KOL mentions of $SYMBOL, and contract-address mentions from accounts above 5k followers — fetched at analysis time, not cached from yesterday.</p>
+                    </div>
+                    <div class="docs-feature">
+                        <div class="docs-feature-icon"><i class="fa-solid fa-robot"></i></div>
+                        <h4>Alpha AI</h4>
+                        <p>A dual-track analyst. Mature setups get a 7-factor quality gate and a 70% win-rate target. Fresh launches get a 5-factor runner checklist sized as a lottery play. Never the same call type.</p>
+                    </div>
+                    <div class="docs-feature">
+                        <div class="docs-feature-icon"><i class="fa-solid fa-bullseye"></i></div>
+                        <h4>Hard Verdicts</h4>
+                        <p>Entry MC, target MC, invalidation MC, size. Every bullish call carries its own exit. No thesis without a kill line.</p>
+                    </div>
+                    <div class="docs-feature">
+                        <div class="docs-feature-icon"><i class="fa-solid fa-trophy"></i></div>
+                        <h4>Leaderboard</h4>
+                        <p>Track which calls hit 2x, which ran 5x, and which got rugged. Public-facing performance, not vibes-based reputation.</p>
+                    </div>
+                </div>
+            </section>
+
+            <section id="about" class="docs-section">
+                <h2><span class="docs-section-num">02</span> About Alpha Degen</h2>
+                <p>
+                    Alpha Degen was built by traders who got tired of three things at once: paying $200 a month for a Telegram bot that screams every ticker, missing fresh runners because the screener filters them out at score 20, and reading AI summaries that sound like a press release for a coin the model has never heard of.
+                </p>
+                <p>
+                    So the stack got rebuilt from scratch with one rule — every signal has to be something a degen can act on inside the next ten minutes. Not next quarter. Not "after further research." Now.
+                </p>
+
+                <div class="docs-pillars">
+                    <div class="docs-pillar">
+                        <div class="docs-pillar-num">01</div>
+                        <h4>Real lore, not vibes</h4>
+                        <p>The Narrative section of every analysis quotes a real phrase from the project bio, names the KOL who picked it up with their follower count, or cites what the dev tweeted in the last hour. If none of that exists, the system says so out loud and refuses to invent a backstory.</p>
+                    </div>
+                    <div class="docs-pillar">
+                        <div class="docs-pillar-num">02</div>
+                        <h4>Two tracks, one terminal</h4>
+                        <p>Mature setups (over 30 minutes old, multi-factor confirmation) get the conviction track with a 70% win-rate target on 2x calls. Fresh launches (1–30 minutes) get the runner track — small lottery sizing, 3–5x targets, scored on narrative fit and KOL velocity, not on metrics that haven't formed yet.</p>
+                    </div>
+                    <div class="docs-pillar">
+                        <div class="docs-pillar-num">03</div>
+                        <h4>Every call has an exit</h4>
+                        <p>Bullish without invalidation is just hopium. Every BULLISH and RUNNER CANDIDATE call ships with a hard invalidation market cap — flip the BSR under 0.7, drop the LP by 20%, lose the holder count flatline. If the system can't draw a clean kill line, it downgrades the verdict to NEUTRAL instead of guessing.</p>
+                    </div>
+                    <div class="docs-pillar">
+                        <div class="docs-pillar-num">04</div>
+                        <h4>Built for the trenches</h4>
+                        <p>Market cap, not raw token price. BSR, not "buy pressure looks good." Lifecycle stage gating — SNIPER, EARLY DEGEN, GOLDEN WINDOW, TREND CONFIRMATION, HOURS OLD, DAY PLUS — because a play that works at minute 40 is not the same play at hour 14.</p>
+                    </div>
+                </div>
+            </section>
+
+            <section id="problem" class="docs-section">
+                <h2><span class="docs-section-num">03</span> What it solves</h2>
+                <p class="docs-section-lede">
+                    Memecoin trading has three failure modes that burn capital faster than the market does. Alpha Degen attacks each of them directly.
+                </p>
+
+                <div class="docs-problems">
+                    <div class="docs-problem">
+                        <div class="docs-problem-head">
+                            <i class="fa-solid fa-hourglass-end docs-problem-icon"></i>
+                            <h3>Information arrives after the move</h3>
+                        </div>
+                        <p class="docs-problem-pain">
+                            <strong>The pain:</strong> By the time a ticker is in your feed, the chart is already vertical and you're the exit liquidity. KOLs post after they've bought. Telegram bots post the same alerts to everyone. The "alpha" arrives last.
+                        </p>
+                        <p class="docs-problem-fix">
+                            <strong>How Alpha Degen fixes it:</strong> The scanner watches new pairs the moment they hit DexScreener and pump.fun, scoring them on early on-chain signature within the first five minutes. Fresh-launch tokens with score under 30 still surface as RUNNER CANDIDATE if narrative fit and KOL pickup velocity are there — exactly the calls the conventional filters bury.
+                        </p>
+                    </div>
+
+                    <div class="docs-problem">
+                        <div class="docs-problem-head">
+                            <i class="fa-solid fa-skull docs-problem-icon"></i>
+                            <h3>Rugs disguised as setups</h3>
+                        </div>
+                        <p class="docs-problem-pain">
+                            <strong>The pain:</strong> Unlocked LP, dev wallet holding 18%, top holder owning a quarter of supply, contract not renounced — all hidden behind a green candle and a Twitter shill. By the time the dev unloads, you're already underwater.
+                        </p>
+                        <p class="docs-problem-fix">
+                            <strong>How Alpha Degen fixes it:</strong> Every analysis pulls Rugcheck data inline and applies inviolable contradiction rules. LP unlocked is minimum medium rug risk, full stop. Dev wallet over 5% caps the verdict. Honeypot pattern detected forces AVOID regardless of how clean the momentum looks. The rules are stated up front, not hidden behind a hand-wave.
+                        </p>
+                    </div>
+
+                    <div class="docs-problem">
+                        <div class="docs-problem-head">
+                            <i class="fa-solid fa-comment-slash docs-problem-icon"></i>
+                            <h3>Generic AI that doesn't know the lore</h3>
+                        </div>
+                        <p class="docs-problem-pain">
+                            <strong>The pain:</strong> Most AI memecoin tools spit out "rides the AI dog meta" for every dog token. They don't know who the dev is, what the bio says, whether a 1M-follower KOL just quote-shilled the contract address. The output is decoration, not signal.
+                        </p>
+                        <p class="docs-problem-fix">
+                            <strong>How Alpha Degen fixes it:</strong> The Lore Intel layer fetches the project's actual X handle, bio, last five tweets, community mentions of $SYMBOL, and contract-address mentions in parallel at analysis time. The AI is then forced — by the prompt structure itself — to cite that real data or explicitly admit the lore isn't available. No invented backstories.
+                        </p>
+                    </div>
+
+                    <div class="docs-problem">
+                        <div class="docs-problem-head">
+                            <i class="fa-solid fa-dice docs-problem-icon"></i>
+                            <h3>Bullish calls with no exit</h3>
+                        </div>
+                        <p class="docs-problem-pain">
+                            <strong>The pain:</strong> Every signal service screams "buy" and goes silent on the way down. No invalidation, no target, no size guidance. You hold to zero because nobody told you when you were wrong.
+                        </p>
+                        <p class="docs-problem-fix">
+                            <strong>How Alpha Degen fixes it:</strong> The TL;DR carries Entry MC, Target MC (2x for conviction calls, 3–5x for runners), Invalidation MC, and a position size from a fixed scale. If the system can't define a clean invalidation level, it downgrades the verdict to NEUTRAL. No thesis ships without a kill line.
+                        </p>
+                    </div>
+
+                    <div class="docs-problem">
+                        <div class="docs-problem-head">
+                            <i class="fa-solid fa-ruler-combined docs-problem-icon"></i>
+                            <h3>One framework for every token</h3>
+                        </div>
+                        <p class="docs-problem-pain">
+                            <strong>The pain:</strong> Treating a 4-minute-old fresh launch and a 6-hour-old confirmed trend the same way is how degens end up calling coinflips "high conviction." The data shapes are different. The plays are different. The exits are different.
+                        </p>
+                        <p class="docs-problem-fix">
+                            <strong>How Alpha Degen fixes it:</strong> The dual-track verdict system splits the work. Mature tokens run through the 7-factor SETUP QUALITY GATE — BSR, vol/liq, liq/MC, LP lock, lifecycle stage, rug risk, lore intel. Fresh launches run through the 5-factor RUNNER CHECKLIST — narrative-meta fit, early on-chain signature, dev identity quality, KOL pickup velocity, structural sanity. Different signals, different verdicts, different sizing.
+                        </p>
+                    </div>
+                </div>
+            </section>
+
+            <section id="payment" class="docs-section">
+                <div class="docs-soon-banner">
+                    <i class="fa-solid fa-clock-rotate-left"></i>
+                    <span>Coming soon · Q3 2026</span>
+                </div>
+                <h2><span class="docs-section-num">04</span> Payment method <span class="docs-section-soon">(Coming soon)</span></h2>
+                <p class="docs-section-lede">
+                    The full Alpha Degen terminal is free to use right now. As the platform matures, paid tiers will unlock heavier compute, deeper enrichment, and priority queue access. Here is the direction.
+                </p>
+
+                <div class="docs-tier-grid">
+                    <div class="docs-tier">
+                        <div class="docs-tier-tag">Free</div>
+                        <h3>Degen</h3>
+                        <p class="docs-tier-price">$0<span>/forever</span></p>
+                        <ul class="docs-tier-list">
+                            <li><i class="fa-solid fa-check"></i> Live scanner across Solana</li>
+                            <li><i class="fa-solid fa-check"></i> Rug risk scoring</li>
+                            <li><i class="fa-solid fa-check"></i> Limited daily AI analyses</li>
+                            <li><i class="fa-solid fa-check"></i> Basic lore intel</li>
+                            <li><i class="fa-solid fa-check"></i> Leaderboard view</li>
+                        </ul>
+                    </div>
+                    <div class="docs-tier docs-tier-feature">
+                        <div class="docs-tier-tag docs-tier-tag-hot">Pro</div>
+                        <h3>Trencher</h3>
+                        <p class="docs-tier-price">$29<span>/month</span></p>
+                        <ul class="docs-tier-list">
+                            <li><i class="fa-solid fa-check"></i> Everything in Degen</li>
+                            <li><i class="fa-solid fa-check"></i> Unlimited AI analyses</li>
+                            <li><i class="fa-solid fa-check"></i> Full Lore Intel (KOL + CA search)</li>
+                            <li><i class="fa-solid fa-check"></i> Fresh-launch runner alerts</li>
+                            <li><i class="fa-solid fa-check"></i> Watchlist alerts</li>
+                            <li><i class="fa-solid fa-check"></i> Priority queue</li>
+                        </ul>
+                    </div>
+                    <div class="docs-tier">
+                        <div class="docs-tier-tag">Whale</div>
+                        <h3>Sniper</h3>
+                        <p class="docs-tier-price">$99<span>/month</span></p>
+                        <ul class="docs-tier-list">
+                            <li><i class="fa-solid fa-check"></i> Everything in Trencher</li>
+                            <li><i class="fa-solid fa-check"></i> Wallet tracker (50 wallets)</li>
+                            <li><i class="fa-solid fa-check"></i> Telegram + Discord alerts</li>
+                            <li><i class="fa-solid fa-check"></i> API access</li>
+                            <li><i class="fa-solid fa-check"></i> Custom conviction tuning</li>
+                            <li><i class="fa-solid fa-check"></i> Private trench room</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <div class="docs-payment-methods">
+                    <h4>Payment options at launch</h4>
+                    <p>Pay on-chain or pay with a card. The terminal is for degens, so the rails meet you where you live.</p>
+                    <div class="docs-pay-grid">
+                        <div class="docs-pay-card">
+                            <i class="fa-brands fa-solana"></i>
+                            <span>SOL</span>
+                        </div>
+                        <div class="docs-pay-card">
+                            <i class="fa-solid fa-dollar-sign"></i>
+                            <span>USDC</span>
+                        </div>
+                        <div class="docs-pay-card">
+                            <i class="fa-brands fa-bitcoin"></i>
+                            <span>BTC</span>
+                        </div>
+                        <div class="docs-pay-card">
+                            <i class="fa-brands fa-ethereum"></i>
+                            <span>ETH</span>
+                        </div>
+                        <div class="docs-pay-card">
+                            <i class="fa-brands fa-cc-stripe"></i>
+                            <span>Card</span>
+                        </div>
+                        <div class="docs-pay-card">
+                            <i class="fa-brands fa-apple-pay"></i>
+                            <span>Apple Pay</span>
+                        </div>
+                    </div>
+                    <p class="docs-pay-note">
+                        $ALPHA token holders will get tier discounts at launch. Hold the bag, pay less for the terminal. Details drop in the next update.
+                    </p>
+                </div>
+            </section>
+
+            <section id="start" class="docs-section">
+                <h2><span class="docs-section-num">05</span> Get started</h2>
+                <p>Three steps. No onboarding flow, no email verification, no "schedule a demo" friction.</p>
+                <div class="docs-steps">
+                    <div class="docs-step">
+                        <div class="docs-step-num">1</div>
+                        <h4>Launch the terminal</h4>
+                        <p>Hit the button below. The dashboard loads with the live scanner already running.</p>
+                    </div>
+                    <div class="docs-step">
+                        <div class="docs-step-num">2</div>
+                        <h4>Drop a contract address</h4>
+                        <p>Open the Alpha AI panel and paste any Solana CA. The system pulls DexScreener, Rugcheck, Jupiter, and X lore in parallel and ships back a full six-section breakdown.</p>
+                    </div>
+                    <div class="docs-step">
+                        <div class="docs-step-num">3</div>
+                        <h4>Trade the verdict, not the vibe</h4>
+                        <p>The TL;DR tells you the entry, the target, the invalidation, and the size. Execute it or skip it. No second-guessing required.</p>
+                    </div>
+                </div>
+                <div class="docs-cta-row">
+                    <button class="docs-cta-primary" onclick="window.location.href='/dashboard'">
+                        Launch Terminal <i class="fa-solid fa-arrow-right"></i>
+                    </button>
+                    <a class="docs-cta-secondary" href="/#feature">See features</a>
+                </div>
+            </section>
+
+            <div class="docs-footer-note">
+                <p>Nothing on this page is financial advice. Memecoins are high-risk by nature. Alpha Degen is an intelligence tool, not a guarantee. NFA.</p>
+            </div>
+        </article>
+    </main>
+
+    <footer>
+        <div class="footer-inner">
+            <div class="footer-brand">
+                <div class="footer-logo">
+                    <img src="/img/logo.png" alt="Alpha Degen" class="footer-logo-img" />
+                    <span><span class="logo-alpha">ALPHA</span> <span class="logo-degen">DEGEN</span></span>
+                </div>
+                <p>The intelligence terminal for memecoin hunters. Real-time data, smart money tracking, and alpha discovery.</p>
+                <div class="footer-socials">
+                    <a href="#"><i class="fa-brands fa-x-twitter"></i></a>
+                    <a href="#"><i class="fa-brands fa-telegram"></i></a>
+                    <a href="#"><i class="fa-brands fa-discord"></i></a>
+                    <a href="#"><i class="fa-brands fa-youtube"></i></a>
+                </div>
+            </div>
+            <div class="footer-col">
+                <h4>Product</h4>
+                <a href="/#feature">Features</a>
+                <a href="/#Scanner">Scanner</a>
+                <a href="/#Leader-board">Leaderboard</a>
+            </div>
+            <div class="footer-col">
+                <h4>Resources</h4>
+                <a href="/docs">Docs</a>
+                <a href="/docs#payment">Pricing</a>
+            </div>
+            <div class="footer-col">
+                <h4>Community</h4>
+                <a href="#">X (Twitter)</a>
+                <a href="#">Telegram</a>
+                <a href="#">Discord</a>
+            </div>
+            <div class="footer-col">
+                <h4>Legal</h4>
+                <a href="#">Privacy Policy</a>
+                <a href="#">Terms of Service</a>
+                <a href="#">Disclaimer</a>
+            </div>
+        </div>
+        <div class="footer-bottom">
+            <div class="footer-copy">© 2026 Alpha Degen. All rights reserved.</div>
+        </div>
+    </footer>
+
+    <script>
+        // Highlight the active section in the sidebar as the user scrolls
+        const sections = document.querySelectorAll('.docs-section');
+        const sideLinks = document.querySelectorAll('.docs-side-link');
+        function setActive() {
+            const y = window.scrollY + 140;
+            let activeId = sections[0]?.id;
+            sections.forEach(s => { if (s.offsetTop <= y) activeId = s.id; });
+            sideLinks.forEach(a => {
+                a.classList.toggle('docs-side-link-active', a.getAttribute('href') === '#' + activeId);
+            });
+        }
+        window.addEventListener('scroll', setActive, { passive: true });
+        setActive();
+    </script>
+</body>
+</html>
