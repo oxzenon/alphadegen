@@ -33,6 +33,8 @@ function serveStatic(req, res) {
     filePath = path.join(workspaceRoot, 'app', 'settings.html');
   } else if (cleaned === 'reset') {
     filePath = path.join(workspaceRoot, 'landing', 'reset.html');
+  } else if (cleaned === 'docs') {
+    filePath = path.join(workspaceRoot, 'landing', 'docs.html');
   } else if (cleaned.startsWith('app/')) {
     filePath = path.join(workspaceRoot, cleaned);
   } else if (cleaned.startsWith('img/') || cleaned.startsWith('css/') || cleaned.startsWith('js/')) {
