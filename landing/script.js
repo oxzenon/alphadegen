@@ -740,3 +740,145 @@ setInterval(() => {
   last.querySelector('.live-tx-time').textContent = 'just now';
   txPtr++;
 }, 3200);
+
+// ── Track-record Leaderboard ─────────────────────────────────────────────
+(function leaderboardModule() {
+  const section = document.getElementById('Leader-board');
+  if (!section) return;
+
+  const elConvictionRate = section.querySelector('[data-lb-conviction-rate]');
+  const elConvictionMeta = section.querySelector('[data-lb-conviction-meta]');
+  const elRunnerRate     = section.querySelector('[data-lb-runner-rate]');
+  const elRunnerMeta     = section.querySelector('[data-lb-runner-meta]');
+  const elWindow         = section.querySelector('[data-lb-window]');
+  const tbodyTop         = section.querySelector('[data-lb-top]');
+  const ulRecent         = section.querySelector('[data-lb-recent]');
+
+  function fmtMc(n) {
+    if (n == null || !isFinite(n) || n <= 0) return '—';
+    if (n >= 1_000_000_000) return '$' + (n / 1_000_000_000).toFixed(2) + 'B';
+    if (n >= 1_000_000)     return '$' + (n / 1_000_000).toFixed(2) + 'M';
+    if (n >= 1_000)         return '$' + (n / 1_000).toFixed(1) + 'k';
+    return '$' + Math.round(n);
+  }
+  function fmtPct(r) {
+    if (r == null || !isFinite(r)) return '—';
+    return Math.round(r * 100) + '%';
+  }
+  function fmtAgo(ts) {
+    if (!ts) return '';
+    const s = Math.max(1, Math.floor((Date.now() - ts) / 1000));
+    if (s < 60) return s + 's ago';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm ago';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h ago';
+    return Math.floor(h / 24) + 'd ago';
+  }
+  function verdictBadge(v) {
+    const verdict = (v || '').toUpperCase();
+    const cls =
+      verdict === 'RUNNER CANDIDATE'  ? 'lb-verdict-runner' :
+      verdict === 'VERY BULLISH'      ? 'lb-verdict-very' :
+      verdict === 'MODERATELY BULLISH'? 'lb-verdict-moderately' :
+                                        'lb-verdict-bullish';
+    const label =
+      verdict === 'RUNNER CANDIDATE'  ? 'RUNNER' :
+      verdict === 'MODERATELY BULLISH'? 'MOD BULL' :
+      verdict === 'VERY BULLISH'      ? 'V. BULL' :
+                                        'BULLISH';
+    return '<span class="lb-verdict-badge ' + cls + '">' + label + '</span>';
+  }
+
+  function dexLinkFor(chain, ca) {
+    if (!ca) return null;
+    const slug = (chain || 'solana').toLowerCase();
+    return 'https://dexscreener.com/' + encodeURIComponent(slug) + '/' + encodeURIComponent(ca);
+  }
+
+  let firstRender = true;
+  function withFade(applyFn) {
+    if (firstRender) { applyFn(); firstRender = false; return; }
+    if (!section) { applyFn(); return; }
+    section.classList.add('lb-refreshing');
+    setTimeout(() => {
+      applyFn();
+      requestAnimationFrame(() => section.classList.remove('lb-refreshing'));
+    }, 160);
+  }
+
+  function render(data) {
+    if (!data || !data.ok) return;
+    const t = data.totals || {};
+    const conv = t.conviction || { calls: 0, wins: 0, losses: 0, winRate: 0 };
+    const run  = t.runner     || { calls: 0, wins: 0, losses: 0, winRate: 0 };
+
+    if (elConvictionRate) elConvictionRate.textContent = fmtPct(conv.winRate);
+    if (elRunnerRate)     elRunnerRate.textContent     = fmtPct(run.winRate);
+    if (elConvictionMeta) elConvictionMeta.textContent = conv.calls + ' calls · ' + conv.wins + 'W / ' + conv.losses + 'L';
+    if (elRunnerMeta)     elRunnerMeta.textContent     = run.calls + ' calls · ' + run.wins + 'W / ' + run.losses + 'L';
+    if (elWindow)         elWindow.textContent = 'LAST ' + (data.windowDays || 30) + 'D';
+
+    const top = Array.isArray(data.topPicks) ? data.topPicks : [];
+    if (tbodyTop) {
+      if (top.length === 0) {
+        tbodyTop.innerHTML = '<tr><td colspan="5" class="lb-empty">First verdicts coming in — check back soon</td></tr>';
+      } else {
+        tbodyTop.innerHTML = top.map(p => {
+          const mult = p.multiple ? p.multiple.toFixed(1) + 'x' : '—';
+          const link = dexLinkFor(p.chain, p.ca);
+          const linkCell = link
+            ? '<a class="lb-dex-link" href="' + link + '" target="_blank" rel="noopener noreferrer" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a>'
+            : '';
+          return '<tr>'
+            + '<td class="lb-ticker">$' + (p.symbol || '???').toUpperCase() + '</td>'
+            + '<td>' + verdictBadge(p.verdict) + '</td>'
+            + '<td class="lb-mc-range">' + fmtMc(p.entryMc) + ' → ' + fmtMc(p.peakMc) + '</td>'
+            + '<td class="lb-multiple">' + mult + '</td>'
+            + '<td class="lb-num lb-link-cell">' + linkCell + '</td>'
+            + '</tr>';
+        }).join('');
+      }
+    }
+
+    const recent = Array.isArray(data.recent) ? data.recent : [];
+    if (ulRecent) {
+      if (recent.length === 0) {
+        ulRecent.innerHTML = '<li class="lb-feed-empty">No graded calls yet</li>';
+      } else {
+        ulRecent.innerHTML = recent.map(r => {
+          const outcomeCls = r.outcome === 'WIN' ? 'lb-outcome-win' : 'lb-outcome-loss';
+          const outcomeIcon = r.outcome === 'WIN'
+            ? '<i class="fa-solid fa-check" aria-hidden="true"></i>'
+            : '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+          const mult = r.multiple ? r.multiple.toFixed(1) + 'x' : '';
+          const ago = r.ts ? fmtAgo(r.ts) : '';
+          return '<li class="lb-feed-row">'
+            + '<div class="lb-feed-main">'
+            +   '<span class="lb-feed-ticker">$' + (r.symbol || '???').toUpperCase() + '</span>'
+            +   '<span class="lb-feed-meta">' + (r.verdict || '') + (mult ? ' · ' + mult : '') + '</span>'
+            + '</div>'
+            + '<div class="lb-feed-side">'
+            +   '<span class="lb-outcome ' + outcomeCls + '">' + outcomeIcon + ' ' + r.outcome + '</span>'
+            +   '<span class="lb-feed-ago">' + ago + '</span>'
+            + '</div>'
+            + '</li>';
+        }).join('');
+      }
+    }
+  }
+
+  async function load() {
+    try {
+      const r = await fetch('/api/leaderboard', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const data = await r.json();
+      withFade(() => render(data));
+    } catch (_) {
+      // Silent fail — keep last successful render.
+    }
+  }
+
+  load();
+  setInterval(load, 60_000);
+})();

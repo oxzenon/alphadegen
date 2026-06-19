@@ -2494,3 +2494,348 @@ footer {
     .docs-problem-head { gap: 10px; }
     .docs-problem-head h3 { font-size: 15.5px; }
 }
+
+/* ── Track-record Leaderboard ─────────────────────────────────────── */
+.leaderboard-section {
+  padding: 96px 24px 64px;
+  background: var(--bg-main);
+  scroll-margin-top: 96px;
+}
+.leaderboard-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+}
+.leaderboard-head {
+  text-align: center;
+  margin-bottom: 48px;
+}
+.leaderboard-eyebrow {
+  display: inline-block;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  letter-spacing: 0.18em;
+  color: var(--green-primary);
+  background: rgba(57, 255, 136, 0.08);
+  border: 1px solid rgba(57, 255, 136, 0.22);
+  padding: 6px 14px;
+  border-radius: 999px;
+  margin-bottom: 18px;
+}
+.leaderboard-head h2 {
+  font-size: 42px;
+  line-height: 1.15;
+  margin: 0 0 14px;
+  color: var(--text-main);
+}
+.leaderboard-accent {
+  color: var(--green-primary);
+}
+.leaderboard-sub {
+  max-width: 620px;
+  margin: 0 auto;
+  color: var(--text-secondary);
+  font-size: 15.5px;
+  line-height: 1.55;
+}
+.leaderboard-grid {
+  display: grid;
+  grid-template-columns: 1fr 1.3fr 1fr;
+  gap: 20px;
+  align-items: stretch;
+}
+.lb-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 16px;
+  padding: 22px 22px 20px;
+  display: flex;
+  flex-direction: column;
+  min-height: 360px;
+  position: relative;
+  overflow: hidden;
+}
+.lb-card::before {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--green-primary), transparent);
+  opacity: 0.4;
+}
+.lb-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+}
+.lb-card-tag {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  color: var(--green-primary);
+}
+.lb-window {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  color: var(--text-muted);
+}
+
+/* Card A — hit rate */
+.lb-stat-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  flex: 1;
+  align-content: center;
+}
+.lb-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 18px 14px;
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  background: rgba(57, 255, 136, 0.025);
+  text-align: center;
+}
+.lb-stat-label {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.16em;
+  color: var(--text-secondary);
+}
+.lb-stat-value {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 36px;
+  font-weight: 700;
+  color: var(--green-primary);
+  line-height: 1;
+}
+.lb-stat-sub {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.lb-stat-foot {
+  margin: 16px 0 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  text-align: center;
+  line-height: 1.55;
+  font-family: 'JetBrains Mono', monospace;
+}
+.lb-disclaimer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 32px auto 0;
+  max-width: 760px;
+  padding: 12px 18px;
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: center;
+  line-height: 1.55;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  background: rgba(11, 22, 34, 0.5);
+}
+.lb-disclaimer i { color: var(--text-secondary); font-size: 12px; }
+
+/* Card B — best calls table */
+.lb-table-wrap {
+  flex: 1;
+  overflow-y: auto;
+}
+.lb-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12.5px;
+}
+.lb-table thead th {
+  text-align: left;
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  color: var(--text-muted);
+  font-weight: 500;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-color);
+}
+.lb-table .lb-num {
+  text-align: right;
+}
+.lb-table tbody td {
+  padding: 10px 8px;
+  border-bottom: 1px solid rgba(22, 48, 64, 0.5);
+  color: var(--text-main);
+  vertical-align: middle;
+}
+.lb-table tbody tr:last-child td {
+  border-bottom: none;
+}
+.lb-ticker {
+  font-weight: 600;
+  color: var(--text-main);
+}
+.lb-multiple {
+  color: var(--green-primary);
+  font-weight: 700;
+  text-align: right;
+}
+.lb-mc-range {
+  color: var(--text-secondary);
+  text-align: right;
+  font-size: 11.5px;
+}
+.lb-verdict-badge {
+  display: inline-block;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  font-weight: 600;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+.lb-verdict-bullish    { color: #4ADE80; background: rgba(74,222,128,0.08); }
+.lb-verdict-very       { color: #39FF88; background: rgba(57,255,136,0.1); }
+.lb-verdict-moderately { color: #facc15; background: rgba(250,204,21,0.08); }
+.lb-verdict-runner     { color: #c084fc; background: rgba(192,132,252,0.1); }
+.lb-empty {
+  text-align: center;
+  padding: 28px 12px;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-family: 'Inter', sans-serif;
+  letter-spacing: 0;
+}
+
+/* Card C — recent verdicts feed */
+.lb-feed {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+}
+.lb-feed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  background: rgba(11, 22, 34, 0.5);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+}
+.lb-feed-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.lb-feed-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  white-space: nowrap;
+}
+.lb-feed-ticker {
+  font-weight: 700;
+  color: var(--text-main);
+}
+.lb-feed-meta {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+}
+.lb-feed-ago {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+}
+.lb-outcome {
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.lb-outcome i { font-size: 10px; }
+.lb-outcome-win  { color: var(--green-primary); }
+.lb-outcome-loss { color: #f87171; }
+.lb-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green-primary);
+  margin-right: 6px;
+  box-shadow: 0 0 0 0 rgba(57, 255, 136, 0.7);
+  animation: lbLivePulse 1.8s ease-out infinite;
+  vertical-align: middle;
+}
+@keyframes lbLivePulse {
+  0%   { box-shadow: 0 0 0 0 rgba(57, 255, 136, 0.55); }
+  70%  { box-shadow: 0 0 0 8px rgba(57, 255, 136, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(57, 255, 136, 0); }
+}
+.lb-link-cell { width: 28px; padding-right: 0 !important; }
+.lb-dex-link {
+  color: var(--text-muted);
+  font-size: 12px;
+  transition: color 160ms ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+.lb-dex-link:hover {
+  color: var(--green-primary);
+  background: rgba(57, 255, 136, 0.08);
+}
+
+/* 60s refresh fade — applied via .lb-refreshing on #Leader-board */
+.lb-stat-value,
+.lb-stat-sub,
+.lb-table tbody,
+.lb-feed {
+  transition: opacity 220ms ease;
+}
+.leaderboard-section.lb-refreshing .lb-stat-value,
+.leaderboard-section.lb-refreshing .lb-stat-sub,
+.leaderboard-section.lb-refreshing .lb-table tbody,
+.leaderboard-section.lb-refreshing .lb-feed {
+  opacity: 0.35;
+}
+.lb-feed-empty {
+  list-style: none;
+  text-align: center;
+  padding: 22px 12px;
+  color: var(--text-muted);
+  font-size: 13px;
+  border: 1px dashed var(--border-light);
+  border-radius: 10px;
+}
+
+@media (max-width: 980px) {
+  .leaderboard-grid { grid-template-columns: 1fr; }
+  .lb-card { min-height: 0; }
+  .leaderboard-head h2 { font-size: 34px; }
+  .leaderboard-section { padding: 72px 18px 48px; }
+}
+
+@media (max-width: 560px) {
+  .leaderboard-head h2 { font-size: 28px; }
+  .lb-stat-value { font-size: 30px; }
+  .lb-card { padding: 18px 16px; }
+}

@@ -72,6 +72,360 @@ const HANDLE_LOOKUP_TTL_MS = 10 * 60 * 1000;
 const pumpPrevTxs = new Map();
 const PUMP_PREV_MAX = 2000;
 
+// ── DexScreener live-feed caches + circuit breaker ──────────────────────────
+// The dashboard polls /api/fetch-and-ingest every 30s. Without these caches,
+// each poll hits DexScreener token-profiles + tokens + Rugcheck for ~30 mints,
+// which trips rate limits within minutes. Single-flight + stale fallback turn
+// concurrent polls into one upstream call and survive 429 storms cleanly.
+const ingestCache = new Map();          // key -> { resp, expiresAt, lastGood }
+const ingestInflight = new Map();       // key -> Promise (single-flight coalescing)
+const INGEST_TTL_MS = 20 * 1000;        // fresh window
+const INGEST_STALE_MS = 5 * 60 * 1000;  // last-good fallback window
+
+let dexBreakerOpenUntil = 0;
+let dexConsecutive429 = 0;
+const DEX_BREAKER_COOLOFF_MS = 30 * 1000;
+function noteDexResponse(status) {
+  if (status === 429) {
+    dexConsecutive429++;
+    if (dexConsecutive429 >= 2 && Date.now() >= dexBreakerOpenUntil) {
+      dexBreakerOpenUntil = Date.now() + DEX_BREAKER_COOLOFF_MS;
+      console.warn(`[dex breaker] OPEN for ${DEX_BREAKER_COOLOFF_MS / 1000}s (consecutive 429s)`);
+    }
+  } else if (status >= 200 && status < 300) {
+    if (dexConsecutive429 > 0) console.log('[dex breaker] reset (2xx after 429s)');
+    dexConsecutive429 = 0;
+  }
+}
+function dexBreakerOpen() { return Date.now() < dexBreakerOpenUntil; }
+
+// ── Track-record: AI call logger + grader ───────────────────────────────────
+// Every actionable AI verdict (BULLISH+, RUNNER CANDIDATE, MODERATELY BULLISH)
+// is parsed from the TL;DR line, persisted to storage/calls.jsonl, then graded
+// against on-chain MC by a 5-min sweep. Outcomes feed the /api/leaderboard
+// proof-layer surfaced on the landing page.
+const CALLS_FILE = 'calls.jsonl';
+const OUTCOMES_FILE = 'call-outcomes.jsonl';
+const CALL_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
+const LEADERBOARD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const GRADER_INTERVAL_MS = 5 * 60 * 1000;
+const LEADERBOARD_CACHE_TTL_MS = 60 * 1000;
+const TRACKED_VERDICTS = new Set([
+  'VERY BULLISH', 'BULLISH', 'MODERATELY BULLISH', 'RUNNER CANDIDATE',
+]);
+const CONVICTION_VERDICTS = new Set(['VERY BULLISH', 'BULLISH', 'MODERATELY BULLISH']);
+// In-memory index of all calls + their latest known outcome. Loaded once at
+// boot from storage. Each entry: see logCall() shape.
+const callsIndex = new Map(); // id -> call record (mutable: peakMc, outcome, lastChecked)
+let leaderboardCache = null;  // { payload, expiresAt }
+
+function parseMcString(raw) {
+  if (raw == null) return null;
+  const s = String(raw).trim().replace(/[$,]/g, '').toLowerCase();
+  const m = s.match(/^([0-9]*\.?[0-9]+)\s*([kmb])?/);
+  if (!m) return null;
+  const n = parseFloat(m[1]);
+  if (!isFinite(n)) return null;
+  const mult = m[2] === 'k' ? 1e3 : m[2] === 'm' ? 1e6 : m[2] === 'b' ? 1e9 : 1;
+  return Math.round(n * mult);
+}
+
+// Parse the TL;DR line emitted by the dual-track AI prompt. Expected shape:
+//   TL;DR: [LEVEL] | Score: [X/100] | Gate: [N/7 or RC: N/5] | Entry: [MC] | Target: [...] | Invalidation: <$Z MC | Size: [%]
+// Returns { verdict, score, entryMc, targetMc, invalidationMc, gate, runnerFactors, parseStatus }.
+// parseStatus is 'ok' when verdict + entryMc + invalidationMc all parsed, else 'partial'.
+function parseTldr(summary) {
+  const out = {
+    verdict: null, score: null, entryMc: null, targetMc: null,
+    invalidationMc: null, gate: null, runnerFactors: null, parseStatus: 'partial',
+  };
+  if (!summary || typeof summary !== 'string') return out;
+  const line = (summary.split(/\r?\n/).find(l => /TL;DR\s*:/i.test(l)) || '').trim();
+  if (!line) return out;
+
+  const verdictMatch = line.match(/TL;DR\s*:\s*\[?\s*(VERY BULLISH|BULLISH|MODERATELY BULLISH|RUNNER CANDIDATE|NEUTRAL|BEARISH|VERY BEARISH|AVOID)\s*\]?/i);
+  if (verdictMatch) out.verdict = verdictMatch[1].toUpperCase();
+
+  const scoreMatch = line.match(/Score\s*:\s*\[?\s*([0-9]+)\s*\/\s*100\s*\]?/i);
+  if (scoreMatch) out.score = parseInt(scoreMatch[1], 10);
+
+  const gateMatch = line.match(/Gate\s*:\s*\[?\s*([0-9]+)\s*\/\s*7\s*\]?/i);
+  if (gateMatch) out.gate = parseInt(gateMatch[1], 10);
+  const rcMatch = line.match(/RC\s*:\s*\[?\s*([0-9]+)\s*\/\s*5\s*\]?/i);
+  if (rcMatch) out.runnerFactors = parseInt(rcMatch[1], 10);
+
+  const entryMatch = line.match(/Entry\s*:\s*\[?\s*\$?([0-9.,]+\s*[kmbKMB]?)/i);
+  if (entryMatch) out.entryMc = parseMcString(entryMatch[1]);
+
+  // Target is "2x ($X→$Y MC)" or "3-5x ($X→$Y MC)" — capture the post-arrow
+  // value ($Y) which is the actual target MC, not the multiple (2 / 3-5).
+  // Fallback: last $-prefixed MC token in the Target segment.
+  const targetSegment = (line.match(/Target\s*:([^|]*)/i) || [])[1] || '';
+  const arrowMatch = targetSegment.match(/(?:→|->)\s*\$?([0-9.,]+\s*[kmbKMB]?)/i);
+  if (arrowMatch) {
+    out.targetMc = parseMcString(arrowMatch[1]);
+  } else {
+    const allDollar = [...targetSegment.matchAll(/\$([0-9.,]+\s*[kmbKMB]?)/gi)];
+    if (allDollar.length) out.targetMc = parseMcString(allDollar[allDollar.length - 1][1]);
+  }
+
+  const invMatch = line.match(/Invalidation\s*:\s*[<>]?\s*\$?([0-9.,]+\s*[kmbKMB]?)/i);
+  if (invMatch) out.invalidationMc = parseMcString(invMatch[1]);
+
+  if (out.verdict && out.entryMc && out.invalidationMc) out.parseStatus = 'ok';
+  return out;
+}
+
+// Don't log a duplicate call for the same CA if we've already logged one
+// recently and it's still OPEN — the user is just re-running analysis.
+const CALL_DEDUPE_MS = 60 * 60 * 1000;
+function findRecentOpenCall(ca) {
+  if (!ca) return null;
+  const cutoff = Date.now() - CALL_DEDUPE_MS;
+  for (const rec of callsIndex.values()) {
+    if (rec.ca === ca && rec.outcome === 'OPEN' && rec.ts >= cutoff) return rec;
+  }
+  return null;
+}
+
+function logCall(annotated, summary) {
+  try {
+    if (!annotated || !annotated.baseTokenAddress) return;
+    const parsed = parseTldr(summary);
+    if (!parsed.verdict || !TRACKED_VERDICTS.has(parsed.verdict)) return;
+    const fallbackEntry = Number(annotated.fdv) > 0 ? Math.round(Number(annotated.fdv)) : null;
+    const entryMc = parsed.entryMc || fallbackEntry;
+    if (!entryMc) return;
+
+    const dup = findRecentOpenCall(annotated.baseTokenAddress);
+    if (dup) {
+      console.log(`[track-record] skip dup call for ${annotated.symbol} (existing OPEN ${Math.round((Date.now() - dup.ts) / 60000)}m old)`);
+      return;
+    }
+
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const record = {
+      id,
+      ts: Date.now(),
+      ca: annotated.baseTokenAddress,
+      chain: annotated.chainId || 'solana',
+      symbol: annotated.symbol || '',
+      name: annotated.name || '',
+      verdict: parsed.verdict,
+      score: parsed.score != null ? parsed.score : (Number.isFinite(annotated.score) ? annotated.score : null),
+      entryMc,
+      targetMc: parsed.targetMc || null,
+      invalidationMc: parsed.invalidationMc || Math.round(entryMc * 0.5),
+      gate: parsed.gate,
+      runnerFactors: parsed.runnerFactors,
+      parseStatus: parsed.parseStatus,
+      peakMc: entryMc,
+      outcome: 'OPEN',
+      lastChecked: Date.now(),
+    };
+    // Disk first so the JSONL is the authoritative log — if the write fails
+    // we bail rather than leaving in-memory state ahead of disk.
+    try {
+      fs.appendFileSync(path.join(STORAGE, CALLS_FILE), JSON.stringify(record) + '\n');
+    } catch (err) {
+      console.warn('[track-record] failed to persist call:', err.message);
+      return;
+    }
+    callsIndex.set(id, record);
+    leaderboardCache = null;
+    console.log(`[track-record] logged ${record.verdict} call for ${record.symbol} @ $${record.entryMc} (inv <$${record.invalidationMc})`);
+  } catch (err) {
+    console.warn('[track-record] logCall failed:', err && err.message);
+  }
+}
+
+function loadCallsFromDisk() {
+  try {
+    const callsPath = path.join(STORAGE, CALLS_FILE);
+    if (fs.existsSync(callsPath)) {
+      const lines = fs.readFileSync(callsPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const rec = JSON.parse(line);
+          if (rec && rec.id) {
+            callsIndex.set(rec.id, {
+              ...rec,
+              peakMc: rec.peakMc || rec.entryMc,
+              outcome: rec.outcome || 'OPEN',
+              lastChecked: rec.lastChecked || rec.ts,
+            });
+          }
+        } catch (_) {}
+      }
+    }
+    const outcomesPath = path.join(STORAGE, OUTCOMES_FILE);
+    if (fs.existsSync(outcomesPath)) {
+      const lines = fs.readFileSync(outcomesPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const ev = JSON.parse(line);
+          const rec = ev && ev.id ? callsIndex.get(ev.id) : null;
+          if (rec) {
+            if (ev.peakMc && ev.peakMc > rec.peakMc) rec.peakMc = ev.peakMc;
+            if (ev.outcome && ev.outcome !== 'OPEN') rec.outcome = ev.outcome;
+            rec.lastChecked = ev.ts || rec.lastChecked;
+          }
+        } catch (_) {}
+      }
+    }
+    console.log(`[track-record] loaded ${callsIndex.size} historical calls`);
+  } catch (err) {
+    console.warn('[track-record] loadCallsFromDisk failed:', err && err.message);
+  }
+}
+
+function writeOutcomeEvent(ev) {
+  try {
+    fs.appendFile(path.join(STORAGE, OUTCOMES_FILE), JSON.stringify(ev) + '\n', (err) => {
+      if (err) console.warn('[track-record] outcome write failed:', err.message);
+    });
+  } catch (_) {}
+}
+
+async function gradeOpenCalls() {
+  try {
+    if (dexBreakerOpen()) {
+      console.log('[grader] skipping sweep — DexScreener breaker open');
+      return;
+    }
+    const now = Date.now();
+    const open = [];
+    for (const rec of callsIndex.values()) {
+      if (rec.outcome && rec.outcome !== 'OPEN') continue;
+      if (now - rec.ts > CALL_EXPIRY_MS) {
+        rec.outcome = 'EXPIRED';
+        writeOutcomeEvent({ id: rec.id, ts: now, outcome: 'EXPIRED', peakMc: rec.peakMc });
+        leaderboardCache = null;
+        continue;
+      }
+      if (rec.parseStatus !== 'ok') continue;
+      if (!rec.ca) continue;
+      open.push(rec);
+    }
+    if (open.length === 0) return;
+
+    // Batch CAs 30 per request (DexScreener tokens endpoint supports this).
+    let graded = 0;
+    for (let i = 0; i < open.length; i += 30) {
+      const batch = open.slice(i, i + 30);
+      const url = `https://api.dexscreener.com/latest/dex/tokens/${batch.map(r => r.ca).join(',')}`;
+      try {
+        const r = await fetch(url, { timeout: 15000, headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
+        noteDexResponse(r.status);
+        if (!r.ok) continue;
+        const data = await r.json();
+        const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+        // Pick the most-liquid pair per CA.
+        const byCa = new Map();
+        for (const p of pairs) {
+          const addr = p && p.baseToken && p.baseToken.address;
+          if (!addr) continue;
+          const liq = Number(p.liquidity && p.liquidity.usd || 0);
+          const prev = byCa.get(addr);
+          if (!prev || liq > prev._liq) byCa.set(addr, { ...p, _liq: liq });
+        }
+        for (const rec of batch) {
+          const p = byCa.get(rec.ca);
+          if (!p) continue;
+          const mc = Number(p.fdv || p.marketCap || 0);
+          if (!mc) continue;
+          if (mc > rec.peakMc) rec.peakMc = mc;
+          rec.lastChecked = Date.now();
+
+          const winMultiple = rec.verdict === 'RUNNER CANDIDATE' ? 3 : 2;
+          if (mc >= rec.entryMc * winMultiple) {
+            rec.outcome = 'WIN';
+            writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'WIN', peakMc: rec.peakMc, currentMc: mc });
+            graded++;
+            leaderboardCache = null;
+          } else if (mc <= rec.invalidationMc) {
+            rec.outcome = 'LOSS';
+            writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'LOSS', peakMc: rec.peakMc, currentMc: mc });
+            graded++;
+            leaderboardCache = null;
+          }
+        }
+      } catch (err) {
+        console.warn('[grader] batch fetch failed:', err && err.message);
+      }
+    }
+    if (open.length) console.log(`[grader] sweep ${open.length} open calls, ${graded} graded`);
+  } catch (err) {
+    console.warn('[grader] sweep error:', err && err.message);
+  }
+}
+
+function buildLeaderboardPayload() {
+  const now = Date.now();
+  const cutoff = now - LEADERBOARD_WINDOW_MS;
+  const records = [];
+  for (const rec of callsIndex.values()) {
+    if (rec.ts < cutoff) continue;
+    if (rec.parseStatus !== 'ok') continue;
+    records.push(rec);
+  }
+  const totals = {
+    conviction: { calls: 0, wins: 0, losses: 0, winRate: 0 },
+    runner: { calls: 0, wins: 0, losses: 0, winRate: 0 },
+  };
+  for (const rec of records) {
+    const bucket = rec.verdict === 'RUNNER CANDIDATE' ? totals.runner : totals.conviction;
+    bucket.calls++;
+    if (rec.outcome === 'WIN') bucket.wins++;
+    else if (rec.outcome === 'LOSS') bucket.losses++;
+  }
+  for (const k of ['conviction', 'runner']) {
+    const b = totals[k];
+    const decided = b.wins + b.losses;
+    b.winRate = decided > 0 ? b.wins / decided : 0;
+  }
+
+  const decided = records.filter(r => r.outcome === 'WIN' || r.outcome === 'LOSS');
+  const topPicks = records
+    .filter(r => r.peakMc && r.entryMc)
+    .map(r => ({
+      symbol: r.symbol,
+      name: r.name,
+      ca: r.ca,
+      verdict: r.verdict,
+      entryMc: r.entryMc,
+      peakMc: r.peakMc,
+      multiple: r.peakMc / r.entryMc,
+      outcome: r.outcome,
+      ts: r.ts,
+    }))
+    .sort((a, b) => b.multiple - a.multiple)
+    .slice(0, 10);
+
+  const recent = decided
+    .slice()
+    .sort((a, b) => (b.lastChecked || b.ts) - (a.lastChecked || a.ts))
+    .slice(0, 8)
+    .map(r => ({
+      symbol: r.symbol,
+      verdict: r.verdict,
+      outcome: r.outcome,
+      multiple: r.peakMc && r.entryMc ? r.peakMc / r.entryMc : null,
+      ts: r.lastChecked || r.ts,
+    }));
+
+  return {
+    ok: true,
+    windowDays: Math.round(LEADERBOARD_WINDOW_MS / (24 * 60 * 60 * 1000)),
+    generatedAt: now,
+    totals,
+    topPicks,
+    recent,
+  };
+}
+
 function cacheGet(map, key) {
   const v = map.get(key);
   if (!v) return null;
@@ -90,6 +444,24 @@ let jupiterCache = {
   lastFetch: 0,
 };
 
+// Per-mint Rugcheck cache. Memecoin rug attributes (LP locked, dev wallet %,
+// top holders) don't change minute-to-minute, so 5-minute TTL is safe; the
+// next cycle would still catch any real change. Negative cache stops a
+// missing/failing mint from being retried 30 times per polling cycle.
+const rugcheckCache = new Map();
+const RUGCHECK_TTL_MS = 5 * 60 * 1000;
+const RUGCHECK_NEG_TTL_MS = 60 * 1000;
+const RUGCHECK_CACHE_MAX = 5000;
+function rugcheckCacheSet(mint, value, ttl) {
+  rugcheckCache.set(mint, { value, expiresAt: Date.now() + ttl });
+  if (rugcheckCache.size > RUGCHECK_CACHE_MAX) {
+    const now = Date.now();
+    for (const [k, v] of rugcheckCache) {
+      if (v.expiresAt < now) rugcheckCache.delete(k);
+    }
+  }
+}
+
 async function fetchRugcheck(mint, ageMinutes) {
   if (!mint) {
     console.warn('Rugcheck: no mint address, skipping');
@@ -98,6 +470,11 @@ async function fetchRugcheck(mint, ageMinutes) {
   if (typeof ageMinutes === 'number' && ageMinutes <= 5) {
     console.warn('Rugcheck: token too fresh (<5min), skipping');
     return null;
+  }
+
+  const cached = rugcheckCache.get(mint);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
   }
 
   try {
@@ -167,7 +544,7 @@ async function fetchRugcheck(mint, ageMinutes) {
       topHolderShare,
     });
 
-    return {
+    const result = {
       lpLocked,
       contractRenounced,
       devWalletPct,
@@ -175,8 +552,11 @@ async function fetchRugcheck(mint, ageMinutes) {
       insiderWallets,
       rugcheckScore,
     };
+    rugcheckCacheSet(mint, result, RUGCHECK_TTL_MS);
+    return result;
   } catch (err) {
     console.warn('Rugcheck failed:', err.message);
+    rugcheckCacheSet(mint, null, RUGCHECK_NEG_TTL_MS);
     return null;
   }
 }
@@ -1201,48 +1581,53 @@ app.post('/api/ingest-token', (req, res) => {
 });
 
 
-// Fetch latest tokens from external sources and ingest into storage
-app.get('/api/fetch-and-ingest', async (req, res) => {
-  const source = req.query.source;
-  const q = req.query.q || '';
-  if (!source) return res.status(400).json({ error: 'missing source' });
+// Internal pipeline: upstream fetch + normalize + enrich + annotate.
+// Returns the full payload (pre-pagination). Errors thrown here are caught by
+// the route wrapper, which decides between propagating or serving stale cache.
+async function _runFetchAndIngest(source, q) {
+  let fetched = null;
+  if (source === 'dex') {
+    let rawPairs = [];
 
-  try {
-    let fetched = null;
-    if (source === 'dex') {
-      let rawPairs = [];
-
-      if (q && q !== 'new' && q !== '') {
-        // Custom query: use search API directly
-        const url = `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`;
-        console.log('Fetching from DexScreener search:', url);
-        const r = await fetch(url, { timeout: 15000, headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
-        const text = await r.text();
-        try {
-          const data = JSON.parse(text);
-          rawPairs = Array.isArray(data.pairs) ? data.pairs : [];
-        } catch (parseErr) {
-          console.error('DexScreener search returned invalid JSON:', text.slice(0, 400));
-          throw new Error(`DexScreener search failed: ${parseErr.message}`);
-        }
-      } else {
-        // No query: use token-profiles endpoint to discover the newest listed tokens,
-        // then enrich with pair data via the tokens endpoint.
+    if (q && q !== 'new' && q !== '') {
+      // Custom query: use search API directly
+      if (dexBreakerOpen()) {
+        const err = new Error('DexScreener breaker open');
+        err.breakerOpen = true;
+        throw err;
+      }
+      const url = `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`;
+      console.log('Fetching from DexScreener search:', url);
+      const r = await fetch(url, { timeout: 15000, headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
+      noteDexResponse(r.status);
+      const text = await r.text();
+      try {
+        const data = JSON.parse(text);
+        rawPairs = Array.isArray(data.pairs) ? data.pairs : [];
+      } catch (parseErr) {
+        console.error('DexScreener search returned invalid JSON:', text.slice(0, 400));
+        throw new Error(`DexScreener search failed: ${parseErr.message}`);
+      }
+    } else {
+      // No query: token-profiles → tokens lookup. Both gated by the breaker.
+      if (!dexBreakerOpen()) {
         try {
           console.log('Fetching latest token profiles from DexScreener...');
           const profilesRes = await fetch('https://api.dexscreener.com/token-profiles/latest/v1', {
             timeout: 15000,
             headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' }
           });
+          noteDexResponse(profilesRes.status);
           if (profilesRes.ok) {
             const profiles = await profilesRes.json();
             const tokenAddresses = Array.isArray(profiles)
               ? profiles.slice(0, 30).map(p => p.tokenAddress).filter(Boolean)
               : [];
             console.log('Got', tokenAddresses.length, 'addresses from token profiles');
-            if (tokenAddresses.length > 0) {
+            if (tokenAddresses.length > 0 && !dexBreakerOpen()) {
               const tokensUrl = `https://api.dexscreener.com/latest/dex/tokens/${tokenAddresses.join(',')}`;
               const tokensRes = await fetch(tokensUrl, { timeout: 15000, headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
+              noteDexResponse(tokensRes.status);
               if (tokensRes.ok) {
                 const tokensData = await tokensRes.json();
                 rawPairs = Array.isArray(tokensData.pairs) ? tokensData.pairs : [];
@@ -1250,359 +1635,387 @@ app.get('/api/fetch-and-ingest', async (req, res) => {
               }
             }
           } else {
-            console.warn('Token profiles endpoint returned', profilesRes.status, '- will use fallback search');
+            console.warn('Token profiles endpoint returned', profilesRes.status, '- will try single-query fallback');
           }
         } catch (profilesErr) {
-          console.warn('Token profiles fetch failed:', profilesErr.message, '- falling back to search');
+          console.warn('Token profiles fetch failed:', profilesErr.message, '- will try single-query fallback');
         }
-
-        // Fallback: multi-query search when profiles returned nothing
-        if (rawPairs.length === 0) {
-          const fallbackQueries = ['solana', 'meme', 'pump'];
-          const seen = new Set();
-          for (const fq of fallbackQueries) {
-            try {
-              const r = await fetch(`https://api.dexscreener.com/latest/dex/search?q=${fq}`, {
-                timeout: 10000,
-                headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' }
-              });
-              if (!r.ok) continue;
-              const data = await r.json();
-              if (Array.isArray(data.pairs)) {
-                data.pairs.forEach(p => {
-                  if (!p) return;
-                  const id = (p.pairAddress || '').toLowerCase();
-                  if (id && !seen.has(id)) { seen.add(id); rawPairs.push(p); }
-                });
-              }
-            } catch (e) {
-              console.warn('Fallback search failed for', fq, e.message);
-            }
-          }
-          console.log('Fallback search got', rawPairs.length, 'pairs');
-        }
+      } else {
+        console.warn('[dex breaker] skipping token-profiles fetch');
       }
 
-      // Deduplicate by pair address and sort newest first
-      const seenIds = new Set();
-      const deduped = rawPairs.filter(p => {
-        if (!p) return false;
-        const id = (p.pairAddress || (p.baseToken && p.baseToken.address) || '').toString().toLowerCase();
-        if (!id || seenIds.has(id)) return false;
-        seenIds.add(id);
-        return true;
-      }).sort((a, b) => (b.pairCreatedAt || 0) - (a.pairCreatedAt || 0));
-
-      fetched = { pairs: deduped.slice(0, 200) };
-      console.log('DexScreener pairs obtained:', fetched.pairs.length);
-    } else if (source === 'pump') {
-      // Pump.fun: Fetch tokens and enrich with DexScreener data
-      console.log('Fetching from Pump.fun via api-server...');
-      
-      try {
-        // Step 1: Get fresh tokens from Pump.fun
-        const url = `https://frontend-api-v3.pump.fun/coins?offset=0&limit=50&sort=created_timestamp&order=DESC&includeNsfw=false&_=${Date.now()}`;
-        console.log('Fetching from Pump.fun:', url);
-        
-        const r = await fetch(url, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0',
-            'Accept': 'application/json',
-            'Cache-Control': 'no-cache',
-          },
-          timeout: 15000
-        });
-        
-        if (!r.ok) {
-          throw new Error(`Pump.fun API returned status ${r.status}`);
-        }
-        
-        const coins = await r.json();
-        console.log('Pump.fun response received:', Array.isArray(coins) ? coins.length : 0, 'coins');
-        
-        if (!Array.isArray(coins) || coins.length === 0) {
-          return res.status(404).json({ 
-            error: 'No tokens found from Pump.fun', 
-            message: 'Pump.fun API returned no tokens. Try again in a moment.'
-          });
-        }
-        
-        // Step 2: Get token addresses for DexScreener lookup
-        const tokenAddresses = coins
-          .filter(c => !c.is_banned && c.mint)
-          .slice(0, 30) // Limit to 30 for performance
-          .map(c => c.mint);
-        
-        console.log('Looking up', tokenAddresses.length, 'tokens on DexScreener for real-time data...');
-        
-        // Step 3: Fetch real-time data from DexScreener
-        let dexData = {};
+      // Single-query fallback (only one — multi-query storm against the same
+      // rate-limited host was making 429s worse). If this still returns
+      // nothing and we have a stale cache, the route wrapper serves stale.
+      if (rawPairs.length === 0 && !dexBreakerOpen()) {
         try {
-          const dexUrl = `https://api.dexscreener.com/latest/dex/tokens/${tokenAddresses.join(',')}`;
-          const dexRes = await fetch(dexUrl, { timeout: 10000 });
-          if (dexRes.ok) {
-            const dexJson = await dexRes.json();
-            if (dexJson.pairs && Array.isArray(dexJson.pairs)) {
-              // Index by token address for quick lookup
-              dexJson.pairs.forEach(pair => {
-                const addr = pair.baseToken?.address;
-                if (addr) {
-                  dexData[addr] = pair;
-                }
-              });
-              console.log('Got DexScreener data for', Object.keys(dexData).length, 'tokens');
+          const r = await fetch('https://api.dexscreener.com/latest/dex/search?q=solana', {
+            timeout: 10000,
+            headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' }
+          });
+          noteDexResponse(r.status);
+          if (r.ok) {
+            const data = await r.json();
+            if (Array.isArray(data.pairs)) rawPairs = data.pairs;
+          }
+          console.log('Single-query fallback got', rawPairs.length, 'pairs');
+        } catch (e) {
+          console.warn('Single-query fallback failed:', e.message);
+        }
+      }
+    }
+
+    // Deduplicate by pair address and sort newest first
+    const seenIds = new Set();
+    const deduped = rawPairs.filter(p => {
+      if (!p) return false;
+      const id = (p.pairAddress || (p.baseToken && p.baseToken.address) || '').toString().toLowerCase();
+      if (!id || seenIds.has(id)) return false;
+      seenIds.add(id);
+      return true;
+    }).sort((a, b) => (b.pairCreatedAt || 0) - (a.pairCreatedAt || 0));
+
+    fetched = { pairs: deduped.slice(0, 200) };
+    console.log('DexScreener pairs obtained:', fetched.pairs.length);
+  } else if (source === 'pump') {
+    // Pump.fun: Fetch tokens and enrich with DexScreener data
+    console.log('Fetching from Pump.fun via api-server...');
+
+    // Step 1: Get fresh tokens from Pump.fun
+    const url = `https://frontend-api-v3.pump.fun/coins?offset=0&limit=50&sort=created_timestamp&order=DESC&includeNsfw=false&_=${Date.now()}`;
+    console.log('Fetching from Pump.fun:', url);
+
+    const r = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        'Accept': 'application/json',
+        'Cache-Control': 'no-cache',
+      },
+      timeout: 15000
+    });
+
+    if (!r.ok) {
+      throw new Error(`Pump.fun API returned status ${r.status}`);
+    }
+
+    const coins = await r.json();
+    console.log('Pump.fun response received:', Array.isArray(coins) ? coins.length : 0, 'coins');
+
+    if (!Array.isArray(coins) || coins.length === 0) {
+      const err = new Error('Pump.fun API returned no tokens. Try again in a moment.');
+      err.statusCode = 404;
+      throw err;
+    }
+
+    // Step 2: Get token addresses for DexScreener lookup
+    const tokenAddresses = coins
+      .filter(c => !c.is_banned && c.mint)
+      .slice(0, 30)
+      .map(c => c.mint);
+
+    console.log('Looking up', tokenAddresses.length, 'tokens on DexScreener for real-time data...');
+
+    // Step 3: Fetch real-time data from DexScreener (gated by breaker)
+    let dexData = {};
+    if (tokenAddresses.length > 0 && !dexBreakerOpen()) {
+      try {
+        const dexUrl = `https://api.dexscreener.com/latest/dex/tokens/${tokenAddresses.join(',')}`;
+        const dexRes = await fetch(dexUrl, { timeout: 10000 });
+        noteDexResponse(dexRes.status);
+        if (dexRes.ok) {
+          const dexJson = await dexRes.json();
+          if (dexJson.pairs && Array.isArray(dexJson.pairs)) {
+            dexJson.pairs.forEach(pair => {
+              const addr = pair.baseToken?.address;
+              if (addr) dexData[addr] = pair;
+            });
+            console.log('Got DexScreener data for', Object.keys(dexData).length, 'tokens');
+          }
+        }
+      } catch (dexErr) {
+        console.warn('DexScreener lookup failed (non-critical):', dexErr.message);
+      }
+    } else if (dexBreakerOpen()) {
+      console.warn('[dex breaker] skipping pump DexScreener enrichment');
+    }
+
+    // Step 4: Map Pump.fun coins with DexScreener data
+    fetched = { pairs: coins
+      .filter(c => !c.is_banned)
+      .map(c => {
+        const dexPair = dexData[c.mint];
+
+        return {
+          baseToken: {
+            address: c.mint,
+            name: c.name || 'Unknown',
+            symbol: c.symbol || '?'
+          },
+          pairAddress: c.mint,
+          chainId: 'solana',
+          // pump.fun returns created_timestamp in ms. Defensive: anything
+          // small enough to be Unix seconds gets promoted.
+          pairCreatedAt: (() => {
+            const ts = Number(c.created_timestamp);
+            if (!Number.isFinite(ts) || ts <= 0) return null;
+            return ts < 1e11 ? ts * 1000 : ts;
+          })(),
+
+          info: {
+            imageUrl: c.image_uri || (dexPair && dexPair.info && dexPair.info.imageUrl) || null,
+            description: c.description || null,
+            socials: [
+              c.twitter ? { type: 'twitter', url: c.twitter } : null,
+              c.telegram ? { type: 'telegram', url: c.telegram } : null
+            ].filter(Boolean),
+            websites: c.website ? [{ url: c.website }] : []
+          },
+
+          priceUsd: dexPair?.priceUsd || null,
+          volume24h: dexPair?.volume?.h24 || 0,
+          liquidityUsd: dexPair?.liquidity?.usd || 0,
+          fdv: dexPair?.fdv || c.usd_market_cap || c.market_cap || 0,
+
+          txns: dexPair?.txns || {
+            h24: {
+              buys: c.reply_count || 0,
+              sells: 0
             }
-          }
-        } catch (dexErr) {
-          console.warn('DexScreener lookup failed (non-critical):', dexErr.message);
-        }
-        
-        // Step 4: Map Pump.fun coins with DexScreener data
-        fetched = { pairs: coins
-          .filter(c => !c.is_banned)
-          .map(c => {
-            const dexPair = dexData[c.mint];
-            
-            return {
-              // Basic token info from Pump.fun
-              baseToken: {
-                address: c.mint,
-                name: c.name || 'Unknown',
-                symbol: c.symbol || '?'
-              },
-              pairAddress: c.mint,
-              chainId: 'solana',
-              // pump.fun returns created_timestamp in ms. Be defensive: anything
-              // small enough to be Unix seconds gets promoted, otherwise keep
-              // as-is. The old `* 1000` unconditionally turned ms into 1e15
-              // (year 58000) which produced "-1779828711669s ago" in the UI.
-              pairCreatedAt: (() => {
-                const ts = Number(c.created_timestamp);
-                if (!Number.isFinite(ts) || ts <= 0) return null;
-                return ts < 1e11 ? ts * 1000 : ts;
-              })(),
+          },
 
-              // Image - try multiple sources
-              info: {
-                imageUrl: c.image_uri || (dexPair && dexPair.info && dexPair.info.imageUrl) || null,
-                description: c.description || null,
-                socials: [
-                  c.twitter ? { type: 'twitter', url: c.twitter } : null,
-                  c.telegram ? { type: 'telegram', url: c.telegram } : null
-                ].filter(Boolean),
-                websites: c.website ? [{ url: c.website }] : []
-              },
-              
-              // Real-time data from DexScreener (if available)
-              priceUsd: dexPair?.priceUsd || null,
-              volume24h: dexPair?.volume?.h24 || 0,
-              liquidityUsd: dexPair?.liquidity?.usd || 0,
-              fdv: dexPair?.fdv || c.usd_market_cap || c.market_cap || 0,
-              
-              // Transaction data
-              txns: dexPair?.txns || {
-                h24: {
-                  buys: c.reply_count || 0,
-                  sells: 0
-                }
-              },
-              
-              // Store original data
-              _pumpfun: c,
-              _hasDexData: !!dexPair
-            };
-          })
+          _pumpfun: c,
+          _hasDexData: !!dexPair
         };
-        
-        console.log('Mapped', fetched.pairs.length, 'Pump.fun tokens');
-        console.log('Tokens with real-time data:', fetched.pairs.filter(p => p._hasDexData).length);
-        
-      } catch (err) {
-        console.error('Pump.fun API failed:', err.message);
-        return res.status(500).json({ 
-          error: 'Failed to fetch from Pump.fun', 
-          details: err.message,
-          message: 'Could not connect to Pump.fun API. Try again in a moment.'
-        });
-      }
-    } else {
-      return res.status(400).json({ error: 'unknown source' });
+      })
+    };
+
+    console.log('Mapped', fetched.pairs.length, 'Pump.fun tokens');
+    console.log('Tokens with real-time data:', fetched.pairs.filter(p => p._hasDexData).length);
+  } else {
+    const err = new Error('unknown source');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // Normalize and ingest items where possible
+  let items = [];
+  if (fetched) {
+    if (source === 'dex') {
+      const arr = Array.isArray(fetched) ? fetched : (Array.isArray(fetched.pairs) ? fetched.pairs : (Array.isArray(fetched.results) ? fetched.results : []));
+      items = arr.map(p => {
+        const info = p.info || {};
+        const socials = info.socials || [];
+        const websites = info.websites || [];
+        const twitterLink = socials.find(s => s.type && s.type.toLowerCase().includes('twitter'));
+        const telegramLink = socials.find(s => s.type && s.type.toLowerCase().includes('telegram'));
+        const websiteLink = websites.length > 0 ? websites[0] : (info.website || null);
+
+        return {
+          symbol: p.baseToken && p.baseToken.symbol || p.baseToken && p.baseToken.name || p.tokenSymbol || null,
+          name: p.baseToken && p.baseToken.name || p.tokenName || null,
+          baseSymbol: p.baseToken && p.baseToken.symbol || null,
+          quoteSymbol: p.quoteToken && p.quoteToken.symbol || null,
+          pairAddress: p.pairAddress || (p.pair && p.pair.address) || null,
+          baseTokenAddress: p.baseToken && p.baseToken.address || null,
+          chainId: p.chainId || p.chain || null,
+          priceUsd: p.priceUsd || p.priceNative || null,
+          volume24h: (p.volume && p.volume.h24) || p.volume24h || null,
+          liquidityUsd: (p.liquidity && (p.liquidity.usd || p.liquidityUsd)) || p.liquidityUsd || null,
+          fdv: p.fdv || p.marketCap || null,
+          pairCreatedAt: p.pairCreatedAt || null,
+          txns: p.txns || null,
+          imageUrl: info.imageUrl || (p.baseToken && p.baseToken.image) || null,
+          twitter: twitterLink ? twitterLink.url : null,
+          telegram: telegramLink ? telegramLink.url : null,
+          website: typeof websiteLink === 'string' ? websiteLink : (websiteLink && websiteLink.url) || null,
+          description: info.description || null,
+          raw: p
+        };
+      }).filter(x => x && x.symbol);
+      items = items.filter(item => Number(item.fdv || 0) >= 10000);
+    } else if (source === 'pump') {
+      const arr = Array.isArray(fetched.pairs) ? fetched.pairs : [];
+      items = arr.map(p => {
+        const info = p.info || {};
+        const socials = info.socials || [];
+        const websites = info.websites || [];
+        const twitterLink = socials.find(s => s.type && s.type.toLowerCase().includes('twitter'));
+        const telegramLink = socials.find(s => s.type && s.type.toLowerCase().includes('telegram'));
+        const websiteLink = websites.length > 0 ? websites[0] : null;
+        return {
+          symbol: (p.baseToken && p.baseToken.symbol) || p.symbol || '?',
+          name: (p.baseToken && p.baseToken.name) || p.name || 'Unknown',
+          baseSymbol: (p.baseToken && p.baseToken.symbol) || null,
+          quoteSymbol: null,
+          pairAddress: p.pairAddress || null,
+          baseTokenAddress: (p.baseToken && p.baseToken.address) || p.pairAddress || null,
+          chainId: p.chainId || 'solana',
+          priceUsd: p.priceUsd || null,
+          volume24h: p.volume24h || 0,
+          liquidityUsd: p.liquidityUsd || 0,
+          fdv: p.fdv || 0,
+          pairCreatedAt: p.pairCreatedAt || null,
+          txns: p.txns || null,
+          imageUrl: info.imageUrl || null,
+          twitter: twitterLink ? twitterLink.url : null,
+          telegram: telegramLink ? telegramLink.url : null,
+          website: typeof websiteLink === 'string' ? websiteLink : (websiteLink && websiteLink.url) || null,
+          description: info.description || null,
+          raw: p
+        };
+      }).filter(x => x && x.symbol);
+    } else if (Array.isArray(fetched)) items = fetched;
+    else if (Array.isArray(fetched.pairs)) items = fetched.pairs;
+    else if (Array.isArray(fetched.results)) items = fetched.results;
+    else if (Array.isArray(fetched.tokens)) items = fetched.tokens;
+    else items = [fetched];
+  }
+
+  const out = path.join(STORAGE, 'tokens.jsonl');
+  let ingested = 0;
+  const mappedItems = [];
+  for (const it of items) {
+    if (it && it.symbol) {
+      mappedItems.push(it);
+      const line = JSON.stringify({ receivedAt: Date.now(), source, payload: it });
+      fs.appendFileSync(out, line + '\n');
+      ingested++;
     }
+  }
 
-    // Normalize and ingest items where possible
-    let items = [];
-    if (fetched) {
-      // DexScreener commonly returns an array of pair objects for searches
-      if (source === 'dex') {
-        const arr = Array.isArray(fetched) ? fetched : (Array.isArray(fetched.pairs) ? fetched.pairs : (Array.isArray(fetched.results) ? fetched.results : []));
-        items = arr.map(p => {
-          // Extract social links and info
-          const info = p.info || {};
-          const socials = info.socials || [];
-          const websites = info.websites || [];
-          
-          // Find specific social links
-          const twitterLink = socials.find(s => s.type && s.type.toLowerCase().includes('twitter'));
-          const telegramLink = socials.find(s => s.type && s.type.toLowerCase().includes('telegram'));
-          const websiteLink = websites.length > 0 ? websites[0] : (info.website || null);
-          
-          return {
-            symbol: p.baseToken && p.baseToken.symbol || p.baseToken && p.baseToken.name || p.tokenSymbol || null,
-            name: p.baseToken && p.baseToken.name || p.tokenName || null,
-            baseSymbol: p.baseToken && p.baseToken.symbol || null,
-            quoteSymbol: p.quoteToken && p.quoteToken.symbol || null,
-            pairAddress: p.pairAddress || (p.pair && p.pair.address) || null,
-            baseTokenAddress: p.baseToken && p.baseToken.address || null,
-            chainId: p.chainId || p.chain || null,
-            priceUsd: p.priceUsd || p.priceNative || null,
-            volume24h: (p.volume && p.volume.h24) || p.volume24h || null,
-            liquidityUsd: (p.liquidity && (p.liquidity.usd || p.liquidityUsd)) || p.liquidityUsd || null,
-            fdv: p.fdv || p.marketCap || null,
-            pairCreatedAt: p.pairCreatedAt || null,
-            // Transaction data
-            txns: p.txns || null,
-            // Image/Logo
-            imageUrl: info.imageUrl || (p.baseToken && p.baseToken.image) || null,
-            // Social links
-            twitter: twitterLink ? twitterLink.url : null,
-            telegram: telegramLink ? telegramLink.url : null,
-            website: typeof websiteLink === 'string' ? websiteLink : (websiteLink && websiteLink.url) || null,
-            // Description
-            description: info.description || null,
-            raw: p
-          };
-        }).filter(x => x && x.symbol);
-        items = items.filter(item => Number(item.fdv || 0) >= 10000);
-      } else if (source === 'pump') {
-        // Normalize pump.fun pairs to the same flat shape the frontend expects
-        const arr = Array.isArray(fetched.pairs) ? fetched.pairs : [];
-        items = arr.map(p => {
-          const info = p.info || {};
-          const socials = info.socials || [];
-          const websites = info.websites || [];
-          const twitterLink = socials.find(s => s.type && s.type.toLowerCase().includes('twitter'));
-          const telegramLink = socials.find(s => s.type && s.type.toLowerCase().includes('telegram'));
-          const websiteLink = websites.length > 0 ? websites[0] : null;
-          return {
-            symbol: (p.baseToken && p.baseToken.symbol) || p.symbol || '?',
-            name: (p.baseToken && p.baseToken.name) || p.name || 'Unknown',
-            baseSymbol: (p.baseToken && p.baseToken.symbol) || null,
-            quoteSymbol: null,
-            pairAddress: p.pairAddress || null,
-            baseTokenAddress: (p.baseToken && p.baseToken.address) || p.pairAddress || null,
-            chainId: p.chainId || 'solana',
-            priceUsd: p.priceUsd || null,
-            volume24h: p.volume24h || 0,
-            liquidityUsd: p.liquidityUsd || 0,
-            fdv: p.fdv || 0,
-            pairCreatedAt: p.pairCreatedAt || null,
-            txns: p.txns || null,
-            imageUrl: info.imageUrl || null,
-            twitter: twitterLink ? twitterLink.url : null,
-            telegram: telegramLink ? telegramLink.url : null,
-            website: typeof websiteLink === 'string' ? websiteLink : (websiteLink && websiteLink.url) || null,
-            description: info.description || null,
-            raw: p
-          };
-        }).filter(x => x && x.symbol);
-      } else if (Array.isArray(fetched)) items = fetched;
-      else if (Array.isArray(fetched.pairs)) items = fetched.pairs;
-      else if (Array.isArray(fetched.results)) items = fetched.results;
-      else if (Array.isArray(fetched.tokens)) items = fetched.tokens;
-      else items = [fetched];
+  console.log('Mapped', mappedItems.length, 'items for preview');
+
+  // Pump.fun-only signals: name collisions + first-activity transitions.
+  let collisionCount = 0;
+  let justActivatedCount = 0;
+  if (source === 'pump') {
+    const nameKeyCount = new Map();
+    for (const it of mappedItems) {
+      const key = `${String(it.name || '').toLowerCase()}|${String(it.symbol || '').toLowerCase()}`;
+      nameKeyCount.set(key, (nameKeyCount.get(key) || 0) + 1);
     }
-
-    const out = path.join(STORAGE, 'tokens.jsonl');
-    let ingested = 0;
-    const mappedItems = [];
-    for (const it of items) {
-      if (it && it.symbol) {
-        mappedItems.push(it);
-        const line = JSON.stringify({ receivedAt: Date.now(), source, payload: it });
-        fs.appendFileSync(out, line + '\n');
-        ingested++;
+    for (const it of mappedItems) {
+      const key = `${String(it.name || '').toLowerCase()}|${String(it.symbol || '').toLowerCase()}`;
+      const n = nameKeyCount.get(key) || 1;
+      if (n > 1 && key !== '|') {
+        it.isNameCollision = true;
+        it.collisionCount = n;
+        collisionCount++;
       }
-    }
-
-    console.log('Mapped', mappedItems.length, 'items for preview');
-
-    // ── Pump.fun-only signals: name collisions + first-activity transitions ──
-    // Copycat tokens (same name+symbol, different CA) are a real degen risk —
-    // scammers clone a trending name to redirect buys. Flag both/all sides so
-    // the UI can warn the user before they copy the wrong CA.
-    // JUST_ACTIVATED: a token whose tx count was 0 last cycle and is now >0.
-    // This is the actual jobber-relevant signal hidden in the TOO_NEW flood.
-    let collisionCount = 0;
-    let justActivatedCount = 0;
-    if (source === 'pump') {
-      const nameKeyCount = new Map();
-      for (const it of mappedItems) {
-        const key = `${String(it.name || '').toLowerCase()}|${String(it.symbol || '').toLowerCase()}`;
-        nameKeyCount.set(key, (nameKeyCount.get(key) || 0) + 1);
-      }
-      for (const it of mappedItems) {
-        const key = `${String(it.name || '').toLowerCase()}|${String(it.symbol || '').toLowerCase()}`;
-        const n = nameKeyCount.get(key) || 1;
-        if (n > 1 && key !== '|') {
-          it.isNameCollision = true;
-          it.collisionCount = n;
-          collisionCount++;
+      const mint = it.baseTokenAddress || it.pairAddress;
+      const buys = (it.txns && it.txns.h24 && it.txns.h24.buys) || 0;
+      const sells = (it.txns && it.txns.h24 && it.txns.h24.sells) || 0;
+      const cur = Number(buys) + Number(sells);
+      if (mint) {
+        const prev = pumpPrevTxs.get(mint);
+        if (prev === 0 && cur > 0) {
+          it.justActivated = true;
+          justActivatedCount++;
         }
-        const mint = it.baseTokenAddress || it.pairAddress;
-        const buys = (it.txns && it.txns.h24 && it.txns.h24.buys) || 0;
-        const sells = (it.txns && it.txns.h24 && it.txns.h24.sells) || 0;
-        const cur = Number(buys) + Number(sells);
-        if (mint) {
-          const prev = pumpPrevTxs.get(mint);
-          if (prev === 0 && cur > 0) {
-            it.justActivated = true;
-            justActivatedCount++;
-          }
-          pumpPrevTxs.set(mint, cur);
-        }
-      }
-      // Bound the prev-txs map so it doesn't grow forever
-      if (pumpPrevTxs.size > PUMP_PREV_MAX) {
-        const keys = Array.from(pumpPrevTxs.keys()).slice(0, pumpPrevTxs.size - PUMP_PREV_MAX);
-        for (const k of keys) pumpPrevTxs.delete(k);
+        pumpPrevTxs.set(mint, cur);
       }
     }
-
-    // If preview requested, return first N mapped items in the response for frontend rendering
-    const preview = req.query.preview === '1' || req.query.preview === 'true';
-    const previewLimit = parseInt(req.query.limit || '20', 10) || 20;
-
-    const resp = { ok: true, source, fetchedCount: items.length, ingested };
-
-    // Enrich first 30 tokens in batches of 5 before annotation
-    const itemsToEnrich = mappedItems.slice(0, 30);
-    const enrichedItems = [];
-    for (let i = 0; i < itemsToEnrich.length; i += 5) {
-      const batch = itemsToEnrich.slice(i, i + 5);
-      const results = await Promise.all(batch.map(item => enrichToken(item)));
-      enrichedItems.push(...results);
+    if (pumpPrevTxs.size > PUMP_PREV_MAX) {
+      const keys = Array.from(pumpPrevTxs.keys()).slice(0, pumpPrevTxs.size - PUMP_PREV_MAX);
+      for (const k of keys) pumpPrevTxs.delete(k);
     }
-    const remaining = mappedItems.slice(30);
-    const allItems = [...enrichedItems, ...remaining];
+  }
 
-    const previewItems = allItems.map((item) => annotateToken(item));
-    if (source === 'pump') {
-      const tooNewCount = previewItems.filter(p => p && p.convictionLevel === 'TOO_NEW').length;
-      console.log(
-        `[pump] cycle: total=${previewItems.length} `
-        + `tooNew=${tooNewCount} `
-        + `justActivated=${justActivatedCount} `
-        + `collisions=${collisionCount}`
-      );
-    }
+  // Enrich the top 20 tokens (was 30) in batches of 3 (was 5). With the
+  // per-mint Rugcheck cache most calls become hits after the first cycle, but
+  // this caps the worst-case burst when all mints are new.
+  const itemsToEnrich = mappedItems.slice(0, 20);
+  const enrichedItems = [];
+  for (let i = 0; i < itemsToEnrich.length; i += 3) {
+    const batch = itemsToEnrich.slice(i, i + 3);
+    const results = await Promise.all(batch.map(item => enrichToken(item)));
+    enrichedItems.push(...results);
+  }
+  const remaining = mappedItems.slice(20);
+  const allItems = [...enrichedItems, ...remaining];
+
+  const annotatedItems = allItems.map((item) => annotateToken(item));
+  if (source === 'pump') {
+    const tooNewCount = annotatedItems.filter(p => p && p.convictionLevel === 'TOO_NEW').length;
+    console.log(
+      `[pump] cycle: total=${annotatedItems.length} `
+      + `tooNew=${tooNewCount} `
+      + `justActivated=${justActivatedCount} `
+      + `collisions=${collisionCount}`
+    );
+  }
+
+  return { ok: true, source, fetchedCount: items.length, ingested, items: annotatedItems };
+}
+
+// Fetch latest tokens from external sources and ingest into storage.
+// Wraps the upstream pipeline in (1) a 20s response cache, (2) single-flight
+// coalescing so concurrent polls share one upstream cycle, and (3) a 5min
+// "stale" fallback that serves the last-good response when upstream errors or
+// returns empty (the DexScreener-rate-limited case). Without these, two
+// dashboard tabs are enough to trigger 429 cascades.
+app.get('/api/fetch-and-ingest', async (req, res) => {
+  const source = req.query.source;
+  const q = req.query.q || '';
+  if (!source) return res.status(400).json({ error: 'missing source' });
+  const preview = req.query.preview === '1' || req.query.preview === 'true';
+  const previewLimit = parseInt(req.query.limit || '20', 10) || 20;
+
+  const cacheKey = `${source}|${q || '_'}`;
+  const now = Date.now();
+
+  const buildResp = (payload, extra = {}) => {
+    const out = {
+      ok: payload.ok,
+      source: payload.source,
+      fetchedCount: payload.fetchedCount,
+      ingested: payload.ingested,
+      ...extra,
+    };
     if (preview) {
-      resp.items = previewItems.slice(0, previewLimit);
-      console.log('Returning', resp.items.length, 'items in preview');
+      out.items = Array.isArray(payload.items) ? payload.items.slice(0, previewLimit) : [];
     }
-    return res.json(resp);
+    return out;
+  };
+
+  const cached = ingestCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    console.log(`[ingest cache hit] ${cacheKey} age=${((now - cached.cachedAt) / 1000).toFixed(1)}s`);
+    return res.json(buildResp(cached.payload));
+  }
+
+  if (ingestInflight.has(cacheKey)) {
+    try {
+      const payload = await ingestInflight.get(cacheKey);
+      return res.json(buildResp(payload));
+    } catch (err) {
+      // fall through to error/stale handling below
+    }
+  }
+
+  const promise = _runFetchAndIngest(source, q);
+  ingestInflight.set(cacheKey, promise);
+
+  try {
+    const payload = await promise;
+    const empty = !payload || !Array.isArray(payload.items) || payload.items.length === 0;
+    if (empty && cached && cached.cachedAt > now - INGEST_STALE_MS) {
+      console.warn(`[ingest stale on empty] ${cacheKey} lastGood=${((now - cached.cachedAt) / 1000).toFixed(0)}s ago`);
+      return res.json(buildResp(cached.payload, { stale: true }));
+    }
+    ingestCache.set(cacheKey, { payload, expiresAt: Date.now() + INGEST_TTL_MS, cachedAt: Date.now() });
+    if (preview) console.log('Returning', Math.min(payload.items.length, previewLimit), 'items in preview');
+    return res.json(buildResp(payload));
   } catch (err) {
+    if (cached && cached.cachedAt > now - INGEST_STALE_MS) {
+      console.warn(`[ingest stale on error] ${cacheKey}: ${err.message}`);
+      return res.json(buildResp(cached.payload, { stale: true }));
+    }
     console.error('fetch-and-ingest error', err && err.message);
-    return res.status(500).json({ error: 'failed to fetch or ingest', details: err && err.message });
+    const status = err && err.statusCode ? err.statusCode : 500;
+    return res.status(status).json({ error: err.message || 'failed to fetch or ingest', details: err && err.message });
+  } finally {
+    ingestInflight.delete(cacheKey);
   }
 });
 
@@ -2760,6 +3173,7 @@ app.post('/api/ai', async (req, res) => {
         [annotated],
         `Deep analysis of ${annotated.name} (${annotated.symbol}) — CA: ${caMatch.address}`
       );
+      try { logCall(annotated, summary); } catch (err) { console.warn('logCall failed:', err && err.message); }
       return res.json({
         ok: true,
         source: 'dexscreener',
@@ -3557,7 +3971,29 @@ app.get('/api/config', (req, res) => {
   });
 });
 
+// Public leaderboard endpoint — auto-graded AlphaDegen AI track record.
+app.get('/api/leaderboard', (req, res) => {
+  try {
+    const now = Date.now();
+    if (leaderboardCache && leaderboardCache.expiresAt > now) {
+      return res.json(leaderboardCache.payload);
+    }
+    const payload = buildLeaderboardPayload();
+    leaderboardCache = { payload, expiresAt: now + LEADERBOARD_CACHE_TTL_MS };
+    return res.json(payload);
+  } catch (err) {
+    console.warn('leaderboard build failed:', err && err.message);
+    return res.status(500).json({ ok: false, error: 'leaderboard unavailable' });
+  }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Boot-time: hydrate callsIndex from disk, then start the grader sweep.
+try { loadCallsFromDisk(); } catch (err) { console.warn('loadCallsFromDisk failed:', err && err.message); }
+setInterval(() => {
+  gradeOpenCalls().catch(err => console.warn('[grader] sweep error:', err && err.message));
+}, GRADER_INTERVAL_MS).unref();
 
 if (require.main === module) {
   app.listen(PORT, () => {
