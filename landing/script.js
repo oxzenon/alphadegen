@@ -753,6 +753,7 @@ setInterval(() => {
   const elWindow         = section.querySelector('[data-lb-window]');
   const tbodyTop         = section.querySelector('[data-lb-top]');
   const ulRecent         = section.querySelector('[data-lb-recent]');
+  const ulWhales         = section.querySelector('[data-lb-whales]');
 
   function fmtMc(n) {
     if (n == null || !isFinite(n) || n <= 0) return '—';
@@ -796,6 +797,23 @@ setInterval(() => {
     return 'https://dexscreener.com/' + encodeURIComponent(slug) + '/' + encodeURIComponent(ca);
   }
 
+  function escHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
+  function whaleTagClass(tag) {
+    const t = String(tag || '').toLowerCase();
+    if (t === 'axiom' || t === 'padre')   return 'lb-whale-tag-elite';
+    if (t === 'top_followed')             return 'lb-whale-tag-followed';
+    return 'lb-whale-tag-smart';
+  }
+  function fmtUsd(n) {
+    if (n == null || !isFinite(n) || n <= 0) return '';
+    if (n >= 1000) return '$' + (n / 1000).toFixed(1) + 'k';
+    return '$' + Math.round(n);
+  }
+
   let firstRender = true;
   function withFade(applyFn) {
     if (firstRender) { applyFn(); firstRender = false; return; }
@@ -827,7 +845,10 @@ setInterval(() => {
         tbodyTop.innerHTML = top.map(p => {
           const mult = p.multiple ? p.multiple.toFixed(1) + 'x' : '—';
           const link = dexLinkFor(p.chain, p.ca);
-          const linkCell = link
+          const tgLink = p.tgMessageUrl
+            ? '<a class="lb-tg-link" href="' + escHtml(p.tgMessageUrl) + '" target="_blank" rel="noopener noreferrer" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a>'
+            : '';
+          const dexLink = link
             ? '<a class="lb-dex-link" href="' + link + '" target="_blank" rel="noopener noreferrer" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a>'
             : '';
           return '<tr>'
@@ -835,8 +856,35 @@ setInterval(() => {
             + '<td>' + verdictBadge(p.verdict) + '</td>'
             + '<td class="lb-mc-range">' + fmtMc(p.entryMc) + ' → ' + fmtMc(p.peakMc) + '</td>'
             + '<td class="lb-multiple">' + mult + '</td>'
-            + '<td class="lb-num lb-link-cell">' + linkCell + '</td>'
+            + '<td class="lb-num lb-link-cell">' + tgLink + dexLink + '</td>'
             + '</tr>';
+        }).join('');
+      }
+    }
+
+    const whales = Array.isArray(data.whaleMatches) ? data.whaleMatches : [];
+    if (ulWhales) {
+      if (whales.length === 0) {
+        ulWhales.innerHTML = '<li class="lb-whales-empty">Waiting for the next whale to confirm a call…</li>';
+      } else {
+        ulWhales.innerHTML = whales.map(w => {
+          const tags = (Array.isArray(w.walletTags) ? w.walletTags : [])
+            .slice(0, 3)
+            .map(t => '<span class="lb-whale-tag ' + whaleTagClass(t) + '">' + escHtml(t) + '</span>')
+            .join('');
+          const ticker = '$' + escHtml(String(w.symbol || '???').toUpperCase());
+          const amount = w.amountUsd ? 'bought ' + fmtUsd(w.amountUsd) : '';
+          const minutes = w.minutesSinceCall != null ? w.minutesSinceCall : null;
+          const ago = minutes != null
+            ? (minutes < 60 ? minutes + 'm' : Math.floor(minutes / 60) + 'h ' + (minutes % 60) + 'm') + ' after call'
+            : '';
+          return '<li class="lb-whales-row">'
+            + '<span class="lb-whale-tags">' + (tags || '<span class="lb-whale-tag lb-whale-tag-smart">SMART MONEY</span>') + '</span>'
+            + '<span class="lb-whale-ticker">' + ticker + '</span>'
+            + verdictBadge(w.verdict)
+            + '<span class="lb-whale-amount">' + escHtml(amount) + '</span>'
+            + '<span class="lb-whale-ago">' + escHtml(ago) + '</span>'
+            + '</li>';
         }).join('');
       }
     }
@@ -853,6 +901,9 @@ setInterval(() => {
             : '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
           const mult = r.multiple ? r.multiple.toFixed(1) + 'x' : '';
           const ago = r.ts ? fmtAgo(r.ts) : '';
+          const tgLink = r.tgMessageUrl
+            ? '<a class="lb-feed-tg" href="' + escHtml(r.tgMessageUrl) + '" target="_blank" rel="noopener noreferrer" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a>'
+            : '';
           return '<li class="lb-feed-row">'
             + '<div class="lb-feed-main">'
             +   '<span class="lb-feed-ticker">$' + (r.symbol || '???').toUpperCase() + '</span>'
@@ -861,6 +912,7 @@ setInterval(() => {
             + '<div class="lb-feed-side">'
             +   '<span class="lb-outcome ' + outcomeCls + '">' + outcomeIcon + ' ' + r.outcome + '</span>'
             +   '<span class="lb-feed-ago">' + ago + '</span>'
+            +   tgLink
             + '</div>'
             + '</li>';
         }).join('');

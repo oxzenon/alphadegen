@@ -117,6 +117,15 @@ const CONVICTION_VERDICTS = new Set(['VERY BULLISH', 'BULLISH', 'MODERATELY BULL
 // In-memory index of all calls + their latest known outcome. Loaded once at
 // boot from storage. Each entry: see logCall() shape.
 const callsIndex = new Map(); // id -> call record (mutable: peakMc, outcome, lastChecked)
+// Secondary CA -> Set<id> index. Powers O(1) lookups when the GMGN whale poller
+// asks "did we call this token?" — without it every poll would scan callsIndex.
+const callsByCA = new Map();
+function indexCallByCA(rec) {
+  if (!rec || !rec.ca) return;
+  let set = callsByCA.get(rec.ca);
+  if (!set) { set = new Set(); callsByCA.set(rec.ca, set); }
+  set.add(rec.id);
+}
 let leaderboardCache = null;  // { payload, expiresAt }
 
 function parseMcString(raw) {
@@ -188,19 +197,26 @@ function findRecentOpenCall(ca) {
   return null;
 }
 
-function logCall(annotated, summary) {
+function logCall(annotated, summary, meta = {}) {
   try {
-    if (!annotated || !annotated.baseTokenAddress) return;
+    if (!annotated || !annotated.baseTokenAddress) return null;
     const parsed = parseTldr(summary);
-    if (!parsed.verdict || !TRACKED_VERDICTS.has(parsed.verdict)) return;
+    if (!parsed.verdict || !TRACKED_VERDICTS.has(parsed.verdict)) return null;
     const fallbackEntry = Number(annotated.fdv) > 0 ? Math.round(Number(annotated.fdv)) : null;
     const entryMc = parsed.entryMc || fallbackEntry;
-    if (!entryMc) return;
+    if (!entryMc) return null;
 
-    const dup = findRecentOpenCall(annotated.baseTokenAddress);
-    if (dup) {
-      console.log(`[track-record] skip dup call for ${annotated.symbol} (existing OPEN ${Math.round((Date.now() - dup.ts) / 60000)}m old)`);
-      return;
+    // Phase 3: the Telegram scanner cross-posts the SAME call to private then
+    // public 60s later. Both writes share the same CA — skipping the dedupe
+    // for tg-public when a tg-private exists for the same CA is correct
+    // (the leaderboard mirrors tg-public; private alone never makes the board).
+    const allowDup = meta && (meta.source === 'tg-public' || meta.source === 'tg-private');
+    if (!allowDup) {
+      const dup = findRecentOpenCall(annotated.baseTokenAddress);
+      if (dup) {
+        console.log(`[track-record] skip dup call for ${annotated.symbol} (existing OPEN ${Math.round((Date.now() - dup.ts) / 60000)}m old)`);
+        return null;
+      }
     }
 
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -223,19 +239,26 @@ function logCall(annotated, summary) {
       outcome: 'OPEN',
       lastChecked: Date.now(),
     };
+    if (meta && meta.source) record.source = meta.source;
+    if (meta && meta.tgMessageUrl) record.tgMessageUrl = meta.tgMessageUrl;
+    if (meta && meta.tgChannel) record.tgChannel = meta.tgChannel;
     // Disk first so the JSONL is the authoritative log — if the write fails
     // we bail rather than leaving in-memory state ahead of disk.
     try {
       fs.appendFileSync(path.join(STORAGE, CALLS_FILE), JSON.stringify(record) + '\n');
     } catch (err) {
       console.warn('[track-record] failed to persist call:', err.message);
-      return;
+      return null;
     }
     callsIndex.set(id, record);
+    indexCallByCA(record);
     leaderboardCache = null;
-    console.log(`[track-record] logged ${record.verdict} call for ${record.symbol} @ $${record.entryMc} (inv <$${record.invalidationMc})`);
+    const sourceTag = record.source ? ` [${record.source}]` : '';
+    console.log(`[track-record] logged ${record.verdict} call for ${record.symbol} @ $${record.entryMc} (inv <$${record.invalidationMc})${sourceTag}`);
+    return record;
   } catch (err) {
     console.warn('[track-record] logCall failed:', err && err.message);
+    return null;
   }
 }
 
@@ -249,12 +272,14 @@ function loadCallsFromDisk() {
         try {
           const rec = JSON.parse(line);
           if (rec && rec.id) {
-            callsIndex.set(rec.id, {
+            const hydrated = {
               ...rec,
               peakMc: rec.peakMc || rec.entryMc,
               outcome: rec.outcome || 'OPEN',
               lastChecked: rec.lastChecked || rec.ts,
-            });
+            };
+            callsIndex.set(rec.id, hydrated);
+            indexCallByCA(hydrated);
           }
         } catch (_) {}
       }
@@ -362,6 +387,376 @@ async function gradeOpenCalls() {
   }
 }
 
+// ── Phase 2: GMGN whale-match poller ────────────────────────────────────────
+// Polls GMGN's `track smartmoney --side buy` every 30s. For each trade, if its
+// CA matches a logged AI call (via callsByCA) AND the call is recent + still
+// OPEN, we record a "whale confirmation" — surfaced on the public leaderboard
+// as proof that independent smart-money agrees with our verdicts.
+const { fetchSmartmoneyBuys } = require('./gmgnTrack');
+const WHALE_MATCHES_FILE = 'whale-matches.jsonl';
+const GMGN_POLL_MS = 30 * 1000;
+const GMGN_BREAKER_COOLOFF_MS = 60 * 1000;
+const GMGN_BREAKER_THRESHOLD = 3;
+const WHALE_MATCH_WINDOW_MS = 6 * 60 * 60 * 1000;
+const WHALE_MATCHES_KEEP = 50;
+const WHALE_TX_SEEN_KEEP = 5000;
+const GMGN_BLOCKLIST = new Set([
+  'So11111111111111111111111111111111111111112', // WSOL
+  'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', // USDC
+  'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', // USDT
+]);
+const whaleMatchesRecent = [];        // ring buffer of latest matches
+const whaleMatchTxSeen = new Set();   // de-dupe by tx hash
+const whaleMatchTxOrder = [];         // FIFO for LRU trimming of the Set
+let gmgnBreakerOpenUntil = 0;
+let gmgnConsecutiveErrors = 0;
+function gmgnBreakerOpen() { return Date.now() < gmgnBreakerOpenUntil; }
+
+function markTxSeen(hash) {
+  if (!hash || whaleMatchTxSeen.has(hash)) return;
+  whaleMatchTxSeen.add(hash);
+  whaleMatchTxOrder.push(hash);
+  if (whaleMatchTxOrder.length > WHALE_TX_SEEN_KEEP) {
+    const drop = whaleMatchTxOrder.shift();
+    whaleMatchTxSeen.delete(drop);
+  }
+}
+
+function pickCallForMatch(ca, nowMs) {
+  const ids = callsByCA.get(ca);
+  if (!ids || ids.size === 0) return null;
+  let best = null;
+  for (const id of ids) {
+    const rec = callsIndex.get(id);
+    if (!rec) continue;
+    if (rec.outcome && rec.outcome !== 'OPEN') continue;
+    if (nowMs - rec.ts > WHALE_MATCH_WINDOW_MS) continue;
+    if (!best || rec.ts > best.ts) best = rec;
+  }
+  return best;
+}
+
+function pushWhaleMatch(match) {
+  whaleMatchesRecent.push(match);
+  if (whaleMatchesRecent.length > WHALE_MATCHES_KEEP) {
+    whaleMatchesRecent.splice(0, whaleMatchesRecent.length - WHALE_MATCHES_KEEP);
+  }
+}
+
+function loadWhaleMatchesFromDisk() {
+  try {
+    const p = path.join(STORAGE, WHALE_MATCHES_FILE);
+    if (!fs.existsSync(p)) return;
+    const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/);
+    const records = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try { records.push(JSON.parse(line)); } catch (_) {}
+    }
+    // Newest first, take what we need for hydration.
+    records.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    const recentSlice = records.slice(0, WHALE_MATCHES_KEEP).reverse();
+    for (const m of recentSlice) pushWhaleMatch(m);
+    const txSlice = records.slice(0, WHALE_TX_SEEN_KEEP);
+    for (const m of txSlice) markTxSeen(m.txHash);
+    console.log(`[gmgn] hydrated ${whaleMatchesRecent.length} recent matches, ${whaleMatchTxSeen.size} tx-hashes`);
+  } catch (err) {
+    console.warn('[gmgn] loadWhaleMatchesFromDisk failed:', err && err.message);
+  }
+}
+
+async function pollGmgnAndMatch() {
+  if (!process.env.GMGN_API_KEY) return;
+  if (gmgnBreakerOpen()) return;
+  let trades;
+  try {
+    trades = await fetchSmartmoneyBuys({ chain: 'sol', side: 'buy', limit: 30 });
+    if (gmgnConsecutiveErrors > 0) console.log('[gmgn breaker] reset (ok after errors)');
+    gmgnConsecutiveErrors = 0;
+  } catch (err) {
+    gmgnConsecutiveErrors++;
+    console.warn(`[gmgn] poll failed (${gmgnConsecutiveErrors}/${GMGN_BREAKER_THRESHOLD}):`, err && err.message);
+    if (gmgnConsecutiveErrors >= GMGN_BREAKER_THRESHOLD && !gmgnBreakerOpen()) {
+      gmgnBreakerOpenUntil = Date.now() + GMGN_BREAKER_COOLOFF_MS;
+      console.warn(`[gmgn breaker] OPEN for ${GMGN_BREAKER_COOLOFF_MS / 1000}s`);
+    }
+    return;
+  }
+  const now = Date.now();
+  let matched = 0;
+  let skippedBlocklist = 0;
+  for (const t of trades) {
+    const ca = t && t.base_address;
+    const tx = t && t.transaction_hash;
+    if (!ca || !tx) continue;
+    if (GMGN_BLOCKLIST.has(ca)) { skippedBlocklist++; continue; }
+    if (whaleMatchTxSeen.has(tx)) continue;
+    markTxSeen(tx);
+    const call = pickCallForMatch(ca, now);
+    if (!call) continue;
+    const match = {
+      ts: now,
+      tradeTs: Number(t.timestamp) > 0 ? Number(t.timestamp) * 1000 : now,
+      txHash: tx,
+      wallet: t.maker || '',
+      walletTags: (t.maker_info && Array.isArray(t.maker_info.tags)) ? t.maker_info.tags : [],
+      ca,
+      symbol: (t.base_token && t.base_token.symbol) || call.symbol || '',
+      amountUsd: Number(t.amount_usd) || 0,
+      callId: call.id,
+      callVerdict: call.verdict,
+      callTs: call.ts,
+    };
+    try {
+      fs.appendFileSync(path.join(STORAGE, WHALE_MATCHES_FILE), JSON.stringify(match) + '\n');
+    } catch (err) {
+      console.warn('[gmgn] failed to persist match:', err && err.message);
+      continue;
+    }
+    pushWhaleMatch(match);
+    leaderboardCache = null;
+    matched++;
+    console.log(`[gmgn] match: ${match.symbol} bought by ${match.wallet.slice(0, 4)}…${match.wallet.slice(-4)} ($${Math.round(match.amountUsd)}) — call was ${Math.round((now - call.ts) / 60000)}m ago [${call.verdict}]`);
+  }
+  console.log(`[gmgn] poll: ${trades.length} trades, ${matched} matches${skippedBlocklist ? `, ${skippedBlocklist} blocklisted` : ''}`);
+}
+
+// ── Phase 3: Telegram bot autonomous scanner ────────────────────────────────
+// Every 5 min: pull fresh Pump.fun tokens, filter for age/liquidity/volume,
+// hand the top N to the same AI verdict path the dashboard uses, then route:
+//   • RUNNER CANDIDATE + score ≥ 80 → private channel now, public 60s later
+//   • Other BULLISH-tier verdicts    → public channel now
+// All posted calls are logCall'd with source='tg-public'|'tg-private' so the
+// leaderboard mirrors the public stream and private stays private.
+const { postMessage: tgPostMessage, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
+const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
+const TG_AGE_MIN_MS = 5 * 60 * 1000;
+const TG_AGE_MAX_MS = 4 * 60 * 60 * 1000;
+const TG_LIQ_FLOOR_USD = 5000;
+const TG_VOL_5M_FLOOR_USD = 1000;
+const TG_MAX_AI_EVALS_PER_SCAN = 5;
+const TG_PUBLIC_VERDICTS = new Set(['BULLISH', 'VERY BULLISH', 'RUNNER CANDIDATE']);
+const TG_PRIVATE_MIN_SCORE = 80;
+const TG_PRIVATE_DAILY_CAP = 8;
+const TG_PREMIUM_HEAD_START_MS = 60 * 1000;
+const TG_POSTS_FILE = 'telegram-posts.jsonl';
+const TG_SCAN_SEEN_MAX = 2000;            // session cap so the Set doesn't grow unbounded
+const tgPrivateDay = { date: '', count: 0 };
+const tgScanSeen = new Set();
+const tgScanSeenOrder = [];
+
+function tgMarkScanSeen(ca) {
+  if (!ca || tgScanSeen.has(ca)) return;
+  tgScanSeen.add(ca);
+  tgScanSeenOrder.push(ca);
+  if (tgScanSeenOrder.length > TG_SCAN_SEEN_MAX) {
+    const drop = tgScanSeenOrder.shift();
+    tgScanSeen.delete(drop);
+  }
+}
+
+function tgTodayUtc() {
+  return new Date().toISOString().slice(0, 10);
+}
+function tgPrivateDailyRemaining() {
+  const day = tgTodayUtc();
+  if (tgPrivateDay.date !== day) return TG_PRIVATE_DAILY_CAP;
+  return Math.max(0, TG_PRIVATE_DAILY_CAP - tgPrivateDay.count);
+}
+function tgBumpPrivateDay() {
+  const day = tgTodayUtc();
+  if (tgPrivateDay.date !== day) { tgPrivateDay.date = day; tgPrivateDay.count = 0; }
+  tgPrivateDay.count++;
+}
+
+function tgEscapeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+function tgFormatMc(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '—';
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${v.toFixed(0)}`;
+}
+
+function tgFormatMessage({ item, parsed, kind }) {
+  const sym = tgEscapeHtml(item.symbol || '?');
+  const ca = item.baseTokenAddress || '';
+  const chartUrl = ca ? `https://dexscreener.com/solana/${ca}` : null;
+  const header = kind === 'private'
+    ? '🔥 <b>PREMIUM ALERT</b>'
+    : '🚀 <b>ALPHADEGEN CALL</b>';
+  const headline = parsed.score != null
+    ? `<b>$${sym}</b> — ${tgEscapeHtml(parsed.verdict)}\nScore: ${parsed.score}/100`
+    : `<b>$${sym}</b> — ${tgEscapeHtml(parsed.verdict)}`;
+  const mcLines = [
+    parsed.entryMc ? `Entry MC: ${tgFormatMc(parsed.entryMc)}` : null,
+    parsed.targetMc ? `Target MC: ${tgFormatMc(parsed.targetMc)}` : null,
+    parsed.invalidationMc ? `Invalid below: ${tgFormatMc(parsed.invalidationMc)}` : null,
+  ].filter(Boolean).join('\n');
+  const caBlock = ca
+    ? `CA: <code>${tgEscapeHtml(ca)}</code>${chartUrl ? `\n📊 <a href="${tgEscapeHtml(chartUrl)}">chart</a>` : ''}`
+    : '';
+  const subnote = kind === 'private'
+    ? '<i>Early access — public channel gets this in 60s.</i>'
+    : '';
+  return [header, headline, mcLines, caBlock, '<i>Not financial advice. DYOR.</i>', subnote]
+    .filter(Boolean).join('\n\n');
+}
+
+async function tgPostToChannel({ item, summary, parsed, kind, channelId, crossPosted }) {
+  if (!channelId) {
+    console.warn(`[tg-scan] no ${kind} channel ID configured`);
+    return false;
+  }
+  const text = tgFormatMessage({ item, parsed, kind });
+  let messageId, tgMessageUrl;
+  try {
+    const result = await tgPostMessage({ channelId, text, disablePreview: true });
+    messageId = result.messageId;
+    tgMessageUrl = tgBuildMessageUrl({
+      channelId,
+      channelUsername: kind === 'public' ? process.env.TELEGRAM_PUBLIC_CHANNEL_USERNAME : null,
+      messageId,
+    });
+  } catch (err) {
+    if (err && err.name === 'TelegramRateLimitError') {
+      console.warn(`[tg-scan] ${kind} 429 — retry after ${err.retryAfter}s`);
+    } else {
+      console.warn(`[tg-scan] ${kind} post failed:`, err && err.message);
+    }
+    return false;
+  }
+  const source = kind === 'public' ? 'tg-public' : 'tg-private';
+  try { logCall(item, summary, { source, tgMessageUrl, tgChannel: kind }); } catch (err) {
+    console.warn('[tg-scan] logCall failed:', err && err.message);
+  }
+  try {
+    fs.appendFile(
+      path.join(STORAGE, TG_POSTS_FILE),
+      JSON.stringify({
+        ts: Date.now(), kind, channelId, messageId, tgMessageUrl,
+        symbol: item.symbol, ca: item.baseTokenAddress,
+        verdict: parsed.verdict, score: parsed.score,
+        crossPosted: !!crossPosted,
+      }) + '\n',
+      () => {}
+    );
+  } catch (_) {}
+  console.log(`[tg-scan] ${kind} posted ${item.symbol} (${parsed.verdict}, ${parsed.score}) → msg ${messageId}`);
+  return true;
+}
+
+async function scanAndPost() {
+  if (!process.env.TELEGRAM_BOT_TOKEN) return;
+
+  let payload;
+  try {
+    payload = await _runFetchAndIngest('pump', '');
+  } catch (err) {
+    console.warn('[tg-scan] fetch failed:', err && err.message);
+    return;
+  }
+  const items = Array.isArray(payload && payload.items) ? payload.items : [];
+  if (items.length === 0) {
+    console.log('[tg-scan] no items returned by pump fetch');
+    return;
+  }
+
+  const now = Date.now();
+  const candidates = [];
+  for (const item of items) {
+    if (!item || !item.baseTokenAddress) continue;
+    const ca = item.baseTokenAddress;
+    if (tgScanSeen.has(ca)) continue;
+    if (callsByCA.has(ca)) continue;
+    if (GMGN_BLOCKLIST.has(ca)) continue;
+
+    const ageMs = item.pairCreatedAt ? (now - Number(item.pairCreatedAt)) : null;
+    if (ageMs == null || ageMs < TG_AGE_MIN_MS || ageMs > TG_AGE_MAX_MS) continue;
+
+    const liq = Number(item.liquidityUsd || 0);
+    if (liq < TG_LIQ_FLOOR_USD) continue;
+
+    // 5-min volume lives in DexScreener's pair object. The mapper preserves
+    // it on item.raw.volume.m5 (pump pipeline) or item.txns.m5 falls back to
+    // 24h volume / 288 as a rough proxy when m5 is missing.
+    const vol5m = Number(
+      (item.raw && item.raw.volume && item.raw.volume.m5) ||
+      0
+    ) || (Number(item.volume24h || 0) / 288);
+    if (vol5m < TG_VOL_5M_FLOOR_USD) continue;
+
+    candidates.push({ item, vol5m });
+  }
+  candidates.sort((a, b) => b.vol5m - a.vol5m);
+  const top = candidates.slice(0, TG_MAX_AI_EVALS_PER_SCAN);
+
+  let publicPosts = 0, privatePosts = 0, evaluated = 0;
+  for (const { item } of top) {
+    tgMarkScanSeen(item.baseTokenAddress);
+    let summary;
+    try {
+      const result = await generateAiSummary(
+        [item],
+        `Auto-scan call: ${item.name || item.symbol} (${item.symbol}) — CA: ${item.baseTokenAddress}`
+      );
+      summary = result && result.summary;
+      evaluated++;
+    } catch (err) {
+      console.warn(`[tg-scan] AI failed for ${item.symbol}:`, err && err.message);
+      continue;
+    }
+    if (!summary) continue;
+    const parsed = parseTldr(summary);
+    if (parsed.parseStatus !== 'ok' || !TRACKED_VERDICTS.has(parsed.verdict)) continue;
+
+    const privateEligible =
+      parsed.verdict === 'RUNNER CANDIDATE' &&
+      Number.isFinite(parsed.score) &&
+      parsed.score >= TG_PRIVATE_MIN_SCORE &&
+      tgPrivateDailyRemaining() > 0;
+
+    if (privateEligible) {
+      const ok = await tgPostToChannel({
+        item, summary, parsed,
+        kind: 'private',
+        channelId: process.env.TELEGRAM_PRIVATE_CHANNEL_ID,
+      });
+      if (ok) {
+        privatePosts++;
+        tgBumpPrivateDay();
+        setTimeout(() => {
+          tgPostToChannel({
+            item, summary, parsed,
+            kind: 'public',
+            channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
+            crossPosted: true,
+          }).catch(err => console.warn(`[tg-scan] cross-post failed for ${item.symbol}:`, err && err.message));
+        }, TG_PREMIUM_HEAD_START_MS).unref();
+        continue;
+      }
+      // Private failed → fall through to try public-only routing.
+    }
+
+    if (TG_PUBLIC_VERDICTS.has(parsed.verdict)) {
+      const ok = await tgPostToChannel({
+        item, summary, parsed,
+        kind: 'public',
+        channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
+      });
+      if (ok) publicPosts++;
+    }
+  }
+
+  console.log(`[tg-scan] ${items.length} items → ${candidates.length} candidates → ${evaluated} evaluated → ${publicPosts} public, ${privatePosts} private`);
+}
+
 function buildLeaderboardPayload() {
   const now = Date.now();
   const cutoff = now - LEADERBOARD_WINDOW_MS;
@@ -369,6 +764,10 @@ function buildLeaderboardPayload() {
   for (const rec of callsIndex.values()) {
     if (rec.ts < cutoff) continue;
     if (rec.parseStatus !== 'ok') continue;
+    // Phase 3: leaderboard mirrors the autonomous public Telegram channel only.
+    // User-pasted calls (no source) are excluded — they were misrepresented as
+    // "AlphaDegen calls" pre-Phase 3. Private calls stay private end-to-end.
+    if (rec.source !== 'tg-public') continue;
     records.push(rec);
   }
   const totals = {
@@ -388,8 +787,12 @@ function buildLeaderboardPayload() {
   }
 
   const decided = records.filter(r => r.outcome === 'WIN' || r.outcome === 'LOSS');
+  // BEST CALLS shows confirmed wins only. Including LOSS/EXPIRED entries here
+  // (just because they briefly peaked above 1x) misleads visitors into thinking
+  // a busted call was a winner. If you ever want to surface "still in play"
+  // OPEN entries, give them their own card — don't mix them into the wins.
   const topPicks = records
-    .filter(r => r.peakMc && r.entryMc)
+    .filter(r => r.peakMc && r.entryMc && r.outcome === 'WIN')
     .map(r => ({
       symbol: r.symbol,
       name: r.name,
@@ -400,6 +803,7 @@ function buildLeaderboardPayload() {
       multiple: r.peakMc / r.entryMc,
       outcome: r.outcome,
       ts: r.ts,
+      tgMessageUrl: r.tgMessageUrl || null,
     }))
     .sort((a, b) => b.multiple - a.multiple)
     .slice(0, 10);
@@ -414,7 +818,20 @@ function buildLeaderboardPayload() {
       outcome: r.outcome,
       multiple: r.peakMc && r.entryMc ? r.peakMc / r.entryMc : null,
       ts: r.lastChecked || r.ts,
+      tgMessageUrl: r.tgMessageUrl || null,
     }));
+
+  const whaleMatches = whaleMatchesRecent.slice(-8).reverse().map(m => ({
+    symbol: m.symbol,
+    verdict: m.callVerdict,
+    walletTags: Array.isArray(m.walletTags) ? m.walletTags : [],
+    walletShort: m.wallet ? (m.wallet.slice(0, 4) + '…' + m.wallet.slice(-4)) : '',
+    amountUsd: Math.round(Number(m.amountUsd) || 0),
+    ca: m.ca,
+    ts: m.ts,
+    callTs: m.callTs,
+    minutesSinceCall: Math.max(0, Math.round((m.ts - m.callTs) / 60000)),
+  }));
 
   return {
     ok: true,
@@ -423,6 +840,7 @@ function buildLeaderboardPayload() {
     totals,
     topPicks,
     recent,
+    whaleMatches,
   };
 }
 
@@ -3994,6 +4412,35 @@ try { loadCallsFromDisk(); } catch (err) { console.warn('loadCallsFromDisk faile
 setInterval(() => {
   gradeOpenCalls().catch(err => console.warn('[grader] sweep error:', err && err.message));
 }, GRADER_INTERVAL_MS).unref();
+
+// Phase 2: whale-match poller. Disabled gracefully if no API key is configured.
+try { loadWhaleMatchesFromDisk(); } catch (err) { console.warn('loadWhaleMatchesFromDisk failed:', err && err.message); }
+if (process.env.GMGN_API_KEY) {
+  console.log(`[gmgn] poller started, interval ${GMGN_POLL_MS / 1000}s`);
+  // Stagger the first poll so it doesn't fire at the same instant as the grader.
+  setTimeout(() => {
+    pollGmgnAndMatch().catch(err => console.warn('[gmgn] poll error:', err && err.message));
+  }, 5000).unref();
+  setInterval(() => {
+    pollGmgnAndMatch().catch(err => console.warn('[gmgn] poll error:', err && err.message));
+  }, GMGN_POLL_MS).unref();
+} else {
+  console.log('[gmgn] poller disabled (no GMGN_API_KEY)');
+}
+
+// Phase 3: Telegram autonomous scanner. Disabled gracefully when token missing.
+if (process.env.TELEGRAM_BOT_TOKEN) {
+  console.log(`[tg-scan] scanner started, interval ${TG_SCAN_INTERVAL_MS / 1000}s`);
+  // 15s warm-up so the first scan doesn't race the initial DexScreener cache fill.
+  setTimeout(() => {
+    scanAndPost().catch(err => console.warn('[tg-scan] init error:', err && err.message));
+  }, 15000).unref();
+  setInterval(() => {
+    scanAndPost().catch(err => console.warn('[tg-scan] sweep error:', err && err.message));
+  }, TG_SCAN_INTERVAL_MS).unref();
+} else {
+  console.log('[tg-scan] disabled (no TELEGRAM_BOT_TOKEN)');
+}
 
 if (require.main === module) {
   app.listen(PORT, () => {
