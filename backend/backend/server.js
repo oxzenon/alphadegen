@@ -530,10 +530,10 @@ async function pollGmgnAndMatch() {
 // leaderboard mirrors the public stream and private stays private.
 const { postMessage: tgPostMessage, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
 const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
-const TG_AGE_MIN_MS = 5 * 60 * 1000;
-const TG_AGE_MAX_MS = 4 * 60 * 60 * 1000;
-const TG_LIQ_FLOOR_USD = 5000;
-const TG_VOL_5M_FLOOR_USD = 1000;
+const TG_AGE_MIN_MS = 90 * 1000;             // 90s — give DexScreener a moment to enrich
+const TG_AGE_MAX_MS = 6 * 60 * 60 * 1000;    // 6h — wider window catches mid-momentum pumps
+const TG_LIQ_FLOOR_USD = 2000;               // pump.fun launches typically start <$5k LP
+const TG_VOL_5M_FLOOR_USD = 300;             // m5 vol often missing on fresh pairs; floor low
 const TG_MAX_AI_EVALS_PER_SCAN = 5;
 const TG_PUBLIC_VERDICTS = new Set(['BULLISH', 'VERY BULLISH', 'RUNNER CANDIDATE']);
 const TG_PRIVATE_MIN_SCORE = 80;
@@ -670,29 +670,46 @@ async function scanAndPost() {
 
   const now = Date.now();
   const candidates = [];
+  const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, vol: 0 };
+  let firstReject = null;
   for (const item of items) {
-    if (!item || !item.baseTokenAddress) continue;
+    if (!item || !item.baseTokenAddress) { rej.noCa++; continue; }
     const ca = item.baseTokenAddress;
-    if (tgScanSeen.has(ca)) continue;
-    if (callsByCA.has(ca)) continue;
-    if (GMGN_BLOCKLIST.has(ca)) continue;
+    if (tgScanSeen.has(ca)) { rej.seen++; continue; }
+    if (callsByCA.has(ca)) { rej.alreadyCalled++; continue; }
+    if (GMGN_BLOCKLIST.has(ca)) { rej.blocklist++; continue; }
 
     const ageMs = item.pairCreatedAt ? (now - Number(item.pairCreatedAt)) : null;
-    if (ageMs == null || ageMs < TG_AGE_MIN_MS || ageMs > TG_AGE_MAX_MS) continue;
+    if (ageMs == null || ageMs < TG_AGE_MIN_MS || ageMs > TG_AGE_MAX_MS) {
+      rej.age++;
+      if (!firstReject) firstReject = { why: 'age', sym: item.symbol, ageMs, liq: item.liquidityUsd, vol24: item.volume24h };
+      continue;
+    }
 
     const liq = Number(item.liquidityUsd || 0);
-    if (liq < TG_LIQ_FLOOR_USD) continue;
+    if (liq < TG_LIQ_FLOOR_USD) {
+      rej.liq++;
+      if (!firstReject) firstReject = { why: 'liq', sym: item.symbol, ageMs, liq, vol24: item.volume24h };
+      continue;
+    }
 
     // 5-min volume lives in DexScreener's pair object. The mapper preserves
-    // it on item.raw.volume.m5 (pump pipeline) or item.txns.m5 falls back to
-    // 24h volume / 288 as a rough proxy when m5 is missing.
+    // it on item.raw.volume.m5 (pump pipeline). Fall back to 24h volume / 288
+    // as a rough proxy when m5 is missing.
     const vol5m = Number(
       (item.raw && item.raw.volume && item.raw.volume.m5) ||
       0
     ) || (Number(item.volume24h || 0) / 288);
-    if (vol5m < TG_VOL_5M_FLOOR_USD) continue;
+    if (vol5m < TG_VOL_5M_FLOOR_USD) {
+      rej.vol++;
+      if (!firstReject) firstReject = { why: 'vol', sym: item.symbol, ageMs, liq, vol24: item.volume24h, vol5m };
+      continue;
+    }
 
     candidates.push({ item, vol5m });
+  }
+  if (candidates.length === 0) {
+    console.log(`[tg-scan] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.alreadyCalled} block=${rej.blocklist} age=${rej.age} liq=${rej.liq} vol=${rej.vol}${firstReject ? ` | first=${JSON.stringify(firstReject)}` : ''}`);
   }
   candidates.sort((a, b) => b.vol5m - a.vol5m);
   const top = candidates.slice(0, TG_MAX_AI_EVALS_PER_SCAN);

@@ -2627,21 +2627,31 @@ footer {
 }
 .lb-disclaimer {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
   margin: 32px auto 0;
   max-width: 760px;
-  padding: 12px 18px;
+  padding: 14px 22px;
   font-size: 12px;
   color: var(--text-muted);
-  text-align: center;
-  line-height: 1.55;
+  text-align: left;
+  line-height: 1.6;
   border: 1px solid var(--border-color);
-  border-radius: 999px;
+  border-radius: 14px;
   background: rgba(11, 22, 34, 0.5);
 }
-.lb-disclaimer i { color: var(--text-secondary); font-size: 12px; }
+.lb-disclaimer > i {
+  color: var(--text-secondary);
+  font-size: 13px;
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+.lb-disclaimer-text { flex: 1; min-width: 0; }
+.lb-disclaimer-text a.lb-tg-cta { white-space: nowrap; }
+@media (max-width: 720px) {
+  .lb-disclaimer { padding: 12px 16px; gap: 8px; }
+}
 
 /* Card B — best calls table */
 .lb-table-wrap {
