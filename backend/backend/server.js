@@ -27,6 +27,16 @@ try {
   });
 } catch (e) { console.warn('[fetch] undici Agent unavailable, using default dispatcher:', e.message); }
 if (_externalDispatcher) console.log('[fetch] undici Agent ready (no-keepalive + autoSelectFamily)');
+// Undici fetch throws a generic `TypeError: fetch failed` and hides the real
+// reason in err.cause (ENOTFOUND / ECONNRESET / certificate errors / etc.).
+// Unwrap it onto err.message so log lines stay useful without leaking stacks.
+function _describeCause(cause) {
+  if (!cause) return null;
+  if (Array.isArray(cause.errors) && cause.errors.length) {
+    return cause.errors.map(e => `${e.code || ''} ${e.message || e}`.trim()).join(' | ');
+  }
+  return `${cause.code || cause.name || ''} ${cause.message || cause}`.trim();
+}
 const fetch = _nativeFetch
   ? function fetch(url, opts = {}) {
       const o = { ...opts };
@@ -36,7 +46,11 @@ const fetch = _nativeFetch
       delete o.timeout;
       o.headers = { 'Accept-Encoding': 'identity', ...(o.headers || {}) };
       if (_externalDispatcher && !o.dispatcher) o.dispatcher = _externalDispatcher;
-      return _nativeFetch(url, o);
+      return _nativeFetch(url, o).catch(err => {
+        const cause = _describeCause(err && err.cause);
+        if (cause) err.message = `${err.message} | cause: ${cause}`;
+        throw err;
+      });
     }
   : require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
@@ -4509,23 +4523,36 @@ app.get('/api/debug/upstream', async (req, res) => {
   // Mirror the headers the real ingest code uses — Cloudflare rejects
   // requests without a real-looking User-Agent.
   const headers = { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' };
-  try {
-    const r = await fetch('https://api.dexscreener.com/token-profiles/latest/v1', { timeout: 10000, headers });
-    out.dexscreener = { status: r.status, ok: r.ok };
-    if (r.ok) {
-      const j = await r.json();
-      out.dexscreener.itemCount = Array.isArray(j) ? j.length : (j && j.length) || 0;
+  // Capture both err.message and the unwrapped cause chain so we can tell
+  // ENOTFOUND vs ECONNRESET vs certificate failure vs body stream truncation.
+  function snapErr(e) {
+    const out = { error: e && e.message };
+    if (e && e.cause) {
+      out.causeCode = e.cause.code || e.cause.name || null;
+      out.causeMessage = e.cause.message || null;
+      if (Array.isArray(e.cause.errors)) {
+        out.causeAttempts = e.cause.errors.map(x => ({ code: x.code, address: x.address, port: x.port, message: x.message }));
+      }
     }
-  } catch (e) { out.dexscreener = { error: e.message }; }
-  try {
-    const r = await fetch(`https://frontend-api-v3.pump.fun/coins?offset=0&limit=10&sort=created_timestamp&order=DESC&includeNsfw=false&_=${Date.now()}`, { timeout: 10000, headers });
-    out.pumpfun = { status: r.status, ok: r.ok };
-    if (r.ok) {
-      const j = await r.json();
-      out.pumpfun.itemCount = Array.isArray(j) ? j.length : 0;
-    }
-  } catch (e) { out.pumpfun = { error: e.message }; }
-  // RapidAPI test (X scraper) — only runs if key is present.
+    return out;
+  }
+  async function probe(label, url, extraHeaders) {
+    try {
+      const r = await fetch(url, { timeout: 10000, headers: { ...headers, ...(extraHeaders || {}) } });
+      const row = { status: r.status, ok: r.ok };
+      if (r.ok) {
+        const j = await r.json().catch(() => null);
+        row.itemCount = Array.isArray(j) ? j.length : (j && Array.isArray(j.pairs) ? j.pairs.length : 0);
+      }
+      out[label] = row;
+    } catch (e) { out[label] = snapErr(e); }
+  }
+  await probe('dexscreener', 'https://api.dexscreener.com/token-profiles/latest/v1');
+  await probe('pumpfun', `https://frontend-api-v3.pump.fun/coins?offset=0&limit=10&sort=created_timestamp&order=DESC&includeNsfw=false&_=${Date.now()}`);
+  // Two control probes — if these also fail, it's a pxxl egress problem, not
+  // a Cloudflare-specific block.
+  await probe('rugcheck', 'https://api.rugcheck.xyz/v1/tokens/So11111111111111111111111111111111111111112/report');
+  await probe('jupiter', 'https://lite-api.jup.ag/tokens/v2/recent');
   if (process.env.RAPIDAPI_KEY) {
     try {
       const r = await fetch('https://twitter-api45.p.rapidapi.com/search.php?query=solana&search_type=Latest', {
@@ -4536,7 +4563,7 @@ app.get('/api/debug/upstream', async (req, res) => {
         },
       });
       out.rapidapi = { status: r.status, ok: r.ok };
-    } catch (e) { out.rapidapi = { error: e.message }; }
+    } catch (e) { out.rapidapi = snapErr(e); }
   } else {
     out.rapidapi = { skipped: 'no RAPIDAPI_KEY' };
   }
