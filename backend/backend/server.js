@@ -4453,8 +4453,7 @@ app.get('/api/debug/env', (req, res) => {
   const keys = [
     'DATABASE_URL',
     'GROQ_API_KEY',
-    'APIFY_API_TOKEN',
-    'APIFY_ACTOR_ID',
+    'RAPIDAPI_KEY',
     'GMGN_API_KEY',
     'TELEGRAM_BOT_TOKEN',
     'TELEGRAM_PUBLIC_CHANNEL_ID',
@@ -4464,8 +4463,6 @@ app.get('/api/debug/env', (req, res) => {
     'GMAIL_USER',
     'GMAIL_APP_PASSWORD',
     'FROM_EMAIL',
-    'PRIVY_APP_ID',
-    'PRIVY_APP_SECRET',
   ];
   const out = {};
   for (const k of keys) out[k] = present(k);
