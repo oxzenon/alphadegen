@@ -4406,6 +4406,42 @@ app.get('/api/config', (req, res) => {
   });
 });
 
+// Temporary diagnostic — confirms DB connectivity + schema without leaking
+// secrets. Returns the host/port the pool is pointing at (no credentials)
+// and tries a SELECT 1 plus row counts on the auth tables.
+// Safe to remove once pxxl migration is verified.
+app.get('/api/debug/db', async (req, res) => {
+  const out = { ok: false };
+  try {
+    const u = new URL(process.env.DATABASE_URL || 'postgres://_/_');
+    out.host = u.hostname;
+    out.port = u.port;
+    out.database = u.pathname.replace(/^\//, '');
+    out.sslMode = pool.options && pool.options.ssl ? 'on' : 'off';
+  } catch (e) { out.urlParseError = e.message; }
+  try {
+    const { rows: [{ one }] } = await pool.query('SELECT 1 AS one');
+    out.selectOne = one === 1;
+  } catch (e) {
+    out.selectOneError = e.message;
+    return res.status(500).json(out);
+  }
+  try {
+    const tables = ['users', 'subscriptions', 'credits', 'credit_txns'];
+    out.counts = {};
+    for (const t of tables) {
+      try {
+        const { rows: [{ n }] } = await pool.query(`SELECT COUNT(*)::int AS n FROM ${t}`);
+        out.counts[t] = n;
+      } catch (e) {
+        out.counts[t] = `ERROR: ${e.message}`;
+      }
+    }
+  } catch (e) { out.countsError = e.message; }
+  out.ok = true;
+  res.json(out);
+});
+
 // Public leaderboard endpoint — auto-graded AlphaDegen AI track record.
 app.get('/api/leaderboard', (req, res) => {
   try {
