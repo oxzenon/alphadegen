@@ -588,7 +588,7 @@ const TG_AGE_MAX_MS = 6 * 60 * 60 * 1000;    // 6h — wider window catches mid-
 // tokens, since DexScreener typically lags pump.fun by 10-30min for fresh
 // launches and reads $0 until then).
 const TG_LIQ_FLOOR_USD = 2000;
-const TG_MCAP_FLOOR_USD = 12000;             // pump.fun mid-momentum threshold
+const TG_MCAP_FLOOR_USD = 5000;              // ~5 SOL of real buys — anything less is dev-only noise
 // 5m vol only enforced when DexScreener has indexed the token — pump.fun
 // firehose tokens don't expose m5 volume separately; the MC gate above
 // substitutes for "real activity" on those.
@@ -714,9 +714,11 @@ async function tgPostToChannel({ item, summary, parsed, kind, channelId, crossPo
 async function scanAndPost() {
   if (!process.env.TELEGRAM_BOT_TOKEN) return;
 
+  // Scanner pulls by usd_market_cap DESC — fresh-launch firehose almost never
+  // clears our MC floor, so created_timestamp would just return noise.
   let payload;
   try {
-    payload = await _runFetchAndIngest('pump', '');
+    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'usd_market_cap' });
   } catch (err) {
     console.warn('[tg-scan] fetch failed:', err && err.message);
     return;
@@ -2084,7 +2086,9 @@ app.post('/api/ingest-token', (req, res) => {
 // Internal pipeline: upstream fetch + normalize + enrich + annotate.
 // Returns the full payload (pre-pagination). Errors thrown here are caught by
 // the route wrapper, which decides between propagating or serving stale cache.
-async function _runFetchAndIngest(source, q) {
+// opts.pumpSort lets the scanner pull pump.fun by usd_market_cap instead of
+// the dashboard's default created_timestamp — see scanAndPost().
+async function _runFetchAndIngest(source, q, opts = {}) {
   let fetched = null;
   if (source === 'dex') {
     let rawPairs = [];
@@ -2181,8 +2185,13 @@ async function _runFetchAndIngest(source, q) {
     // Pump.fun: Fetch tokens and enrich with DexScreener data
     console.log('Fetching from Pump.fun via api-server...');
 
-    // Step 1: Get fresh tokens from Pump.fun
-    const url = `https://frontend-api-v3.pump.fun/coins?offset=0&limit=50&sort=created_timestamp&order=DESC&includeNsfw=false&_=${Date.now()}`;
+    // Step 1: Get tokens from Pump.fun. Default sort is created_timestamp
+    // (dashboard wants fresh launches). Scanner can pass pumpSort='usd_market_cap'
+    // to get the high-MC momentum plays instead — fresh tokens almost never
+    // pass our $5k MC gate so calling them is just noise.
+    const sortKey = ['usd_market_cap', 'last_trade_timestamp', 'king_of_the_hill_timestamp']
+      .includes(opts.pumpSort) ? opts.pumpSort : 'created_timestamp';
+    const url = `https://frontend-api-v3.pump.fun/coins?offset=0&limit=50&sort=${sortKey}&order=DESC&includeNsfw=false&_=${Date.now()}`;
     console.log('Fetching from Pump.fun:', url);
 
     const r = await fetch(url, {
@@ -4612,9 +4621,9 @@ app.get('/api/debug/tg-scan', async (req, res) => {
     },
   };
   try {
-    const payload = await _runFetchAndIngest('pump', '');
+    const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'usd_market_cap' });
     const items = Array.isArray(payload && payload.items) ? payload.items : [];
-    result.fetch = { ok: true, itemCount: items.length };
+    result.fetch = { ok: true, itemCount: items.length, sort: 'usd_market_cap' };
     if (items.length === 0) return res.json(result);
 
     const now = Date.now();
