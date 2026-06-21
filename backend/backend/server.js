@@ -790,9 +790,11 @@ async function scanAndPost() {
       console.warn(`[tg-scan] AI failed for ${item.symbol}:`, err && err.message);
       continue;
     }
-    if (!summary) continue;
+    if (!summary) { console.log(`[tg-scan] ${item.symbol}: no summary from AI`); continue; }
     const parsed = parseTldr(summary);
-    if (parsed.parseStatus !== 'ok' || !TRACKED_VERDICTS.has(parsed.verdict)) continue;
+    console.log(`[tg-scan] ${item.symbol}: verdict=${parsed.verdict} score=${parsed.score} parseStatus=${parsed.parseStatus}`);
+    if (parsed.parseStatus !== 'ok') { console.log(`[tg-scan] ${item.symbol}: parseStatus !ok, skip`); continue; }
+    if (!TRACKED_VERDICTS.has(parsed.verdict)) { console.log(`[tg-scan] ${item.symbol}: verdict not tracked, skip`); continue; }
 
     const privateEligible =
       parsed.verdict === 'RUNNER CANDIDATE' &&
@@ -829,6 +831,8 @@ async function scanAndPost() {
         channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
       });
       if (ok) publicPosts++;
+    } else {
+      console.log(`[tg-scan] ${item.symbol}: verdict ${parsed.verdict} not in public set, no post`);
     }
   }
 
@@ -4647,15 +4651,28 @@ app.get('/api/debug/tg-scan', async (req, res) => {
     }
     result.filter = { rejects: rej, samples, candidateCount: candidates.length, candidates: candidates.slice(0, 10) };
 
-    // Optional: run AI on top candidate so we can see the verdict path too.
+    // Optional: run AI on top N candidates so we can see the verdict path too.
     if (candidates.length > 0 && req.query.ai === '1') {
-      const top = items.find(i => i.baseTokenAddress === candidates[0].ca);
-      try {
-        const r = await generateAiSummary([top], `Diag: ${top.symbol} ${top.baseTokenAddress}`);
-        const parsed = parseTldr(r && r.summary || '');
-        result.ai = { ok: true, verdict: parsed.verdict, score: parsed.score, parseStatus: parsed.parseStatus, summaryPreview: (r && r.summary || '').slice(0, 200) };
-      } catch (e) {
-        result.ai = { ok: false, error: e && e.message };
+      candidates.sort((a, b) => (b.vol5m || b.mcap) - (a.vol5m || a.mcap));
+      const topN = candidates.slice(0, 3);
+      result.ai = [];
+      for (const cand of topN) {
+        const top = items.find(i => i.baseTokenAddress === cand.ca);
+        if (!top) continue;
+        try {
+          const r = await generateAiSummary([top], `Diag: ${top.symbol} ${top.baseTokenAddress}`);
+          const parsed = parseTldr(r && r.summary || '');
+          const wouldPostPublic = parsed.parseStatus === 'ok' && TG_PUBLIC_VERDICTS.has(parsed.verdict);
+          const wouldPostPrivate = parsed.verdict === 'RUNNER CANDIDATE' && Number.isFinite(parsed.score) && parsed.score >= TG_PRIVATE_MIN_SCORE;
+          result.ai.push({
+            sym: cand.sym, ca: cand.ca,
+            verdict: parsed.verdict, score: parsed.score, parseStatus: parsed.parseStatus,
+            wouldPostPublic, wouldPostPrivate,
+            summaryPreview: (r && r.summary || '').slice(0, 200),
+          });
+        } catch (e) {
+          result.ai.push({ sym: cand.sym, ca: cand.ca, error: e && e.message });
+        }
       }
     }
   } catch (e) {
