@@ -581,10 +581,18 @@ async function pollGmgnAndMatch() {
 // leaderboard mirrors the public stream and private stays private.
 const { postMessage: tgPostMessage, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
 const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
-const TG_AGE_MIN_MS = 90 * 1000;             // 90s — give DexScreener a moment to enrich
+const TG_AGE_MIN_MS = 60 * 1000;             // 60s — let pump.fun bonding curve settle a beat
 const TG_AGE_MAX_MS = 6 * 60 * 60 * 1000;    // 6h — wider window catches mid-momentum pumps
-const TG_LIQ_FLOOR_USD = 2000;               // pump.fun launches typically start <$5k LP
-const TG_VOL_5M_FLOOR_USD = 300;             // m5 vol often missing on fresh pairs; floor low
+// Liquidity gate accepts EITHER real DEX liquidity (post-graduation tokens)
+// OR pump.fun-reported market cap (bonding-curve depth proxy for pre-grad
+// tokens, since DexScreener typically lags pump.fun by 10-30min for fresh
+// launches and reads $0 until then).
+const TG_LIQ_FLOOR_USD = 2000;
+const TG_MCAP_FLOOR_USD = 12000;             // pump.fun mid-momentum threshold
+// 5m vol only enforced when DexScreener has indexed the token — pump.fun
+// firehose tokens don't expose m5 volume separately; the MC gate above
+// substitutes for "real activity" on those.
+const TG_VOL_5M_FLOOR_USD = 300;
 const TG_MAX_AI_EVALS_PER_SCAN = 5;
 const TG_PUBLIC_VERDICTS = new Set(['BULLISH', 'VERY BULLISH', 'RUNNER CANDIDATE']);
 const TG_PRIVATE_MIN_SCORE = 80;
@@ -738,31 +746,33 @@ async function scanAndPost() {
     }
 
     const liq = Number(item.liquidityUsd || 0);
-    if (liq < TG_LIQ_FLOOR_USD) {
+    const mcap = Number(item.fdv || 0);   // pump.fun mapper writes usd_market_cap into fdv
+    const hasDexData = !!(item.raw && item.raw._hasDexData);
+    if (liq < TG_LIQ_FLOOR_USD && mcap < TG_MCAP_FLOOR_USD) {
       rej.liq++;
-      if (!firstReject) firstReject = { why: 'liq', sym: item.symbol, ageMs, liq, vol24: item.volume24h };
+      if (!firstReject) firstReject = { why: 'liq', sym: item.symbol, ageMs, liq, mcap, vol24: item.volume24h };
       continue;
     }
 
-    // 5-min volume lives in DexScreener's pair object. The mapper preserves
-    // it on item.raw.volume.m5 (pump pipeline). Fall back to 24h volume / 288
-    // as a rough proxy when m5 is missing.
-    const vol5m = Number(
-      (item.raw && item.raw.volume && item.raw.volume.m5) ||
-      0
-    ) || (Number(item.volume24h || 0) / 288);
-    if (vol5m < TG_VOL_5M_FLOOR_USD) {
+    // 5-min volume lives in DexScreener's pair object. Only enforce the floor
+    // when we actually have DexScreener data — pre-grad pump.fun tokens won't
+    // have m5 vol but the MC gate above already proves real activity.
+    const vol5m = Number((item.raw && item.raw.volume && item.raw.volume.m5) || 0)
+      || (Number(item.volume24h || 0) / 288);
+    if (hasDexData && vol5m < TG_VOL_5M_FLOOR_USD) {
       rej.vol++;
-      if (!firstReject) firstReject = { why: 'vol', sym: item.symbol, ageMs, liq, vol24: item.volume24h, vol5m };
+      if (!firstReject) firstReject = { why: 'vol', sym: item.symbol, ageMs, liq, mcap, vol5m };
       continue;
     }
 
-    candidates.push({ item, vol5m });
+    // Rank by whichever signal we actually have: DexScreener m5 vol when
+    // available, else pump.fun MC (proxy for bonding-curve momentum).
+    candidates.push({ item, rank: hasDexData ? vol5m : mcap, vol5m, mcap });
   }
   if (candidates.length === 0) {
     console.log(`[tg-scan] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.alreadyCalled} block=${rej.blocklist} age=${rej.age} liq=${rej.liq} vol=${rej.vol}${firstReject ? ` | first=${JSON.stringify(firstReject)}` : ''}`);
   }
-  candidates.sort((a, b) => b.vol5m - a.vol5m);
+  candidates.sort((a, b) => b.rank - a.rank);
   const top = candidates.slice(0, TG_MAX_AI_EVALS_PER_SCAN);
 
   let publicPosts = 0, privatePosts = 0, evaluated = 0;
@@ -4587,6 +4597,7 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       ageMinSec: TG_AGE_MIN_MS / 1000,
       ageMaxSec: TG_AGE_MAX_MS / 1000,
       liqFloorUsd: TG_LIQ_FLOOR_USD,
+      mcapFloorUsd: TG_MCAP_FLOOR_USD,
       vol5mFloorUsd: TG_VOL_5M_FLOOR_USD,
       maxAiEvalsPerScan: TG_MAX_AI_EVALS_PER_SCAN,
       privateMinScore: TG_PRIVATE_MIN_SCORE,
@@ -4614,23 +4625,25 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       if (GMGN_BLOCKLIST.has(ca)) { rej.blocklist++; continue; }
       const ageMs = item.pairCreatedAt ? (now - Number(item.pairCreatedAt)) : null;
       const liq = Number(item.liquidityUsd || 0);
+      const mcap = Number(item.fdv || 0);
+      const hasDexData = !!(item.raw && item.raw._hasDexData);
       const vol5m = Number((item.raw && item.raw.volume && item.raw.volume.m5) || 0) || (Number(item.volume24h || 0) / 288);
       if (ageMs == null || ageMs < TG_AGE_MIN_MS || ageMs > TG_AGE_MAX_MS) {
         rej.age++;
-        if (!samples.age) samples.age = { sym: item.symbol, ageSec: ageMs == null ? null : Math.round(ageMs / 1000), liq, vol5m };
+        if (!samples.age) samples.age = { sym: item.symbol, ageSec: ageMs == null ? null : Math.round(ageMs / 1000), liq, mcap, vol5m };
         continue;
       }
-      if (liq < TG_LIQ_FLOOR_USD) {
+      if (liq < TG_LIQ_FLOOR_USD && mcap < TG_MCAP_FLOOR_USD) {
         rej.liq++;
-        if (!samples.liq) samples.liq = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, vol5m };
+        if (!samples.liq) samples.liq = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap, vol5m, hasDexData };
         continue;
       }
-      if (vol5m < TG_VOL_5M_FLOOR_USD) {
+      if (hasDexData && vol5m < TG_VOL_5M_FLOOR_USD) {
         rej.vol++;
-        if (!samples.vol) samples.vol = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, vol5m };
+        if (!samples.vol) samples.vol = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap, vol5m };
         continue;
       }
-      candidates.push({ sym: item.symbol, ca, ageSec: Math.round(ageMs / 1000), liq: Math.round(liq), vol5m: Math.round(vol5m) });
+      candidates.push({ sym: item.symbol, ca, ageSec: Math.round(ageMs / 1000), liq: Math.round(liq), mcap: Math.round(mcap), vol5m: Math.round(vol5m), hasDexData });
     }
     result.filter = { rejects: rej, samples, candidateCount: candidates.length, candidates: candidates.slice(0, 10) };
 
