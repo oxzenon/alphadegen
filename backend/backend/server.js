@@ -4474,8 +4474,11 @@ app.get('/api/debug/env', (req, res) => {
 // works from pxxl's container without waiting for the 5-min scan cycle.
 app.get('/api/debug/upstream', async (req, res) => {
   const out = {};
+  // Mirror the headers the real ingest code uses — Cloudflare rejects
+  // requests without a real-looking User-Agent.
+  const headers = { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' };
   try {
-    const r = await fetch('https://api.dexscreener.com/token-profiles/latest/v1', { timeout: 8000 });
+    const r = await fetch('https://api.dexscreener.com/token-profiles/latest/v1', { timeout: 10000, headers });
     out.dexscreener = { status: r.status, ok: r.ok };
     if (r.ok) {
       const j = await r.json();
@@ -4483,13 +4486,28 @@ app.get('/api/debug/upstream', async (req, res) => {
     }
   } catch (e) { out.dexscreener = { error: e.message }; }
   try {
-    const r = await fetch('https://frontend-api-v3.pump.fun/coins?sort=created_timestamp&order=DESC&limit=10', { timeout: 8000 });
+    const r = await fetch(`https://frontend-api-v3.pump.fun/coins?offset=0&limit=10&sort=created_timestamp&order=DESC&includeNsfw=false&_=${Date.now()}`, { timeout: 10000, headers });
     out.pumpfun = { status: r.status, ok: r.ok };
     if (r.ok) {
       const j = await r.json();
       out.pumpfun.itemCount = Array.isArray(j) ? j.length : 0;
     }
   } catch (e) { out.pumpfun = { error: e.message }; }
+  // RapidAPI test (X scraper) — only runs if key is present.
+  if (process.env.RAPIDAPI_KEY) {
+    try {
+      const r = await fetch('https://twitter-api45.p.rapidapi.com/search.php?query=solana&search_type=Latest', {
+        timeout: 10000,
+        headers: {
+          'X-RapidAPI-Key': process.env.RAPIDAPI_KEY,
+          'X-RapidAPI-Host': 'twitter-api45.p.rapidapi.com',
+        },
+      });
+      out.rapidapi = { status: r.status, ok: r.ok };
+    } catch (e) { out.rapidapi = { error: e.message }; }
+  } else {
+    out.rapidapi = { skipped: 'no RAPIDAPI_KEY' };
+  }
   res.json(out);
 });
 
