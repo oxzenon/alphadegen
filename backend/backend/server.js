@@ -4575,6 +4575,103 @@ app.get('/api/debug/upstream', async (req, res) => {
   res.json(out);
 });
 
+// Telegram scanner diagnostic: runs the real scan pipeline once and reports
+// each stage's counts + sample data, without actually posting to Telegram.
+// Use this when posts stop appearing to find which gate is rejecting tokens.
+app.get('/api/debug/tg-scan', async (req, res) => {
+  const result = {
+    config: {
+      hasBotToken: !!process.env.TELEGRAM_BOT_TOKEN,
+      hasPublicChannel: !!process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
+      hasPrivateChannel: !!process.env.TELEGRAM_PRIVATE_CHANNEL_ID,
+      ageMinSec: TG_AGE_MIN_MS / 1000,
+      ageMaxSec: TG_AGE_MAX_MS / 1000,
+      liqFloorUsd: TG_LIQ_FLOOR_USD,
+      vol5mFloorUsd: TG_VOL_5M_FLOOR_USD,
+      maxAiEvalsPerScan: TG_MAX_AI_EVALS_PER_SCAN,
+      privateMinScore: TG_PRIVATE_MIN_SCORE,
+      privateDailyCap: TG_PRIVATE_DAILY_CAP,
+      privateDayState: { ...tgPrivateDay, remaining: tgPrivateDailyRemaining() },
+      scanSeenSize: tgScanSeen.size,
+      callsByCaSize: callsByCA.size,
+    },
+  };
+  try {
+    const payload = await _runFetchAndIngest('pump', '');
+    const items = Array.isArray(payload && payload.items) ? payload.items : [];
+    result.fetch = { ok: true, itemCount: items.length };
+    if (items.length === 0) return res.json(result);
+
+    const now = Date.now();
+    const candidates = [];
+    const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, vol: 0 };
+    const samples = { age: null, liq: null, vol: null };
+    for (const item of items) {
+      if (!item || !item.baseTokenAddress) { rej.noCa++; continue; }
+      const ca = item.baseTokenAddress;
+      if (tgScanSeen.has(ca)) { rej.seen++; continue; }
+      if (callsByCA.has(ca)) { rej.alreadyCalled++; continue; }
+      if (GMGN_BLOCKLIST.has(ca)) { rej.blocklist++; continue; }
+      const ageMs = item.pairCreatedAt ? (now - Number(item.pairCreatedAt)) : null;
+      const liq = Number(item.liquidityUsd || 0);
+      const vol5m = Number((item.raw && item.raw.volume && item.raw.volume.m5) || 0) || (Number(item.volume24h || 0) / 288);
+      if (ageMs == null || ageMs < TG_AGE_MIN_MS || ageMs > TG_AGE_MAX_MS) {
+        rej.age++;
+        if (!samples.age) samples.age = { sym: item.symbol, ageSec: ageMs == null ? null : Math.round(ageMs / 1000), liq, vol5m };
+        continue;
+      }
+      if (liq < TG_LIQ_FLOOR_USD) {
+        rej.liq++;
+        if (!samples.liq) samples.liq = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, vol5m };
+        continue;
+      }
+      if (vol5m < TG_VOL_5M_FLOOR_USD) {
+        rej.vol++;
+        if (!samples.vol) samples.vol = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, vol5m };
+        continue;
+      }
+      candidates.push({ sym: item.symbol, ca, ageSec: Math.round(ageMs / 1000), liq: Math.round(liq), vol5m: Math.round(vol5m) });
+    }
+    result.filter = { rejects: rej, samples, candidateCount: candidates.length, candidates: candidates.slice(0, 10) };
+
+    // Optional: run AI on top candidate so we can see the verdict path too.
+    if (candidates.length > 0 && req.query.ai === '1') {
+      const top = items.find(i => i.baseTokenAddress === candidates[0].ca);
+      try {
+        const r = await generateAiSummary([top], `Diag: ${top.symbol} ${top.baseTokenAddress}`);
+        const parsed = parseTldr(r && r.summary || '');
+        result.ai = { ok: true, verdict: parsed.verdict, score: parsed.score, parseStatus: parsed.parseStatus, summaryPreview: (r && r.summary || '').slice(0, 200) };
+      } catch (e) {
+        result.ai = { ok: false, error: e && e.message };
+      }
+    }
+  } catch (e) {
+    result.fetch = { ok: false, error: e && e.message };
+  }
+  res.json(result);
+});
+
+// Telegram post tester: confirms the bot token + channel IDs actually work
+// by sending a 1-line test message. Hit with ?channel=public or ?channel=private.
+app.get('/api/debug/tg-post', async (req, res) => {
+  const channel = (req.query.channel === 'private') ? 'private' : 'public';
+  const channelId = channel === 'private'
+    ? process.env.TELEGRAM_PRIVATE_CHANNEL_ID
+    : process.env.TELEGRAM_PUBLIC_CHANNEL_ID;
+  if (!process.env.TELEGRAM_BOT_TOKEN) return res.json({ ok: false, error: 'TELEGRAM_BOT_TOKEN missing' });
+  if (!channelId) return res.json({ ok: false, error: `TELEGRAM_${channel.toUpperCase()}_CHANNEL_ID missing` });
+  try {
+    const r = await tgPostMessage({
+      channelId,
+      text: `<i>AlphaDegen connectivity test — ${new Date().toISOString()}</i>`,
+      disablePreview: true,
+    });
+    res.json({ ok: true, channel, channelId, messageId: r.messageId });
+  } catch (e) {
+    res.json({ ok: false, channel, channelId, error: e && e.message, name: e && e.name });
+  }
+});
+
 // Public leaderboard endpoint — auto-graded AlphaDegen AI track record.
 app.get('/api/leaderboard', (req, res) => {
   try {
