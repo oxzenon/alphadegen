@@ -6,7 +6,21 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 require('dotenv').config();
-const fetch = require('node-fetch');
+// node-fetch v2 hangs with "Premature close" on pxxl's egress for HTTPS reads
+// (works fine via the gmgn-cli subprocess which uses its own HTTP stack).
+// Native fetch (undici) handles HTTP/2 cleanly. Translate the v2-style
+// `timeout` option to AbortSignal so existing call sites keep working.
+const _nativeFetch = global.fetch;
+const fetch = _nativeFetch
+  ? function fetch(url, opts = {}) {
+      const o = { ...opts };
+      if (o.timeout != null && o.signal == null) {
+        try { o.signal = AbortSignal.timeout(o.timeout); } catch (_) {}
+      }
+      delete o.timeout;
+      return _nativeFetch(url, o);
+    }
+  : require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
 const { sendResetCode, verifyTransport: verifyMailer } = require('./mailer');
