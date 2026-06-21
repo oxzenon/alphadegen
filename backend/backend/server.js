@@ -4442,6 +4442,60 @@ app.get('/api/debug/db', async (req, res) => {
   res.json(out);
 });
 
+// Env var presence check — never reveals values, just whether each is set.
+// Tells us at a glance whether upstream APIs (Groq/Apify/Telegram/GMGN) will
+// actually function on the deployed instance.
+app.get('/api/debug/env', (req, res) => {
+  const present = (k) => {
+    const v = process.env[k];
+    return !!(v && v.trim() && !/^your_/i.test(v));
+  };
+  const keys = [
+    'DATABASE_URL',
+    'GROQ_API_KEY',
+    'APIFY_API_TOKEN',
+    'APIFY_ACTOR_ID',
+    'GMGN_API_KEY',
+    'TELEGRAM_BOT_TOKEN',
+    'TELEGRAM_PUBLIC_CHANNEL_ID',
+    'TELEGRAM_PRIVATE_CHANNEL_ID',
+    'TELEGRAM_PUBLIC_CHANNEL_USERNAME',
+    'GOOGLE_CLIENT_ID',
+    'GMAIL_USER',
+    'GMAIL_APP_PASSWORD',
+    'FROM_EMAIL',
+    'PRIVY_APP_ID',
+    'PRIVY_APP_SECRET',
+  ];
+  const out = {};
+  for (const k of keys) out[k] = present(k);
+  res.json(out);
+});
+
+// Live upstream probe — hits DexScreener and Pump.fun with the same shape
+// the scanner uses, returns counts so we can see whether the network path
+// works from pxxl's container without waiting for the 5-min scan cycle.
+app.get('/api/debug/upstream', async (req, res) => {
+  const out = {};
+  try {
+    const r = await fetch('https://api.dexscreener.com/token-profiles/latest/v1', { timeout: 8000 });
+    out.dexscreener = { status: r.status, ok: r.ok };
+    if (r.ok) {
+      const j = await r.json();
+      out.dexscreener.itemCount = Array.isArray(j) ? j.length : (j && j.length) || 0;
+    }
+  } catch (e) { out.dexscreener = { error: e.message }; }
+  try {
+    const r = await fetch('https://frontend-api-v3.pump.fun/coins?sort=created_timestamp&order=DESC&limit=10', { timeout: 8000 });
+    out.pumpfun = { status: r.status, ok: r.ok };
+    if (r.ok) {
+      const j = await r.json();
+      out.pumpfun.itemCount = Array.isArray(j) ? j.length : 0;
+    }
+  } catch (e) { out.pumpfun = { error: e.message }; }
+  res.json(out);
+});
+
 // Public leaderboard endpoint — auto-graded AlphaDegen AI track record.
 app.get('/api/leaderboard', (req, res) => {
   try {
