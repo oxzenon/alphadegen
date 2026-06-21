@@ -6,11 +6,27 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 require('dotenv').config();
-// node-fetch v2 hangs with "Premature close" on pxxl's egress for HTTPS reads
-// (works fine via the gmgn-cli subprocess which uses its own HTTP stack).
-// Native fetch (undici) handles HTTP/2 cleanly. Translate the v2-style
-// `timeout` option to AbortSignal so existing call sites keep working.
+// "Premature close" plagues both node-fetch v2 AND default undici on pxxl
+// egress when hitting Cloudflare-fronted hosts (DexScreener, pump.fun). Three
+// known causes, mitigated below:
+//   1) keep-alive pool reuses a half-closed socket → use a fresh Agent with
+//      keepAliveTimeout=1ms (effectively no pooling for these external calls).
+//   2) gzip/br decompression buffer mismatch → request identity encoding.
+//   3) pxxl IPv6 routes to a flaky AAAA record → force IPv4 (autoSelectFamily
+//      tries both with a short race, picking whichever connects first).
+// Also translates v2-style `timeout` option to AbortSignal so existing call
+// sites keep working.
 const _nativeFetch = global.fetch;
+let _externalDispatcher = null;
+try {
+  const { Agent } = require('undici');
+  _externalDispatcher = new Agent({
+    keepAliveTimeout: 1,
+    keepAliveMaxTimeout: 1,
+    connect: { timeout: 10_000, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500 },
+  });
+} catch (e) { console.warn('[fetch] undici Agent unavailable, using default dispatcher:', e.message); }
+if (_externalDispatcher) console.log('[fetch] undici Agent ready (no-keepalive + autoSelectFamily)');
 const fetch = _nativeFetch
   ? function fetch(url, opts = {}) {
       const o = { ...opts };
@@ -18,6 +34,8 @@ const fetch = _nativeFetch
         try { o.signal = AbortSignal.timeout(o.timeout); } catch (_) {}
       }
       delete o.timeout;
+      o.headers = { 'Accept-Encoding': 'identity', ...(o.headers || {}) };
+      if (_externalDispatcher && !o.dispatcher) o.dispatcher = _externalDispatcher;
       return _nativeFetch(url, o);
     }
   : require('node-fetch');
