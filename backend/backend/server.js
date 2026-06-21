@@ -16,17 +16,22 @@ require('dotenv').config();
 //      tries both with a short race, picking whichever connects first).
 // Also translates v2-style `timeout` option to AbortSignal so existing call
 // sites keep working.
-const _nativeFetch = global.fetch;
-let _externalDispatcher = null;
-try {
-  const { Agent } = require('undici');
-  _externalDispatcher = new Agent({
-    keepAliveTimeout: 1,
-    keepAliveMaxTimeout: 1,
-    connect: { timeout: 10_000, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500 },
-  });
-} catch (e) { console.warn('[fetch] undici Agent unavailable, using default dispatcher:', e.message); }
-if (_externalDispatcher) console.log('[fetch] undici Agent ready (no-keepalive + autoSelectFamily)');
+// CRITICAL: bundled-undici (powers global.fetch) and installed-undici (gives
+// us Agent) are different versions, and their dispatcher contracts don't
+// match — passing v6 Agent into bundled fetch throws
+// "UND_ERR_INVALID_ARG: invalid onError method". So we use undici.fetch from
+// the SAME package as Agent. Falls back to global.fetch if undici isn't
+// installed.
+let _undici = null;
+try { _undici = require('undici'); } catch (e) { console.warn('[fetch] undici package missing:', e.message); }
+const _externalDispatcher = _undici ? new _undici.Agent({
+  keepAliveTimeout: 1,
+  keepAliveMaxTimeout: 1,
+  connect: { timeout: 10_000, autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500 },
+}) : null;
+const _nativeFetch = (_undici && _undici.fetch) || global.fetch;
+if (_undici) console.log('[fetch] using installed undici', (_undici.Agent && _undici.Agent.name) ? 'v6' : '', '(no-keepalive + autoSelectFamily)');
+else console.log('[fetch] using bundled global.fetch (no custom dispatcher)');
 // Undici fetch throws a generic `TypeError: fetch failed` and hides the real
 // reason in err.cause (ENOTFOUND / ECONNRESET / certificate errors / etc.).
 // Unwrap it onto err.message so log lines stay useful without leaking stacks.
