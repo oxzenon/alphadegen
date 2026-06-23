@@ -714,11 +714,12 @@ async function tgPostToChannel({ item, summary, parsed, kind, channelId, crossPo
 async function scanAndPost() {
   if (!process.env.TELEGRAM_BOT_TOKEN) return;
 
-  // Scanner pulls by usd_market_cap DESC — fresh-launch firehose almost never
+  // Scanner pulls by market_cap DESC — fresh-launch firehose almost never
   // clears our MC floor, so created_timestamp would just return noise.
+  // (Param name is `market_cap`, NOT `usd_market_cap` — the latter 400s.)
   let payload;
   try {
-    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'usd_market_cap' });
+    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'market_cap' });
   } catch (err) {
     console.warn('[tg-scan] fetch failed:', err && err.message);
     return;
@@ -2186,22 +2187,33 @@ async function _runFetchAndIngest(source, q, opts = {}) {
     console.log('Fetching from Pump.fun via api-server...');
 
     // Step 1: Get tokens from Pump.fun. Default sort is created_timestamp
-    // (dashboard wants fresh launches). Scanner can pass pumpSort='usd_market_cap'
-    // to get the high-MC momentum plays instead — fresh tokens almost never
-    // pass our $5k MC gate so calling them is just noise.
-    const sortKey = ['usd_market_cap', 'last_trade_timestamp', 'king_of_the_hill_timestamp']
-      .includes(opts.pumpSort) ? opts.pumpSort : 'created_timestamp';
-    const url = `https://frontend-api-v3.pump.fun/coins?offset=0&limit=50&sort=${sortKey}&order=DESC&includeNsfw=false&_=${Date.now()}`;
-    console.log('Fetching from Pump.fun:', url);
-
-    const r = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0',
-        'Accept': 'application/json',
-        'Cache-Control': 'no-cache',
-      },
-      timeout: 15000
-    });
+    // (dashboard wants fresh launches). Scanner passes pumpSort='market_cap'
+    // to get high-MC momentum plays — fresh tokens almost never clear our
+    // $5k MC gate so calling them is just noise.
+    //
+    // NB: the sort PARAM is `market_cap` (Pump.fun returns 400 for
+    // `usd_market_cap` even though that's the field on the coin object).
+    // Valid values per Pump.fun frontend-api-v3: created_timestamp,
+    // last_trade_timestamp, market_cap, reply_count.
+    const validSorts = ['created_timestamp', 'last_trade_timestamp', 'market_cap', 'reply_count'];
+    async function fetchPumpList(sort) {
+      const url = `https://frontend-api-v3.pump.fun/coins?offset=0&limit=50&sort=${sort}&order=DESC&includeNsfw=false&_=${Date.now()}`;
+      console.log('Fetching from Pump.fun:', url);
+      const r = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json', 'Cache-Control': 'no-cache' },
+        timeout: 15000,
+      });
+      return r;
+    }
+    const requestedSort = validSorts.includes(opts.pumpSort) ? opts.pumpSort : 'created_timestamp';
+    let r = await fetchPumpList(requestedSort);
+    // Pump.fun occasionally 400s on non-default sorts (rotating restrictions).
+    // Don't kill the whole scanner — fall back to created_timestamp so we still
+    // get tokens, just with the dashboard's default ordering for one cycle.
+    if (!r.ok && requestedSort !== 'created_timestamp') {
+      console.warn(`[pump] sort=${requestedSort} returned ${r.status}, retrying with created_timestamp`);
+      r = await fetchPumpList('created_timestamp');
+    }
 
     if (!r.ok) {
       throw new Error(`Pump.fun API returned status ${r.status}`);
@@ -4621,9 +4633,9 @@ app.get('/api/debug/tg-scan', async (req, res) => {
     },
   };
   try {
-    const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'usd_market_cap' });
+    const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'market_cap' });
     const items = Array.isArray(payload && payload.items) ? payload.items : [];
-    result.fetch = { ok: true, itemCount: items.length, sort: 'usd_market_cap' };
+    result.fetch = { ok: true, itemCount: items.length, sort: 'market_cap' };
     if (items.length === 0) return res.json(result);
 
     const now = Date.now();
