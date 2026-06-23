@@ -19,7 +19,18 @@ function analyzeRugRisk(token) {
   const warnings = [];
   let riskScore  = 0; // 0-100, higher = more dangerous
 
-  // ── Metric extraction ─────────────────────────────────────────────────────
+  // ── Data availability gate ────────────────────────────────────────────────
+  // Pre-graduation pump.fun bonding-curve tokens trade off-DEX. DexScreener
+  // doesn't index them for 10-30 minutes after launch, which means liq=$0,
+  // BSR=0, vol=$0. Without this gate the engine slapped EXTREME (rug=100/100)
+  // on every fresh pump.fun token because of MICRO_LIQUIDITY + HONEYPOT_PATTERN
+  // false positives — and the Telegram scanner rejected them all.
+  // When DEX data is absent we run a REDUCED set of checks: only the
+  // pump.fun-native signals (age, replies, socials, dev wallet, isGraduated).
+  // The on-chain (DEX-derived) signals are returned as UNKNOWN instead of MAX.
+  const hasDexData    = !!(token.hasDexData || token._hasDexData || token.raw?._hasDexData
+                          || (token.txns && (token.txns.h24 || token.txns.h6 || token.txns.h1))
+                          || Number(token.liquidityUsd || token.liquidity?.usd || 0) > 0);
   const liquidityUsd  = Number(token.liquidityUsd   || token.liquidity?.usd || 0);
   const volume24h     = Number(token.volume24h       || token.volume?.h24   || 0);
   const buys          = Number(token.txns?.h24?.buys  || token.buys  || 0);
@@ -46,7 +57,13 @@ function analyzeRugRisk(token) {
   //    The most actionable rug signal: if the LP is tiny relative to market cap,
   //    devs can pull the rug for almost no cost to them but total loss for buyers.
   // ═══════════════════════════════════════════════════════════════════════════
-  if (liquidityUsd < 500) {
+  if (!hasDexData) {
+    // No DEX index yet — we genuinely don't know the LP depth. Flag it as
+    // "data missing" but DON'T penalize (a $0 liquidity reading is the API
+    // saying "I don't know" for pre-grad pump.fun tokens, not "the pool is empty").
+    flags.push('DEX_DATA_UNAVAILABLE');
+    warnings.push('DEX has not indexed this pair yet — liquidity/BSR/volume are UNKNOWN, not zero');
+  } else if (liquidityUsd < 500) {
     flags.push('MICRO_LIQUIDITY');
     warnings.push('Liquidity under $500 — instant rug territory, do not trade');
     riskScore += 50;
@@ -65,11 +82,12 @@ function analyzeRugRisk(token) {
   }
 
   // Liquidity-to-MCap ratio check (the key degen health metric)
-  if (marketCap > 0 && liqToMcap < 1 && liquidityUsd < 20000) {
+  // Gated on hasDexData: pre-grad tokens have liq=$0 by API quirk, not by truth.
+  if (hasDexData && marketCap > 0 && liqToMcap < 1 && liquidityUsd < 20000) {
     flags.push('DANGER_LOW_LIQ_MCAP_RATIO');
     warnings.push(`Liq/MCap only ${liqToMcap.toFixed(1)}% — pool is tiny vs. market cap, easy rug`);
     riskScore += 25;
-  } else if (marketCap > 0 && liqToMcap < 3 && liquidityUsd < 50000) {
+  } else if (hasDexData && marketCap > 0 && liqToMcap < 3 && liquidityUsd < 50000) {
     flags.push('LOW_LIQ_MCAP_RATIO');
     warnings.push(`Liq/MCap is ${liqToMcap.toFixed(1)}% — liquidity thin relative to market cap`);
     riskScore += 10;
@@ -79,19 +97,23 @@ function analyzeRugRisk(token) {
   // 2. HONEYPOT PATTERN DETECTION
   //    Honeypots let you buy but block sells (via tax, blacklist, or code trap).
   //    Signal: many buys + zero/near-zero sells over meaningful time period.
+  //    Requires DEX-indexed txn counts — synthetic txns from pump.fun reply_count
+  //    would trip every false positive.
   // ═══════════════════════════════════════════════════════════════════════════
-  if (buys >= 10 && sells === 0 && ageMinutes > 15) {
-    flags.push('HONEYPOT_PATTERN');
-    warnings.push('All buys, zero sells detected — strong honeypot indicator, cannot exit');
-    riskScore += 40;
-  } else if (buys >= 5 && sells <= 1 && ageMinutes > 30) {
-    flags.push('POSSIBLE_HONEYPOT');
-    warnings.push('Near-zero sell activity — possible sell restriction, verify on DexScreener');
-    riskScore += 25;
-  } else if (buySellRatio > 20 && totalTxs > 20 && ageMinutes > 60) {
-    flags.push('EXTREME_BUY_SKEW');
-    warnings.push('Extreme buy skew — very unusual, verify sells are actually possible');
-    riskScore += 15;
+  if (hasDexData) {
+    if (buys >= 10 && sells === 0 && ageMinutes > 15) {
+      flags.push('HONEYPOT_PATTERN');
+      warnings.push('All buys, zero sells detected — strong honeypot indicator, cannot exit');
+      riskScore += 40;
+    } else if (buys >= 5 && sells <= 1 && ageMinutes > 30) {
+      flags.push('POSSIBLE_HONEYPOT');
+      warnings.push('Near-zero sell activity — possible sell restriction, verify on DexScreener');
+      riskScore += 25;
+    } else if (buySellRatio > 20 && totalTxs > 20 && ageMinutes > 60) {
+      flags.push('EXTREME_BUY_SKEW');
+      warnings.push('Extreme buy skew — very unusual, verify sells are actually possible');
+      riskScore += 15;
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -100,43 +122,47 @@ function analyzeRugRisk(token) {
   //    Signal: huge volume BUT tiny transaction count relative to that volume.
   //    Also: vol/liq > 15x is almost always manipulated.
   // ═══════════════════════════════════════════════════════════════════════════
-  if (volToLiq > 20 && totalTxs < 50) {
-    flags.push('WASH_TRADING_HIGH_CONFIDENCE');
-    warnings.push('Extremely high volume-to-liquidity with low tx count — wash trading likely');
-    riskScore += 30;
-  } else if (volToLiq > 12 && totalTxs < 100) {
-    flags.push('SUSPICIOUS_VOLUME_SPIKE');
-    warnings.push('Abnormal volume spike relative to liquidity — possible manipulation');
-    riskScore += 18;
-  } else if (volToLiq > 8) {
-    flags.push('HIGH_VOLUME_VOLATILITY');
-    warnings.push('Very high trading intensity — monitor for wash trading');
-    riskScore += 8;
-  }
+  if (hasDexData) {
+    if (volToLiq > 20 && totalTxs < 50) {
+      flags.push('WASH_TRADING_HIGH_CONFIDENCE');
+      warnings.push('Extremely high volume-to-liquidity with low tx count — wash trading likely');
+      riskScore += 30;
+    } else if (volToLiq > 12 && totalTxs < 100) {
+      flags.push('SUSPICIOUS_VOLUME_SPIKE');
+      warnings.push('Abnormal volume spike relative to liquidity — possible manipulation');
+      riskScore += 18;
+    } else if (volToLiq > 8) {
+      flags.push('HIGH_VOLUME_VOLATILITY');
+      warnings.push('Very high trading intensity — monitor for wash trading');
+      riskScore += 8;
+    }
 
-  // Average tx size outlier: $10k+ avg = one whale doing all the volume
-  if (avgTxSize > 10000 && totalTxs < 20) {
-    flags.push('SINGLE_WHALE_VOLUME');
-    warnings.push('Volume dominated by very large single transactions — not organic');
-    riskScore += 15;
+    // Average tx size outlier: $10k+ avg = one whale doing all the volume
+    if (avgTxSize > 10000 && totalTxs < 20) {
+      flags.push('SINGLE_WHALE_VOLUME');
+      warnings.push('Volume dominated by very large single transactions — not organic');
+      riskScore += 15;
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // 4. SELL PRESSURE / COORDINATED DUMP
   //    High sell ratio = bag holders trying to exit. >75% sells = dump in progress.
   // ═══════════════════════════════════════════════════════════════════════════
-  if (sellRatio > 0.80 && totalTxs > 10) {
-    flags.push('MASS_SELL_DUMP');
-    warnings.push('80%+ of transactions are sells — coordinated dump in progress');
-    riskScore += 30;
-  } else if (sellRatio > 0.70 && totalTxs > 10) {
-    flags.push('HEAVY_SELL_PRESSURE');
-    warnings.push('Heavy sell pressure — potential distribution/dump phase');
-    riskScore += 20;
-  } else if (sellRatio > 0.60 && totalTxs > 10) {
-    flags.push('ELEVATED_SELL_PRESSURE');
-    warnings.push('More sellers than buyers — exercise caution');
-    riskScore += 10;
+  if (hasDexData) {
+    if (sellRatio > 0.80 && totalTxs > 10) {
+      flags.push('MASS_SELL_DUMP');
+      warnings.push('80%+ of transactions are sells — coordinated dump in progress');
+      riskScore += 30;
+    } else if (sellRatio > 0.70 && totalTxs > 10) {
+      flags.push('HEAVY_SELL_PRESSURE');
+      warnings.push('Heavy sell pressure — potential distribution/dump phase');
+      riskScore += 20;
+    } else if (sellRatio > 0.60 && totalTxs > 10) {
+      flags.push('ELEVATED_SELL_PRESSURE');
+      warnings.push('More sellers than buyers — exercise caution');
+      riskScore += 10;
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -191,25 +217,29 @@ function analyzeRugRisk(token) {
   // ═══════════════════════════════════════════════════════════════════════════
   // 7. VOLUME / ACTIVITY ANOMALIES
   //    Low volume for an old token = dead. High age + low tx count = ghost token.
+  //    Gated on hasDexData — pre-grad tokens trade on the bonding curve, not the
+  //    DEX, so their DexScreener vol = $0 is "not indexed" not "dead".
   // ═══════════════════════════════════════════════════════════════════════════
-  if (volume24h < 300 && ageMinutes > 30) {
-    flags.push('VIRTUALLY_ZERO_VOLUME');
-    warnings.push('Almost zero trading volume — token is dead or illiquid');
-    riskScore += 20;
-  } else if (volume24h < 1500 && ageMinutes > 60) {
-    flags.push('VERY_LOW_VOLUME');
-    warnings.push('Very low trading volume for token age');
-    riskScore += 10;
-  }
+  if (hasDexData) {
+    if (volume24h < 300 && ageMinutes > 30) {
+      flags.push('VIRTUALLY_ZERO_VOLUME');
+      warnings.push('Almost zero trading volume — token is dead or illiquid');
+      riskScore += 20;
+    } else if (volume24h < 1500 && ageMinutes > 60) {
+      flags.push('VERY_LOW_VOLUME');
+      warnings.push('Very low trading volume for token age');
+      riskScore += 10;
+    }
 
-  if (totalTxs < 5 && ageMinutes > 60) {
-    flags.push('GHOST_TOKEN');
-    warnings.push('Fewer than 5 transactions after 1 hour — possible ghost/abandoned token');
-    riskScore += 20;
-  } else if (totalTxs < 15 && ageMinutes > 30) {
-    flags.push('VERY_LOW_ACTIVITY');
-    warnings.push('Very low transaction count — limited real interest');
-    riskScore += 10;
+    if (totalTxs < 5 && ageMinutes > 60) {
+      flags.push('GHOST_TOKEN');
+      warnings.push('Fewer than 5 transactions after 1 hour — possible ghost/abandoned token');
+      riskScore += 20;
+    } else if (totalTxs < 15 && ageMinutes > 30) {
+      flags.push('VERY_LOW_ACTIVITY');
+      warnings.push('Very low transaction count — limited real interest');
+      riskScore += 10;
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
@@ -245,7 +275,10 @@ function analyzeRugRisk(token) {
   //    No LP lock = devs can pull liquidity at any moment (most common rug).
   //    No contract renounce = devs can mint/blacklist/modify at any time.
   // ═══════════════════════════════════════════════════════════════════════════
-  if (!lpLocked && !isGraduated && liquidityUsd < 50000) {
+  // LP-lock penalty only applies when we actually know the LP state. Pre-grad
+  // pump.fun bonding-curve LP is automatically locked by the curve contract;
+  // penalizing this is incorrect.
+  if (hasDexData && !lpLocked && !isGraduated && liquidityUsd < 50000) {
     flags.push('LP_NOT_LOCKED');
     warnings.push('Liquidity is not locked — devs can pull the pool at any time');
     riskScore += 15;

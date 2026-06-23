@@ -787,6 +787,54 @@ async function scanAndPost() {
   candidates.sort((a, b) => b.rank - a.rank);
   const top = candidates.slice(0, TG_MAX_AI_EVALS_PER_SCAN);
 
+  // Last-mile DexScreener retry: the bulk lookup above may have missed coverage
+  // for some of these specific CAs (DexScreener returns up to ~30 pairs per call
+  // and stale-misses are common). Retry just the top candidates one-by-one so
+  // the AI gets full BSR/liq/vol data when possible — pre-grad tokens still go
+  // through with hasDexData=false and the new PRE-GRAD prompt rule.
+  const topNoDex = top.filter(c => !c.item.hasDexData && !c.item.raw?._hasDexData);
+  if (topNoDex.length > 0 && !dexBreakerOpen()) {
+    try {
+      const cas = topNoDex.map(c => c.item.baseTokenAddress).filter(Boolean);
+      if (cas.length > 0) {
+        const url = `https://api.dexscreener.com/latest/dex/tokens/${cas.join(',')}`;
+        const r = await fetch(url, { timeout: 10000 });
+        noteDexResponse(r.status);
+        if (r.ok) {
+          const data = await r.json();
+          const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+          // Pick highest-liq pair per CA.
+          const byCa = new Map();
+          for (const p of pairs) {
+            const addr = p && p.baseToken && p.baseToken.address;
+            if (!addr) continue;
+            const liq = Number(p.liquidity?.usd || 0);
+            const prev = byCa.get(addr);
+            if (!prev || liq > Number(prev.liquidity?.usd || 0)) byCa.set(addr, p);
+          }
+          let hydrated = 0;
+          for (const c of topNoDex) {
+            const p = byCa.get(c.item.baseTokenAddress);
+            if (!p) continue;
+            // Splice the DEX data into the item so the AI sees it.
+            c.item.priceUsd = p.priceUsd || c.item.priceUsd;
+            c.item.volume24h = p.volume?.h24 || c.item.volume24h;
+            c.item.liquidityUsd = p.liquidity?.usd || c.item.liquidityUsd;
+            c.item.fdv = p.fdv || c.item.fdv;
+            c.item.txns = p.txns || c.item.txns;
+            c.item.priceChange = p.priceChange || c.item.priceChange;
+            c.item.hasDexData = true;
+            if (c.item.raw) c.item.raw._hasDexData = true;
+            hydrated++;
+          }
+          if (hydrated > 0) console.log(`[tg-scan] hydrated ${hydrated}/${topNoDex.length} top candidates via DEX retry`);
+        }
+      }
+    } catch (err) {
+      console.warn('[tg-scan] DEX retry failed (non-critical):', err && err.message);
+    }
+  }
+
   let publicPosts = 0, privatePosts = 0, evaluated = 0;
   for (const { item } of top) {
     tgMarkScanSeen(item.baseTokenAddress);
@@ -1704,8 +1752,26 @@ function buildAiPrompt(tokens, query) {
       ? t.riskFlags.join(', ')
       : 'none';
 
+    // DATA AVAILABILITY — critical context for the AI when reading metrics.
+    // Pre-graduation pump.fun tokens trade on the bonding curve, not a DEX,
+    // so DexScreener typically lags 10-30min and returns $0 liquidity / no
+    // BSR for them. Without this block the AI was treating "Liq: $0" as a
+    // honeypot and scoring every fresh launch at rug risk 100/100.
+    const hasDexData = !!(t.hasDexData || t._hasDexData || t.raw?._hasDexData);
+    const isPreGrad = !graduated && !hasDexData;
+    let dataAvailabilityBlock;
+    if (hasDexData) {
+      dataAvailabilityBlock = 'DATA AVAILABILITY: ✓ Full DEX-indexed snapshot. Liquidity, BSR, vol/liq, and price changes are LIVE — trust them.';
+    } else if (isPreGrad) {
+      dataAvailabilityBlock = `DATA AVAILABILITY: ⚠ Pre-graduation pump.fun bonding-curve token. DexScreener has NOT indexed this pair yet (typical lag: 10-30m post-launch). Treat Liq: $0, BSR, vol/liq as UNKNOWN, not as evidence of a rug or honeypot. The reliable signals here are: market cap (bonding-curve depth proxy), age, reply_count, and socials. Do NOT score rug risk off missing DEX data.`;
+    } else {
+      dataAvailabilityBlock = 'DATA AVAILABILITY: ⚠ DEX data not available. Treat missing on-chain metrics as UNKNOWN — do not assume the worst case.';
+    }
+
     return `━━━ TOKEN ${i + 1}: ${t.name || t.symbol || 'Unknown'} (${t.symbol || '??'}) ━━━
 Chain: ${t.chain || t.chainId || 'unknown'}  |  Age: ${age}  |  Stage: ${stage}  |  Graduated: ${yn(graduated)}
+
+${dataAvailabilityBlock}
 
 CONVICTION SCORE: ${t.score || 0}/100 (${t.convictionLevel || 'UNKNOWN'})
 Score Breakdown:
@@ -1768,6 +1834,14 @@ INSTRUCTIONS (NON-NEGOTIABLE):
   3. SENTIMENT RULE — if Social Signal is "NONE", do NOT default to bearish. Cross-check the BSR and vol/liq ratio first:
        - If BSR > 1.5 AND vol/liq > 2.0 → on-chain demand is strong; sentiment is at minimum NEUTRAL.
        - Only call sentiment bearish if BSR < 1.0 OR vol/liq < 0.5 alongside no socials.
+
+  3a. PRE-GRAD / NO-DEX-DATA RULE (CRITICAL — this fixes the most common verdict error):
+       When DATA AVAILABILITY says the pair is pre-graduation / not DEX-indexed yet:
+         - Liq: $0, BSR: 0, vol24h: $0, vol/liq: 0, txs: 0 are ALL "UNKNOWN" — NOT bearish, NOT a honeypot, NOT dead.
+         - The reliable signals are: Market Cap (bonding-curve depth), Age, reply_count, Twitter/TG/Website presence.
+         - A pump.fun bonding-curve token with $20k-$500k MC and active socials is a NORMAL fresh launch, NOT a rug. It belongs on TRACK B (RUNNER CANDIDATE) if the runner factors pass — score it by the early-signal factors (narrative, KOL pickup, social presence, MC depth, dev identity), not by the DEX metrics that don't exist yet.
+         - Do NOT slap VERY BEARISH / AVOID on a pre-grad token just because DEX metrics are zero. That is a category error.
+         - Rug Risk score from the engine has been adjusted to NOT penalize missing-DEX-data tokens; trust the engine's score on these.
 
   4. PUMP THESIS must be concrete: name the specific scenario (e.g. "KOL pickup + BSR holds >1.5") AND the on-chain signal that confirms it ("3 consecutive 5m green candles with rising vol").
 
@@ -2237,31 +2311,43 @@ async function _runFetchAndIngest(source, q, opts = {}) {
       throw err;
     }
 
-    // Step 2: Get token addresses for DexScreener lookup
-    const tokenAddresses = coins
-      .filter(c => !c.is_banned && c.mint)
-      .slice(0, 30)
-      .map(c => c.mint);
+    // Step 2: Get token addresses for DexScreener lookup. Enrich ALL coins
+    // (was: first 30 only). DexScreener's tokens endpoint accepts up to 30
+    // CAs per call, so we batch. Reason the scanner is the consumer here:
+    // even tokens ranked 30-50 by the Pump.fun firehose can be top-MC plays
+    // when we sort by last_trade_timestamp — leaving them un-enriched made
+    // the AI see $0 liq + ∞ BSR and reject everything as a honeypot.
+    const enrichables = coins.filter(c => !c.is_banned && c.mint);
+    const tokenAddresses = enrichables.map(c => c.mint);
 
     console.log('Looking up', tokenAddresses.length, 'tokens on DexScreener for real-time data...');
 
-    // Step 3: Fetch real-time data from DexScreener (gated by breaker)
+    // Step 3: Fetch real-time data from DexScreener in batches of 30 (gated by breaker)
     let dexData = {};
     if (tokenAddresses.length > 0 && !dexBreakerOpen()) {
       try {
-        const dexUrl = `https://api.dexscreener.com/latest/dex/tokens/${tokenAddresses.join(',')}`;
-        const dexRes = await fetch(dexUrl, { timeout: 10000 });
-        noteDexResponse(dexRes.status);
-        if (dexRes.ok) {
+        const batches = [];
+        for (let i = 0; i < tokenAddresses.length; i += 30) {
+          batches.push(tokenAddresses.slice(i, i + 30));
+        }
+        for (const batch of batches) {
+          const dexUrl = `https://api.dexscreener.com/latest/dex/tokens/${batch.join(',')}`;
+          const dexRes = await fetch(dexUrl, { timeout: 10000 });
+          noteDexResponse(dexRes.status);
+          if (!dexRes.ok) continue;
           const dexJson = await dexRes.json();
-          if (dexJson.pairs && Array.isArray(dexJson.pairs)) {
-            dexJson.pairs.forEach(pair => {
-              const addr = pair.baseToken?.address;
-              if (addr) dexData[addr] = pair;
-            });
-            console.log('Got DexScreener data for', Object.keys(dexData).length, 'tokens');
+          if (!dexJson.pairs || !Array.isArray(dexJson.pairs)) continue;
+          // Multiple pairs may exist per token — pick the highest-liquidity one.
+          for (const pair of dexJson.pairs) {
+            const addr = pair.baseToken?.address;
+            if (!addr) continue;
+            const liq = Number(pair.liquidity?.usd || 0);
+            const existing = dexData[addr];
+            const existingLiq = Number(existing?.liquidity?.usd || 0);
+            if (!existing || liq > existingLiq) dexData[addr] = pair;
           }
         }
+        console.log('Got DexScreener data for', Object.keys(dexData).length, 'of', tokenAddresses.length, 'tokens');
       } catch (dexErr) {
         console.warn('DexScreener lookup failed (non-critical):', dexErr.message);
       }
@@ -2306,12 +2392,14 @@ async function _runFetchAndIngest(source, q, opts = {}) {
           liquidityUsd: dexPair?.liquidity?.usd || 0,
           fdv: dexPair?.fdv || c.usd_market_cap || c.market_cap || 0,
 
-          txns: dexPair?.txns || {
-            h24: {
-              buys: c.reply_count || 0,
-              sells: 0
-            }
-          },
+          // CRITICAL: never synthesize fake txn counts (was using reply_count as
+          // "buys" with sells:0 — that's a textbook honeypot pattern and triggered
+          // the rug-risk engine to score every pre-grad pump.fun token at 100/100).
+          // When DexScreener hasn't indexed yet, leave txns null and let the AI
+          // / rug-risk engine treat the data as MISSING, not as a honeypot.
+          txns: dexPair?.txns || null,
+          // Surface DEX-indexed price changes when we have them.
+          priceChange: dexPair?.priceChange || null,
 
           _pumpfun: c,
           _hasDexData: !!dexPair
@@ -2372,6 +2460,7 @@ async function _runFetchAndIngest(source, q, opts = {}) {
         const twitterLink = socials.find(s => s.type && s.type.toLowerCase().includes('twitter'));
         const telegramLink = socials.find(s => s.type && s.type.toLowerCase().includes('telegram'));
         const websiteLink = websites.length > 0 ? websites[0] : null;
+        const pump = p._pumpfun || {};
         return {
           symbol: (p.baseToken && p.baseToken.symbol) || p.symbol || '?',
           name: (p.baseToken && p.baseToken.name) || p.name || 'Unknown',
@@ -2386,6 +2475,13 @@ async function _runFetchAndIngest(source, q, opts = {}) {
           fdv: p.fdv || 0,
           pairCreatedAt: p.pairCreatedAt || null,
           txns: p.txns || null,
+          priceChange: p.priceChange || null,
+          // Pump.fun bonding-curve metadata the prompt + rug-risk read directly.
+          replyCount: Number(pump.reply_count || 0),
+          isGraduated: !!pump.complete,
+          // Pre-grad tokens have no DEX data yet; this flag tells the prompt
+          // builder + downstream filters whether they should believe $0 liq.
+          hasDexData: !!p._hasDexData,
           imageUrl: info.imageUrl || null,
           twitter: twitterLink ? twitterLink.url : null,
           telegram: telegramLink ? telegramLink.url : null,
