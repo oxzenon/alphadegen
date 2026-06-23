@@ -582,13 +582,16 @@ async function pollGmgnAndMatch() {
 const { postMessage: tgPostMessage, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
 const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
 const TG_AGE_MIN_MS = 60 * 1000;             // 60s — let pump.fun bonding curve settle a beat
-const TG_AGE_MAX_MS = 6 * 60 * 60 * 1000;    // 6h — wider window catches mid-momentum pumps
+const TG_AGE_MAX_MS = 14 * 24 * 60 * 60 * 1000;  // 14d — sort=last_trade_timestamp surfaces older
+                                                  // tokens with recent activity; the MC cap below
+                                                  // filters the established blue-chips out.
 // Liquidity gate accepts EITHER real DEX liquidity (post-graduation tokens)
 // OR pump.fun-reported market cap (bonding-curve depth proxy for pre-grad
 // tokens, since DexScreener typically lags pump.fun by 10-30min for fresh
 // launches and reads $0 until then).
 const TG_LIQ_FLOOR_USD = 2000;
 const TG_MCAP_FLOOR_USD = 5000;              // ~5 SOL of real buys — anything less is dev-only noise
+const TG_MCAP_CEILING_USD = 2_000_000;       // skip mega-caps (Fartcoin, etc.) — no 10x left
 // 5m vol only enforced when DexScreener has indexed the token — pump.fun
 // firehose tokens don't expose m5 volume separately; the MC gate above
 // substitutes for "real activity" on those.
@@ -714,12 +717,13 @@ async function tgPostToChannel({ item, summary, parsed, kind, channelId, crossPo
 async function scanAndPost() {
   if (!process.env.TELEGRAM_BOT_TOKEN) return;
 
-  // Scanner pulls by market_cap DESC — fresh-launch firehose almost never
-  // clears our MC floor, so created_timestamp would just return noise.
-  // (Param name is `market_cap`, NOT `usd_market_cap` — the latter 400s.)
+  // Scanner pulls by last_trade_timestamp DESC — that's "tokens that real
+  // people are trading RIGHT NOW", which is the actual momentum signal.
+  // sort=market_cap returns blue-chips like Fartcoin (years old, no upside);
+  // sort=created_timestamp returns the firehose of $0-MC dev launches.
   let payload;
   try {
-    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'market_cap' });
+    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'last_trade_timestamp' });
   } catch (err) {
     console.warn('[tg-scan] fetch failed:', err && err.message);
     return;
@@ -732,7 +736,7 @@ async function scanAndPost() {
 
   const now = Date.now();
   const candidates = [];
-  const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, vol: 0 };
+  const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, mcapMax: 0, vol: 0 };
   let firstReject = null;
   for (const item of items) {
     if (!item || !item.baseTokenAddress) { rej.noCa++; continue; }
@@ -756,6 +760,11 @@ async function scanAndPost() {
       if (!firstReject) firstReject = { why: 'liq', sym: item.symbol, ageMs, liq, mcap, vol24: item.volume24h };
       continue;
     }
+    if (mcap > TG_MCAP_CEILING_USD) {
+      rej.mcapMax = (rej.mcapMax || 0) + 1;
+      if (!firstReject) firstReject = { why: 'mcapMax', sym: item.symbol, ageMs, liq, mcap };
+      continue;
+    }
 
     // 5-min volume lives in DexScreener's pair object. Only enforce the floor
     // when we actually have DexScreener data — pre-grad pump.fun tokens won't
@@ -773,7 +782,7 @@ async function scanAndPost() {
     candidates.push({ item, rank: hasDexData ? vol5m : mcap, vol5m, mcap });
   }
   if (candidates.length === 0) {
-    console.log(`[tg-scan] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.alreadyCalled} block=${rej.blocklist} age=${rej.age} liq=${rej.liq} vol=${rej.vol}${firstReject ? ` | first=${JSON.stringify(firstReject)}` : ''}`);
+    console.log(`[tg-scan] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.alreadyCalled} block=${rej.blocklist} age=${rej.age} liq=${rej.liq} mcapMax=${rej.mcapMax} vol=${rej.vol}${firstReject ? ` | first=${JSON.stringify(firstReject)}` : ''}`);
   }
   candidates.sort((a, b) => b.rank - a.rank);
   const top = candidates.slice(0, TG_MAX_AI_EVALS_PER_SCAN);
@@ -4623,6 +4632,7 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       ageMaxSec: TG_AGE_MAX_MS / 1000,
       liqFloorUsd: TG_LIQ_FLOOR_USD,
       mcapFloorUsd: TG_MCAP_FLOOR_USD,
+      mcapCeilingUsd: TG_MCAP_CEILING_USD,
       vol5mFloorUsd: TG_VOL_5M_FLOOR_USD,
       maxAiEvalsPerScan: TG_MAX_AI_EVALS_PER_SCAN,
       privateMinScore: TG_PRIVATE_MIN_SCORE,
@@ -4633,15 +4643,15 @@ app.get('/api/debug/tg-scan', async (req, res) => {
     },
   };
   try {
-    const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'market_cap' });
+    const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'last_trade_timestamp' });
     const items = Array.isArray(payload && payload.items) ? payload.items : [];
-    result.fetch = { ok: true, itemCount: items.length, sort: 'market_cap' };
+    result.fetch = { ok: true, itemCount: items.length, sort: 'last_trade_timestamp' };
     if (items.length === 0) return res.json(result);
 
     const now = Date.now();
     const candidates = [];
-    const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, vol: 0 };
-    const samples = { age: null, liq: null, vol: null };
+    const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, mcapMax: 0, vol: 0 };
+    const samples = { age: null, liq: null, mcapMax: null, vol: null };
     for (const item of items) {
       if (!item || !item.baseTokenAddress) { rej.noCa++; continue; }
       const ca = item.baseTokenAddress;
@@ -4661,6 +4671,11 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       if (liq < TG_LIQ_FLOOR_USD && mcap < TG_MCAP_FLOOR_USD) {
         rej.liq++;
         if (!samples.liq) samples.liq = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap, vol5m, hasDexData };
+        continue;
+      }
+      if (mcap > TG_MCAP_CEILING_USD) {
+        rej.mcapMax++;
+        if (!samples.mcapMax) samples.mcapMax = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap };
         continue;
       }
       if (hasDexData && vol5m < TG_VOL_5M_FLOOR_USD) {
