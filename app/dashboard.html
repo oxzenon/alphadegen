@@ -337,36 +337,6 @@
          </div>
      </div>
 
-     <!-- Paywall modal (shown when credits = 0 before X Jobs AI) -->
-    <div class="dm-overlay" id="paywallOverlay" hidden>
-      <div class="dm-modal">
-        <button class="dm-close" id="paywallClose" type="button"><i class="fa-solid fa-xmark"></i></button>
-        <div class="dm-icon dm-icon-warn"><i class="fa-solid fa-coins"></i></div>
-        <h2 class="dm-title">Out of Credits</h2>
-        <p class="dm-body" id="paywallBody">You've used all your credits for this month.</p>
-        <div class="dm-packs" id="paywallPacks"></div>
-        <div class="dm-footer">
-          <a href="/settings#billing" class="dm-plans-link">View Plans <i class="fa-solid fa-arrow-right"></i></a>
-          <span class="dm-reset-note" id="paywallReset"></span>
-        </div>
-      </div>
-    </div>
-
-    <!-- Credit confirmation modal (shown before every X Jobs AI deduction) -->
-    <div class="dm-overlay" id="creditConfirmOverlay" hidden>
-      <div class="dm-modal dm-modal-sm">
-        <button class="dm-close" id="creditConfirmClose" type="button"><i class="fa-solid fa-xmark"></i></button>
-        <div class="dm-icon dm-icon-green"><i class="fa-solid fa-coins"></i></div>
-        <h2 class="dm-title">Use 1 Credit?</h2>
-        <p class="dm-body" id="creditConfirmBody"></p>
-        <p class="dm-balance" id="creditConfirmBalance"></p>
-        <div class="dm-actions">
-          <button class="dm-btn-secondary" id="creditConfirmCancel" type="button">Cancel</button>
-          <button class="dm-btn-primary" id="creditConfirmOk" type="button">Confirm</button>
-        </div>
-      </div>
-    </div>
-
     <script src="/app/script.js"></script>
 </body>
 </html>

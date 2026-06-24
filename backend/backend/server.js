@@ -3915,10 +3915,46 @@ function extractContractAddress(text) {
 
 app.post('/api/ai', async (req, res) => {
   try {
+    const sessionToken = req.cookies && req.cookies.session;
+    const user = await getSessionUser(sessionToken);
+    if (!user) return res.status(401).json({ error: 'unauthorized' });
+
     const message = String(req.body.message || '').trim();
     if (!message) return res.status(400).json({ error: 'missing message' });
 
     const mode = String(req.body.mode || '').toLowerCase() === 'jobber' ? 'jobber' : 'degen';
+
+    if (mode === 'degen' && !isAdmin(user) && (user.subscriptionTier || 'free') === 'free') {
+      const today = new Date().toISOString().slice(0, 10);
+      const prefs = user.notificationPrefs || {};
+      const aiUsage = prefs.aiUsage && typeof prefs.aiUsage === 'object'
+        ? { date: String(prefs.aiUsage.date || ''), count: Number(prefs.aiUsage.count || 0) }
+        : { date: today, count: 0 };
+
+      if (aiUsage.date !== today) {
+        aiUsage.date = today;
+        aiUsage.count = 0;
+      }
+
+      if (aiUsage.count >= 10) {
+        return res.status(429).json({
+          error: 'daily_limit_exceeded',
+          message: 'Free-tier AI limit reached for today. Upgrade for unlimited AI access.',
+          limit: 10,
+          used: aiUsage.count,
+          date: today,
+        });
+      }
+
+      aiUsage.count += 1;
+      prefs.aiUsage = aiUsage;
+      try {
+        await pool.query('UPDATE users SET notification_prefs = $1 WHERE id = $2', [prefs, user.id]);
+        user.notificationPrefs = prefs;
+      } catch (err) {
+        console.warn('[ai] failed to persist usage count', err && err.message);
+      }
+    }
 
     // ── Jobber mode — casual chat, no dex lookups ─────────────────────────────
     if (mode === 'jobber') {
