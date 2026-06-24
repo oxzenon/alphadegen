@@ -108,6 +108,29 @@ const GROQ_MODELS = [
   'meta-llama/llama-4-scout-17b-16e-instruct',
   'qwen/qwen3-32b',
 ];
+
+// Primary + backup Groq API keys. We rotate to the backup on auth/quota
+// failures (401/403/429) so a single key getting throttled or revoked
+// doesn't take the whole AI surface down. Backup is OPTIONAL — if it's
+// not configured we just retry the same key (existing behaviour).
+//
+// Status codes that trigger rotation:
+//   401 Unauthorized   — key revoked or invalid
+//   403 Forbidden      — key disabled / org-level block
+//   429 Too Many Reqs  — daily quota or burst limit exhausted on this key
+//
+// 5xx is NOT rotated — those are Groq-side problems, not key-specific.
+function getGroqApiKeys() {
+  const keys = [];
+  const primary = (process.env.GROQ_API_KEY || '').trim();
+  const backup = (process.env.GROQ_API_KEY_BACKUP || '').trim();
+  if (primary && !/^your_/i.test(primary)) keys.push(primary);
+  if (backup && !/^your_/i.test(backup) && backup !== primary) keys.push(backup);
+  return keys;
+}
+function isGroqKeyRotateStatus(status) {
+  return status === 401 || status === 403 || status === 429;
+}
 const REASONING_MODEL_RE = /deepseek|qwq|qwen3/i;
 
 // ── Jobber-mode caches (X Job Scanner) ───────────────────────────────────────
@@ -2060,83 +2083,94 @@ const QWEN_MODELS = [
 ];
 
 async function callGroqCompletion(userContent, systemPromptOverride) {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) throw new Error('Missing GROQ_API_KEY in backend environment');
+  const keys = getGroqApiKeys();
+  if (keys.length === 0) throw new Error('Missing GROQ_API_KEY in backend environment');
 
   const systemPrompt = systemPromptOverride || buildAiSystemPrompt();
   const TIMEOUT_MS = 28000;
 
-  for (const model of GROQ_MODELS) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-    try {
-      const isQwen3 = model.includes('qwen3');
-      const requestBody = {
-        model,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user',   content: userContent },
-        ],
-        temperature: 0.3,
-        max_tokens: 1400,
-      };
-      // Disable qwen3's <think> block — without this it burns all tokens on
-      // internal monologue and returns empty visible content.
-      if (isQwen3) requestBody.thinking = { type: 'disabled' };
+  for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+    const apiKey = keys[keyIdx];
+    const keyLabel = keyIdx === 0 ? 'primary' : `backup#${keyIdx}`;
+    let rotateKey = false;
 
-      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        signal: controller.signal,
-        body: JSON.stringify(requestBody),
-      });
-      clearTimeout(timer);
+    for (const model of GROQ_MODELS) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+      try {
+        const isQwen3 = model.includes('qwen3');
+        const requestBody = {
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user',   content: userContent },
+          ],
+          temperature: 0.3,
+          max_tokens: 1400,
+        };
+        // Disable qwen3's <think> block — without this it burns all tokens on
+        // internal monologue and returns empty visible content.
+        if (isQwen3) requestBody.thinking = { type: 'disabled' };
 
-      if (!response.ok) {
-        const errText = await response.text().catch(() => '');
-        console.warn(`[groq] ${model} → HTTP ${response.status}: ${errText.slice(0, 300)}`);
-        if (response.status === 429) {
-          const retryAfter = Number(response.headers.get('retry-after') || 0);
-          const wait = Math.min((retryAfter || 2) * 1000, 8000);
-          console.warn(`[groq] rate limited on ${model} — waiting ${wait}ms`);
-          await new Promise(r => setTimeout(r, wait));
+        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          signal: controller.signal,
+          body: JSON.stringify(requestBody),
+        });
+        clearTimeout(timer);
+
+        if (!response.ok) {
+          const errText = await response.text().catch(() => '');
+          console.warn(`[groq] ${keyLabel} ${model} → HTTP ${response.status}: ${errText.slice(0, 300)}`);
+          // 401/403/429 means the *key* is the problem (revoked, blocked, or
+          // quota-exhausted). Skip remaining models on this key and rotate.
+          if (isGroqKeyRotateStatus(response.status)) {
+            rotateKey = true;
+            break;
+          }
+          continue;
+        }
+
+        const data = await response.json();
+        const rawContent = data?.choices?.[0]?.message?.content;
+        if (typeof rawContent !== 'string' || !rawContent.trim()) {
+          console.warn(`[groq] ${keyLabel} ${model} returned empty content`);
+          continue;
+        }
+
+        // Extract <think>...</think> reasoning block (deepseek-r1 / qwq / qwen3 pattern)
+        let reasoning = null;
+        let text = rawContent;
+        const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i);
+        if (thinkMatch) {
+          reasoning = thinkMatch[1].trim();
+          text = rawContent.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
+        }
+
+        console.log(`[groq] ${keyLabel} ${model} ok (${text.length} chars${reasoning ? ', +think' : ''})`);
+        return { text, reasoning };
+      } catch (err) {
+        clearTimeout(timer);
+        if (err.name === 'AbortError') {
+          console.warn(`[groq] ${keyLabel} ${model} timed out after ${TIMEOUT_MS}ms`);
+        } else {
+          console.warn(`[groq] ${keyLabel} ${model} failed: ${err.message}`);
         }
         continue;
       }
+    }
 
-      const data = await response.json();
-      const rawContent = data?.choices?.[0]?.message?.content;
-      if (typeof rawContent !== 'string' || !rawContent.trim()) {
-        console.warn(`[groq] ${model} returned empty content`);
-        continue;
-      }
-
-      // Extract <think>...</think> reasoning block (deepseek-r1 / qwq / qwen3 pattern)
-      let reasoning = null;
-      let text = rawContent;
-      const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i);
-      if (thinkMatch) {
-        reasoning = thinkMatch[1].trim();
-        text = rawContent.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
-      }
-
-      console.log(`[groq] ${model} ok (${text.length} chars${reasoning ? ', +think' : ''})`);
-      return { text, reasoning };
-    } catch (err) {
-      clearTimeout(timer);
-      if (err.name === 'AbortError') {
-        console.warn(`[groq] ${model} timed out after ${TIMEOUT_MS}ms`);
-      } else {
-        console.warn(`[groq] ${model} failed: ${err.message}`);
-      }
+    if (rotateKey && keyIdx + 1 < keys.length) {
+      console.warn(`[groq] ${keyLabel} exhausted (auth/quota) → rotating to next key`);
       continue;
     }
   }
 
-  throw new Error('All Groq models failed');
+  throw new Error('All Groq keys and models failed');
 }
 
 async function callQwenCompletion(prompt) {
@@ -3253,41 +3287,51 @@ async function groqClassifyJob(tweetId, text) {
   if (groqJobClassCache.has(tweetId)) {
     return groqJobClassCache.get(tweetId);
   }
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) return false;
+  const keys = getGroqApiKeys();
+  if (keys.length === 0) return false;
 
   const system = 'You classify tweets as either JOB_POST (a real hiring/freelance opportunity) or NOT_JOB_POST (pump/signal spam, shilling, unrelated). Respond with only one of those two strings, nothing else.';
   const user = String(text).slice(0, 1200);
 
   let result = false;
-  for (const model of GROQ_MODELS) {
-    try {
-      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: system },
-            { role: 'user', content: user },
-          ],
-          temperature: 0,
-          max_tokens: 8,
-        }),
-        timeout: 15000,
-      });
-      if (!r.ok) { continue; }
-      const data = await r.json();
-      const out = (data?.choices?.[0]?.message?.content || '')
-        .replace(/<think>[\s\S]*?<\/think>/i, '')
-        .trim()
-        .toUpperCase();
-      if (out.startsWith('JOB_POST')) { result = true; break; }
-      if (out.startsWith('NOT_JOB_POST')) { result = false; break; }
-    } catch (err) {
-      // try next model
+  let decided = false;
+  outer: for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+    const apiKey = keys[keyIdx];
+    let rotateKey = false;
+    for (const model of GROQ_MODELS) {
+      try {
+        const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: system },
+              { role: 'user', content: user },
+            ],
+            temperature: 0,
+            max_tokens: 8,
+          }),
+          timeout: 15000,
+        });
+        if (!r.ok) {
+          if (isGroqKeyRotateStatus(r.status)) { rotateKey = true; break; }
+          continue;
+        }
+        const data = await r.json();
+        const out = (data?.choices?.[0]?.message?.content || '')
+          .replace(/<think>[\s\S]*?<\/think>/i, '')
+          .trim()
+          .toUpperCase();
+        if (out.startsWith('JOB_POST')) { result = true; decided = true; break outer; }
+        if (out.startsWith('NOT_JOB_POST')) { result = false; decided = true; break outer; }
+      } catch (err) {
+        // try next model
+      }
     }
+    if (!rotateKey || keyIdx + 1 >= keys.length) break;
   }
+  void decided;
 
   if (groqJobClassCache.size >= GROQ_CLASS_CACHE_MAX) {
     // drop oldest ~1k entries
@@ -3484,37 +3528,48 @@ app.post('/api/dev-research', requireAuth, async (req, res) => {
 
 // ── Jobber Pitch (Gap analysis + DM/reply pitch via GROQ) ───────────────────
 async function callGroqJson(systemPrompt, userPrompt) {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey) throw new Error('Missing GROQ_API_KEY');
-  for (const model of GROQ_MODELS) {
-    try {
-      const isReasoning = REASONING_MODEL_RE.test(model);
-      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-          temperature: 0.4,
-          max_tokens: isReasoning ? 1500 : 900,
-        }),
-        timeout: 30000,
-      });
-      if (!r.ok) { console.warn(`[jobber-pitch] groq ${model} ${r.status}`); continue; }
-      const data = await r.json();
-      const raw = data?.choices?.[0]?.message?.content || '';
-      const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
-      const match = cleaned.match(/\{[\s\S]*\}/);
-      if (!match) { console.warn(`[jobber-pitch] groq ${model} no JSON in output`); continue; }
-      try { return JSON.parse(match[0]); } catch (e) { console.warn(`[jobber-pitch] groq ${model} JSON parse failed`); continue; }
-    } catch (err) {
-      console.warn(`[jobber-pitch] groq ${model} request failed: ${err.message}`);
+  const keys = getGroqApiKeys();
+  if (keys.length === 0) throw new Error('Missing GROQ_API_KEY');
+  for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+    const apiKey = keys[keyIdx];
+    const keyLabel = keyIdx === 0 ? 'primary' : `backup#${keyIdx}`;
+    let rotateKey = false;
+    for (const model of GROQ_MODELS) {
+      try {
+        const isReasoning = REASONING_MODEL_RE.test(model);
+        const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            temperature: 0.4,
+            max_tokens: isReasoning ? 1500 : 900,
+          }),
+          timeout: 30000,
+        });
+        if (!r.ok) {
+          console.warn(`[jobber-pitch] groq ${keyLabel} ${model} ${r.status}`);
+          if (isGroqKeyRotateStatus(r.status)) { rotateKey = true; break; }
+          continue;
+        }
+        const data = await r.json();
+        const raw = data?.choices?.[0]?.message?.content || '';
+        const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
+        const match = cleaned.match(/\{[\s\S]*\}/);
+        if (!match) { console.warn(`[jobber-pitch] groq ${keyLabel} ${model} no JSON in output`); continue; }
+        try { return JSON.parse(match[0]); } catch (e) { console.warn(`[jobber-pitch] groq ${keyLabel} ${model} JSON parse failed`); continue; }
+      } catch (err) {
+        console.warn(`[jobber-pitch] groq ${keyLabel} ${model} request failed: ${err.message}`);
+      }
     }
+    if (!rotateKey || keyIdx + 1 >= keys.length) break;
+    console.warn(`[jobber-pitch] groq ${keyLabel} exhausted (auth/quota) → rotating to next key`);
   }
-  throw new Error('All Groq models failed for pitch JSON');
+  throw new Error('All Groq keys and models failed for pitch JSON');
 }
 
 app.post('/api/jobber-pitch', requireAuth, async (req, res) => {
@@ -4820,6 +4875,7 @@ app.get('/api/debug/env', (req, res) => {
   const keys = [
     'DATABASE_URL',
     'GROQ_API_KEY',
+    'GROQ_API_KEY_BACKUP',
     'RAPIDAPI_KEY',
     'GMGN_API_KEY',
     'TELEGRAM_BOT_TOKEN',
