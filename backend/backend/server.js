@@ -97,6 +97,15 @@ app.use((req, res, next) => {
   next();
 });
 
+function requireInternalSecret(req, res, next) {
+  const expected = String(process.env.INTERNAL_INGEST_SECRET || '').trim();
+  const provided = String(req.headers['x-internal-secret'] || req.headers['x-secret'] || '').trim();
+  if (!expected || !provided || provided !== expected) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  next();
+}
+
 // Real Groq model IDs. Reasoning models (qwen3, deepseek, qwq) return <think>
 // tags which we extract below. Keep this list to currently-supported Groq models
 // — decommissioned ones 400 with `model_decommissioned`.
@@ -2374,6 +2383,299 @@ app.post('/api/ingest-token', (req, res) => {
     if (err) return res.status(500).json({ error: 'failed to persist token' });
     res.json({ ok: true });
   });
+});
+
+app.post('/internal/ingest', requireInternalSecret, async (req, res) => {
+  const { source, items } = req.body || {};
+  if (!source || !Array.isArray(items)) {
+    return res.status(400).json({ error: 'invalid_payload', message: 'source and items are required' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    let inserted = 0;
+    for (const rawItem of items) {
+      const item = normalizeJobItem(source, rawItem);
+      if (!item.sourceJobId || !item.title || !item.applyUrl) continue;
+      const dedupeHash = createDedupeHash(source, item);
+      const result = await client.query(
+        `INSERT INTO jobs (source, source_job_id, title, company_name, location, remote, description, apply_url, salary_min, salary_max, posted_at, tags, dedupe_hash)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT (dedupe_hash) DO NOTHING`,
+        [source, item.sourceJobId, item.title, item.companyName, item.location, item.remote, item.description, item.applyUrl, item.salaryMin, item.salaryMax, item.postedAt, item.tags, dedupeHash]
+      );
+      inserted += result.rowCount || 0;
+    }
+    await client.query('COMMIT');
+    res.json({ ok: true, source, received: items.length, inserted });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('[internal/ingest] error:', err.message);
+    res.status(500).json({ error: 'internal_error', message: 'Failed to ingest jobs.' });
+  } finally {
+    client.release();
+  }
+});
+
+// Public ingest endpoint for the X scanner / frontend producers.
+// Enforces per-user daily cache quota defined by PUBLIC_SCANNER_DAILY_LIMIT.
+app.post('/api/ingest', requireAuth, async (req, res) => {
+  const { source, items } = req.body || {};
+  if (!source || !Array.isArray(items)) {
+    return res.status(400).json({ error: 'invalid_payload', message: 'source and items are required' });
+  }
+
+  const limit = Number(process.env.PUBLIC_SCANNER_DAILY_LIMIT) || 5;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Lock the user's counter for today
+    const sel = await client.query('SELECT count FROM ingest_counts WHERE user_id = $1 AND day = CURRENT_DATE FOR UPDATE', [req.user.id]);
+    const current = sel.rows.length ? Number(sel.rows[0].count || 0) : 0;
+    if (current >= limit) {
+      await client.query('ROLLBACK');
+      return res.status(402).json({ error: 'quota_exceeded', limit });
+    }
+
+    let inserted = 0;
+    for (const rawItem of items) {
+      const item = normalizeJobItem(source, rawItem);
+      if (!item.sourceJobId || !item.title || !item.applyUrl) continue;
+      const dedupeHash = createDedupeHash(source, item);
+      const result = await client.query(
+        `INSERT INTO jobs (source, source_job_id, title, company_name, location, remote, description, apply_url, salary_min, salary_max, posted_at, tags, dedupe_hash)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT (dedupe_hash) DO NOTHING`,
+        [source, item.sourceJobId, item.title, item.companyName, item.location, item.remote, item.description, item.applyUrl, item.salaryMin, item.salaryMax, item.postedAt, item.tags, dedupeHash]
+      );
+      if (result.rowCount) {
+        inserted += result.rowCount;
+      }
+      if (current + inserted >= limit) break; // don't allow exceeding today's quota
+    }
+
+    if (sel.rows.length) {
+      await client.query('UPDATE ingest_counts SET count = count + $1 WHERE user_id = $2 AND day = CURRENT_DATE', [inserted, req.user.id]);
+    } else {
+      await client.query('INSERT INTO ingest_counts (user_id, day, count) VALUES ($1, CURRENT_DATE, $2)', [req.user.id, inserted]);
+    }
+
+    await client.query('COMMIT');
+    return res.json({ ok: true, source, received: items.length, inserted, remaining: Math.max(0, limit - current - inserted) });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('[api/ingest] error:', err && err.message);
+    return res.status(500).json({ error: 'internal_error', message: 'Failed to ingest jobs.' });
+  } finally {
+    client.release();
+  }
+});
+
+function normalizeJobItem(source, raw) {
+  const item = raw || {};
+  const sourceJobId = String(item.sourceJobId || item.jobId || item.id || '').trim();
+  const postedAt = item.postedAt ? new Date(item.postedAt) : null;
+  const salaryMin = Number.isFinite(Number(item.salaryMin || item.salary_min)) ? Number(item.salaryMin || item.salary_min) : null;
+  const salaryMax = Number.isFinite(Number(item.salaryMax || item.salary_max)) ? Number(item.salaryMax || item.salary_max) : null;
+  const tags = Array.isArray(item.tags) ? item.tags.map(String).filter(Boolean) : String(item.tags || '').split(/[,;\n]/).map(s => s.trim()).filter(Boolean);
+  const remoteFlag = item.remote === true || String(item.remote || item.remote_only || item.remoteOnly || '').toLowerCase() === 'true';
+  return {
+    sourceJobId,
+    title: String(item.title || item.role || item.position || '').trim() || null,
+    companyName: String(item.companyName || item.company || item.employer || item.company_name || '').trim() || null,
+    location: String(item.location || item.city || item.region || '').trim() || null,
+    remote: remoteFlag,
+    description: String(item.description || item.summary || item.body || '').trim() || null,
+    applyUrl: String(item.applyUrl || item.apply_url || item.url || item.link || item.postUrl || '').trim() || null,
+    salaryMin,
+    salaryMax,
+    postedAt: Number.isFinite(postedAt && postedAt.getTime()) ? postedAt : null,
+    tags: tags.length ? tags : [],
+    raw: item,
+  };
+}
+
+function createDedupeHash(source, item) {
+  const hash = crypto.createHash('sha256');
+  hash.update(String(source));
+  hash.update('\n');
+  hash.update(String(item.sourceJobId || ''));
+  hash.update('\n');
+  hash.update(String(item.applyUrl || ''));
+  hash.update('\n');
+  hash.update(String(item.title || ''));
+  return hash.digest('hex');
+}
+
+app.get('/api/jobs', requireAuth, async (req, res) => {
+  try {
+    const q = String(req.query.q || '').trim();
+    const source = req.query.source ? String(req.query.source).trim() : null;
+    const params = [];
+    const clauses = ['1=1'];
+    if (q) {
+      params.push(`%${q}%`);
+      clauses.push(`(title ILIKE $${params.length} OR company_name ILIKE $${params.length} OR description ILIKE $${params.length} OR location ILIKE $${params.length})`);
+    }
+    if (source) {
+      params.push(source);
+      clauses.push(`source = $${params.length}`);
+    }
+    params.push(100);
+    const sql = `SELECT id, source, source_job_id AS "sourceJobId", title, company_name AS "companyName", location, remote, description, apply_url AS "applyUrl", salary_min AS "salaryMin", salary_max AS "salaryMax", posted_at AS "postedAt", tags, dedupe_hash AS "dedupeHash"
+                 FROM jobs WHERE ${clauses.join(' AND ')} ORDER BY posted_at DESC NULLS LAST, created_at DESC LIMIT $${params.length}`;
+    const { rows } = await pool.query(sql, params);
+    res.json({ ok: true, jobs: rows });
+  } catch (err) {
+    console.error('[api/jobs] error:', err.message);
+    res.status(500).json({ error: 'failed_to_query_jobs' });
+  }
+});
+
+app.get('/api/jobs/:id', requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'invalid_job_id' });
+    const { rows } = await pool.query(
+      'SELECT id, source, source_job_id AS "sourceJobId", title, company_name AS "companyName", location, remote, description, apply_url AS "applyUrl", salary_min AS "salaryMin", salary_max AS "salaryMax", posted_at AS "postedAt", tags, dedupe_hash AS "dedupeHash" FROM jobs WHERE id = $1',
+      [id]
+    );
+    if (rows.length === 0) return res.status(404).json({ error: 'job_not_found' });
+    res.json({ ok: true, job: rows[0] });
+  } catch (err) {
+    console.error('[api/jobs/:id] error:', err.message);
+    res.status(500).json({ error: 'failed_to_query_job' });
+  }
+});
+
+app.get('/api/saved-searches', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      'SELECT id, name, keywords, location, remote_only AS "remoteOnly", created_at AS "createdAt" FROM saved_searches WHERE user_id = $1 ORDER BY created_at DESC',
+      [req.user.id]
+    );
+    res.json({ ok: true, savedSearches: rows });
+  } catch (err) {
+    console.error('[api/saved-searches] error:', err.message);
+    res.status(500).json({ error: 'failed_to_load_saved_searches' });
+  }
+});
+
+app.post('/api/saved-searches', requireAuth, async (req, res) => {
+  try {
+    const { name, keywords, location, remoteOnly } = req.body || {};
+    if (!name || !keywords) return res.status(400).json({ error: 'missing_fields' });
+    const { rows } = await pool.query(
+      `INSERT INTO saved_searches (user_id, name, keywords, location, remote_only)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id, name, keywords, location, remote_only AS "remoteOnly", created_at AS "createdAt"`,
+      [req.user.id, String(name).trim(), String(keywords).trim(), location ? String(location).trim() : null, !!remoteOnly]
+    );
+    res.json({ ok: true, savedSearch: rows[0] });
+  } catch (err) {
+    console.error('[api/saved-searches POST] error:', err.message);
+    res.status(500).json({ error: 'failed_to_save_search' });
+  }
+});
+
+app.put('/api/saved-searches/:id', requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { name, keywords, location, remoteOnly } = req.body || {};
+    if (!id || !name || !keywords) return res.status(400).json({ error: 'missing_fields' });
+    const { rowCount } = await pool.query(
+      `UPDATE saved_searches
+       SET name = $1, keywords = $2, location = $3, remote_only = $4
+       WHERE id = $5 AND user_id = $6`,
+      [String(name).trim(), String(keywords).trim(), location ? String(location).trim() : null, !!remoteOnly, id, req.user.id]
+    );
+    if (!rowCount) return res.status(404).json({ error: 'saved_search_not_found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[api/saved-searches PUT] error:', err.message);
+    res.status(500).json({ error: 'failed_to_update_saved_search' });
+  }
+});
+
+app.delete('/api/saved-searches/:id', requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'invalid_id' });
+    const { rowCount } = await pool.query('DELETE FROM saved_searches WHERE id = $1 AND user_id = $2', [id, req.user.id]);
+    if (!rowCount) return res.status(404).json({ error: 'saved_search_not_found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[api/saved-searches DELETE] error:', err.message);
+    res.status(500).json({ error: 'failed_to_delete_saved_search' });
+  }
+});
+
+app.get('/api/saved-jobs', requireAuth, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT sj.id, sj.job_id AS "jobId", j.source, j.source_job_id AS "sourceJobId",
+              j.title, j.company_name AS "companyName", j.location, j.apply_url AS "applyUrl", j.posted_at AS "postedAt"
+       FROM saved_jobs sj
+       JOIN jobs j ON j.id = sj.job_id
+       WHERE sj.user_id = $1
+       ORDER BY sj.created_at DESC`,
+      [req.user.id]
+    );
+    res.json({ ok: true, savedJobs: rows });
+  } catch (err) {
+    console.error('[api/saved-jobs] error:', err.message);
+    res.status(500).json({ error: 'failed_to_load_saved_jobs' });
+  }
+});
+
+app.post('/api/saved-jobs', requireAuth, async (req, res) => {
+  try {
+    const jobId = Number(req.body.jobId);
+    if (!jobId) return res.status(400).json({ error: 'invalid_job_id' });
+    const { rowCount } = await pool.query(
+      `INSERT INTO saved_jobs (user_id, job_id)
+       VALUES ($1, $2)
+       ON CONFLICT (user_id, job_id) DO NOTHING`,
+      [req.user.id, jobId]
+    );
+    res.json({ ok: true, saved: rowCount > 0 });
+  } catch (err) {
+    console.error('[api/saved-jobs POST] error:', err.message);
+    res.status(500).json({ error: 'failed_to_save_job' });
+  }
+});
+
+app.delete('/api/saved-jobs/:id', requireAuth, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ error: 'invalid_id' });
+    const { rowCount } = await pool.query('DELETE FROM saved_jobs WHERE id = $1 AND user_id = $2', [id, req.user.id]);
+    if (!rowCount) return res.status(404).json({ error: 'saved_job_not_found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[api/saved-jobs DELETE] error:', err.message);
+    res.status(500).json({ error: 'failed_to_delete_saved_job' });
+  }
+});
+
+app.post('/api/push/subscribe', requireAuth, async (req, res) => {
+  try {
+    const { endpoint, p256dh, auth } = req.body || {};
+    if (!endpoint || !p256dh || !auth) {
+      return res.status(400).json({ error: 'invalid_subscription' });
+    }
+    await pool.query(
+      `INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth)
+       VALUES ($1, $2, $3, $4)`,
+      [req.user.id, String(endpoint).trim(), String(p256dh).trim(), String(auth).trim()]
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[api/push/subscribe] error:', err.message);
+    res.status(500).json({ error: 'failed_to_subscribe_push' });
+  }
 });
 
 

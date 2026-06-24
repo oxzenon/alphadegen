@@ -224,6 +224,18 @@
                             <strong>How Alpha Degen fixes it:</strong> The X scanner is purpose-built for jobbers. It pulls live hiring posts from crypto devs on X, runs a multi-stage spam filter (regex rejection of pump phrases, hiring-intent + role-keyword whitelist, AI tiebreaker on ambiguous cases), and flags whether the dev's DMs are open. The Jobber-mode AI helps draft DM pitches that don't sound copy-pasted and reads a dev's vibe from their launch history — third rug or actually shipping?
                         </p>
                     </div>
+                    <div class="docs-problem">
+                        <div class="docs-problem-head">
+                            <div class="docs-problem-icon"><i class="fa-solid fa-server"></i></div>
+                            <h3>Server-backed X Job Scanner architecture</h3>
+                        </div>
+                        <p class="docs-problem-pain">
+                            <strong>The architecture:</strong> RapidAPI sources like Web3 Jobs API, Active Jobs DB, JSearch, and LinkedIn Jobs feed a Node.js + Express backend running on Pxxl. A secret-header-protected POST /internal/ingest endpoint normalizes each source, dedupes jobs by hash, inserts new rows into Postgres, runs saved-search matching, and queues Web Push notifications for matches.
+                        </p>
+                        <p class="docs-problem-fix">
+                            <strong>How it fits:</strong> The X scanner keeps its current project scanning flow unchanged, while the new backend architecture provides a centralized ingestion layer and public REST API for jobs, saved searches, bookmarks, auth, and push subscriptions. This gives the X scanner a scalable data foundation without changing its existing scanning method.
+                        </p>
+                    </div>
                 </div>
             </section>
 

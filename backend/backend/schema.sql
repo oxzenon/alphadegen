@@ -5,6 +5,7 @@ CREATE TABLE IF NOT EXISTS users (
   id                    SERIAL PRIMARY KEY,
   email                 TEXT UNIQUE NOT NULL,
   password_hash         TEXT,
+  name                  TEXT,
   is_early_adopter      BOOLEAN NOT NULL DEFAULT FALSE,
   early_adopter_number  INT,
   created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -46,6 +47,69 @@ CREATE TABLE IF NOT EXISTS credit_txns (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS jobs (
+  id             SERIAL PRIMARY KEY,
+  source         TEXT NOT NULL,
+  source_job_id  TEXT NOT NULL,
+  title          TEXT NOT NULL,
+  company_name   TEXT,
+  location       TEXT,
+  remote         BOOLEAN NOT NULL DEFAULT FALSE,
+  description    TEXT,
+  apply_url      TEXT,
+  salary_min     INT,
+  salary_max     INT,
+  posted_at      TIMESTAMPTZ,
+  tags           TEXT[] NOT NULL DEFAULT '{}',
+  dedupe_hash    TEXT UNIQUE,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS saved_searches (
+  id          SERIAL PRIMARY KEY,
+  user_id     INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  keywords    TEXT NOT NULL,
+  location    TEXT,
+  remote_only BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS saved_jobs (
+  id         SERIAL PRIMARY KEY,
+  user_id    INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  job_id     INT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, job_id)
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id         SERIAL PRIMARY KEY,
+  user_id    INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint   TEXT NOT NULL,
+  p256dh     TEXT NOT NULL,
+  auth       TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS notified_jobs (
+  id              SERIAL PRIMARY KEY,
+  user_id         INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  job_id          INT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  saved_search_id INT NOT NULL REFERENCES saved_searches(id) ON DELETE CASCADE,
+  notified_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, job_id, saved_search_id)
+);
+
+CREATE TABLE IF NOT EXISTS ingest_counts (
+  id       SERIAL PRIMARY KEY,
+  user_id  INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  day      DATE NOT NULL,
+  count    INT NOT NULL DEFAULT 0,
+  UNIQUE (user_id, day)
+);
+
 -- Idempotent migrations for databases initialized before column renames.
 -- Safe to re-run.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS google_user_id TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS name TEXT;
