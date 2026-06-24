@@ -163,6 +163,11 @@ const GRADER_INTERVAL_MS = 5 * 60 * 1000;
 const LEADERBOARD_CACHE_TTL_MS = 60 * 1000;
 const TRACKED_VERDICTS = new Set([
   'VERY BULLISH', 'BULLISH', 'MODERATELY BULLISH', 'RUNNER CANDIDATE',
+  // TRENDING is a synthetic verdict written by logTrendingCall for the
+  // public-channel pump.fun trending surface. It carries no AI thesis but
+  // still gets graded by gradeOpenCalls (entry MC at post → 2x win, 0.5x loss)
+  // so the leaderboard can show the trending stream's actual hit rate.
+  'TRENDING',
 ]);
 const CONVICTION_VERDICTS = new Set(['VERY BULLISH', 'BULLISH', 'MODERATELY BULLISH']);
 // In-memory index of all calls + their latest known outcome. Loaded once at
@@ -573,12 +578,26 @@ async function pollGmgnAndMatch() {
 }
 
 // ── Phase 3: Telegram bot autonomous scanner ────────────────────────────────
-// Every 5 min: pull fresh Pump.fun tokens, filter for age/liquidity/volume,
-// hand the top N to the same AI verdict path the dashboard uses, then route:
-//   • RUNNER CANDIDATE + score ≥ 80 → private channel now, public 60s later
-//   • Other BULLISH-tier verdicts    → public channel now
-// All posted calls are logCall'd with source='tg-public'|'tg-private' so the
-// leaderboard mirrors the public stream and private stays private.
+// Every 5 min: pull fresh Pump.fun tokens, then split into TWO independent
+// routing tracks (NOT cross-posted — they target different audiences):
+//
+//   PUBLIC channel = TRENDING TRACK (firehose, no AI)
+//     Objective filter only: age window, MC range, replyCount/socials, recent
+//     activity. We are NOT making a buy call here — we are surfacing what
+//     pump.fun is currently trending. Cheap to produce, drives funnel.
+//     Calls logged with source='tg-public' so the leaderboard tracks whether
+//     these trending picks actually move (proves the surfacing has signal).
+//
+//   PRIVATE channel = CONVICTION TRACK (AI-gated, premium product)
+//     Top N candidates by 5m vol / MC are run through generateAiSummary.
+//     Only RUNNER CANDIDATE / BULLISH / VERY BULLISH verdicts post. This is
+//     the paid surface — every call is a thesis with entry/target/invalidation.
+//     Daily cap so we don't burn the channel with mid-quality plays.
+//
+// Two separate logCall sources (tg-public / tg-private). The leaderboard
+// filter (buildLeaderboardPayload) still keys on tg-public — that's now the
+// trending stream, not the AI stream, which is exactly what the user wants
+// shown publicly.
 const { postMessage: tgPostMessage, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
 const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
 const TG_AGE_MIN_MS = 60 * 1000;             // 60s — let pump.fun bonding curve settle a beat
@@ -597,15 +616,20 @@ const TG_MCAP_CEILING_USD = 2_000_000;       // skip mega-caps (Fartcoin, etc.) 
 // substitutes for "real activity" on those.
 const TG_VOL_5M_FLOOR_USD = 300;
 const TG_MAX_AI_EVALS_PER_SCAN = 5;
-const TG_PUBLIC_VERDICTS = new Set(['BULLISH', 'VERY BULLISH', 'RUNNER CANDIDATE']);
-const TG_PRIVATE_MIN_SCORE = 80;
+const TG_MAX_PUBLIC_POSTS_PER_SCAN = 3;      // cap trending firehose: 3 × 12 cycles/hr = 36/hr ≪ TG limit
+const TG_PUBLIC_DAILY_CAP = 60;              // soft cap — well above the "50 calls/day" funnel target
+const TG_PRIVATE_VERDICTS = new Set(['BULLISH', 'VERY BULLISH', 'RUNNER CANDIDATE']);
+const TG_PRIVATE_MIN_SCORE = 0;              // verdict gate is the quality bar, not raw score
 const TG_PRIVATE_DAILY_CAP = 8;
-const TG_PREMIUM_HEAD_START_MS = 60 * 1000;
 const TG_POSTS_FILE = 'telegram-posts.jsonl';
 const TG_SCAN_SEEN_MAX = 2000;            // session cap so the Set doesn't grow unbounded
+// Separate daily counters so private cap doesn't starve public and vice versa.
 const tgPrivateDay = { date: '', count: 0 };
-const tgScanSeen = new Set();
+const tgPublicDay = { date: '', count: 0 };
+const tgScanSeen = new Set();             // CAs we've already TRENDING-posted (public)
 const tgScanSeenOrder = [];
+const tgAiSeen = new Set();               // CAs we've already AI-evaluated for private
+const tgAiSeenOrder = [];
 
 function tgMarkScanSeen(ca) {
   if (!ca || tgScanSeen.has(ca)) return;
@@ -614,6 +638,15 @@ function tgMarkScanSeen(ca) {
   if (tgScanSeenOrder.length > TG_SCAN_SEEN_MAX) {
     const drop = tgScanSeenOrder.shift();
     tgScanSeen.delete(drop);
+  }
+}
+function tgMarkAiSeen(ca) {
+  if (!ca || tgAiSeen.has(ca)) return;
+  tgAiSeen.add(ca);
+  tgAiSeenOrder.push(ca);
+  if (tgAiSeenOrder.length > TG_SCAN_SEEN_MAX) {
+    const drop = tgAiSeenOrder.shift();
+    tgAiSeen.delete(drop);
   }
 }
 
@@ -629,6 +662,16 @@ function tgBumpPrivateDay() {
   const day = tgTodayUtc();
   if (tgPrivateDay.date !== day) { tgPrivateDay.date = day; tgPrivateDay.count = 0; }
   tgPrivateDay.count++;
+}
+function tgPublicDailyRemaining() {
+  const day = tgTodayUtc();
+  if (tgPublicDay.date !== day) return TG_PUBLIC_DAILY_CAP;
+  return Math.max(0, TG_PUBLIC_DAILY_CAP - tgPublicDay.count);
+}
+function tgBumpPublicDay() {
+  const day = tgTodayUtc();
+  if (tgPublicDay.date !== day) { tgPublicDay.date = day; tgPublicDay.count = 0; }
+  tgPublicDay.count++;
 }
 
 function tgEscapeHtml(s) {
@@ -646,13 +689,12 @@ function tgFormatMc(n) {
   return `$${v.toFixed(0)}`;
 }
 
-function tgFormatMessage({ item, parsed, kind }) {
+// PRIVATE channel template — AI conviction call. Shows verdict + entry/target/invalid.
+function tgFormatPrivateMessage({ item, parsed }) {
   const sym = tgEscapeHtml(item.symbol || '?');
   const ca = item.baseTokenAddress || '';
   const chartUrl = ca ? `https://dexscreener.com/solana/${ca}` : null;
-  const header = kind === 'private'
-    ? '🔥 <b>PREMIUM ALERT</b>'
-    : '🚀 <b>ALPHADEGEN CALL</b>';
+  const header = '🔥 <b>PREMIUM CONVICTION CALL</b>';
   const headline = parsed.score != null
     ? `<b>$${sym}</b> — ${tgEscapeHtml(parsed.verdict)}\nScore: ${parsed.score}/100`
     : `<b>$${sym}</b> — ${tgEscapeHtml(parsed.verdict)}`;
@@ -664,19 +706,85 @@ function tgFormatMessage({ item, parsed, kind }) {
   const caBlock = ca
     ? `CA: <code>${tgEscapeHtml(ca)}</code>${chartUrl ? `\n📊 <a href="${tgEscapeHtml(chartUrl)}">chart</a>` : ''}`
     : '';
-  const subnote = kind === 'private'
-    ? '<i>Early access — public channel gets this in 60s.</i>'
-    : '';
+  const subnote = '<i>Premium subscribers only — AI-graded conviction play.</i>';
   return [header, headline, mcLines, caBlock, '<i>Not financial advice. DYOR.</i>', subnote]
     .filter(Boolean).join('\n\n');
 }
 
-async function tgPostToChannel({ item, summary, parsed, kind, channelId, crossPosted }) {
+// PUBLIC channel template — TRENDING surface, no AI verdict. We name what's
+// moving on pump.fun right now + show MC/age/socials. Deliberately NOT a call:
+// no entry, no target, no invalidation. The "AlphaDegen call" framing lives
+// in the private channel; public is the funnel.
+function tgFormatTrendingMessage({ item }) {
+  const sym = tgEscapeHtml(item.symbol || '?');
+  const name = tgEscapeHtml(item.name || item.symbol || '?');
+  const ca = item.baseTokenAddress || '';
+  const mc = Number(item.fdv || 0);
+  const liq = Number(item.liquidityUsd || 0);
+  const vol24 = Number(item.volume24h || 0);
+  const ageMs = item.pairCreatedAt ? (Date.now() - Number(item.pairCreatedAt)) : null;
+  const ageStr = ageMs != null
+    ? (ageMs < 60_000 ? `${Math.round(ageMs / 1000)}s`
+      : ageMs < 3600_000 ? `${Math.round(ageMs / 60_000)}m`
+      : ageMs < 86_400_000 ? `${Math.round(ageMs / 3_600_000)}h`
+      : `${Math.round(ageMs / 86_400_000)}d`)
+    : '?';
+  const replyCount = Number(item.replyCount || 0);
+  const isGrad = !!item.isGraduated;
+
+  const chartUrl = ca ? `https://dexscreener.com/solana/${ca}` : null;
+  const pumpUrl = ca ? `https://pump.fun/${ca}` : null;
+  const hasSocials = !!(item.twitter || item.telegram || item.website);
+  const socialLine = hasSocials
+    ? [
+        item.twitter ? `<a href="${tgEscapeHtml(item.twitter)}">𝕏</a>` : null,
+        item.telegram ? `<a href="${tgEscapeHtml(item.telegram)}">TG</a>` : null,
+        item.website ? `<a href="${tgEscapeHtml(item.website)}">Site</a>` : null,
+      ].filter(Boolean).join(' · ')
+    : null;
+
+  const statsLine = [
+    mc > 0 ? `MC ${tgFormatMc(mc)}` : null,
+    liq > 0 ? `Liq ${tgFormatMc(liq)}` : null,
+    vol24 > 0 ? `Vol24h ${tgFormatMc(vol24)}` : null,
+  ].filter(Boolean).join(' · ');
+  const metaLine = [
+    `Age ${ageStr}`,
+    replyCount > 0 ? `${replyCount} replies` : null,
+    isGrad ? '✓ Graduated' : null,
+  ].filter(Boolean).join(' · ');
+
+  const linksLine = [
+    chartUrl ? `📊 <a href="${tgEscapeHtml(chartUrl)}">chart</a>` : null,
+    pumpUrl ? `🚀 <a href="${tgEscapeHtml(pumpUrl)}">pump.fun</a>` : null,
+  ].filter(Boolean).join(' · ');
+
+  const caBlock = ca ? `CA: <code>${tgEscapeHtml(ca)}</code>` : '';
+
+  return [
+    `📈 <b>TRENDING ON PUMP.FUN</b>`,
+    `<b>$${sym}</b> — ${name}`,
+    statsLine || null,
+    metaLine,
+    socialLine ? `Socials: ${socialLine}` : null,
+    caBlock,
+    linksLine || null,
+    `<i>Trending surface — not a buy call. Premium channel runs AI conviction analysis on the strongest plays.</i>`,
+  ].filter(Boolean).join('\n\n');
+}
+
+// Two post paths share the same Telegram send / log / diagnostic write logic;
+// the only difference is which formatter renders the message body and whether
+// the call also goes into the leaderboard log (only verdict-bearing posts do —
+// trending posts have no entry/target so logCall can't produce a useful record).
+async function tgPostToChannel({ item, kind, channelId, summary, parsed }) {
   if (!channelId) {
     console.warn(`[tg-scan] no ${kind} channel ID configured`);
     return false;
   }
-  const text = tgFormatMessage({ item, parsed, kind });
+  const text = kind === 'private'
+    ? tgFormatPrivateMessage({ item, parsed })
+    : tgFormatTrendingMessage({ item });
   let messageId, tgMessageUrl;
   try {
     const result = await tgPostMessage({ channelId, text, disablePreview: true });
@@ -695,23 +803,88 @@ async function tgPostToChannel({ item, summary, parsed, kind, channelId, crossPo
     return false;
   }
   const source = kind === 'public' ? 'tg-public' : 'tg-private';
-  try { logCall(item, summary, { source, tgMessageUrl, tgChannel: kind }); } catch (err) {
-    console.warn('[tg-scan] logCall failed:', err && err.message);
+
+  // Only the AI-graded private posts get logCall'd as full track-record entries
+  // (they have verdict + entry + invalidation). Trending posts get a lighter
+  // record so the leaderboard can still display them — see logTrendingCall.
+  if (kind === 'private' && summary) {
+    try { logCall(item, summary, { source, tgMessageUrl, tgChannel: kind }); } catch (err) {
+      console.warn('[tg-scan] logCall failed:', err && err.message);
+    }
+  } else if (kind === 'public') {
+    try { logTrendingCall(item, { source, tgMessageUrl, tgChannel: kind }); } catch (err) {
+      console.warn('[tg-scan] logTrendingCall failed:', err && err.message);
+    }
   }
+
   try {
     fs.appendFile(
       path.join(STORAGE, TG_POSTS_FILE),
       JSON.stringify({
         ts: Date.now(), kind, channelId, messageId, tgMessageUrl,
         symbol: item.symbol, ca: item.baseTokenAddress,
-        verdict: parsed.verdict, score: parsed.score,
-        crossPosted: !!crossPosted,
+        verdict: parsed?.verdict || null,
+        score: parsed?.score || null,
+        mcAtPost: Number(item.fdv || 0) || null,
       }) + '\n',
       () => {}
     );
   } catch (_) {}
-  console.log(`[tg-scan] ${kind} posted ${item.symbol} (${parsed.verdict}, ${parsed.score}) → msg ${messageId}`);
+  const tag = kind === 'private'
+    ? `${parsed?.verdict || '?'}/${parsed?.score ?? '?'}`
+    : `MC ${tgFormatMc(item.fdv || 0)}`;
+  console.log(`[tg-scan] ${kind} posted ${item.symbol} (${tag}) → msg ${messageId}`);
   return true;
+}
+
+// Trending posts don't have an AI verdict, but we still want them on the
+// leaderboard so the public funnel can prove the surface has signal. Build a
+// minimal call record: entry = MC at post-time, target = 2x, invalidation = 0.5x.
+// The same grader (gradeOpenCalls) picks them up via callsByCA.
+function logTrendingCall(annotated, meta) {
+  if (!annotated || !annotated.baseTokenAddress) return null;
+  const entryMc = Number(annotated.fdv) > 0 ? Math.round(Number(annotated.fdv)) : null;
+  if (!entryMc) return null;
+
+  // Dedupe by CA — if we've already trending-posted this token recently, skip.
+  const dup = findRecentOpenCall(annotated.baseTokenAddress);
+  if (dup && dup.source === 'tg-public') {
+    console.log(`[trending] skip dup public call for ${annotated.symbol} (existing OPEN ${Math.round((Date.now() - dup.ts) / 60000)}m old)`);
+    return null;
+  }
+
+  const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const record = {
+    id,
+    ts: Date.now(),
+    ca: annotated.baseTokenAddress,
+    chain: annotated.chainId || 'solana',
+    symbol: annotated.symbol || '',
+    name: annotated.name || '',
+    verdict: 'TRENDING',  // distinct verdict so leaderboard rows can label it
+    score: null,
+    entryMc,
+    targetMc: entryMc * 2,
+    invalidationMc: Math.round(entryMc * 0.5),
+    parseStatus: 'ok',  // satisfies leaderboard filter
+    peakMc: entryMc,
+    outcome: 'OPEN',
+    lastChecked: Date.now(),
+    source: meta?.source || 'tg-public',
+    tgMessageUrl: meta?.tgMessageUrl || null,
+    tgChannel: meta?.tgChannel || 'public',
+  };
+  try {
+    fs.appendFileSync(path.join(STORAGE, CALLS_FILE), JSON.stringify(record) + '\n');
+  } catch (err) {
+    console.warn('[trending] failed to persist call:', err.message);
+    return null;
+  }
+  callsIndex.set(id, record);
+  indexCallByCA(record);
+  leaderboardCache = null;
+  console.log(`[trending] logged TRENDING ${record.symbol} @ ${tgFormatMc(entryMc)} (inv <${tgFormatMc(record.invalidationMc)}) [tg-public]`);
+  return record;
 }
 
 async function scanAndPost() {
@@ -835,9 +1008,37 @@ async function scanAndPost() {
     }
   }
 
-  let publicPosts = 0, privatePosts = 0, evaluated = 0;
+  // ─── Path A: PUBLIC TRENDING (no AI gate) ───
+  // Pump.fun trending tokens are objectively interesting — momentum and
+  // activity are already proven by the rank. Post the top-N straight to the
+  // public funnel without burning AI credits. This is the firehose surface.
+  let publicPosts = 0;
+  const trendingTop = top.slice(0, TG_MAX_PUBLIC_POSTS_PER_SCAN);
+  for (const { item } of trendingTop) {
+    if (tgScanSeen.has(item.baseTokenAddress)) continue;
+    if (tgPublicDailyRemaining() <= 0) { console.log('[tg-scan] public daily cap hit'); break; }
+    const ok = await tgPostToChannel({
+      item,
+      kind: 'public',
+      channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
+    });
+    if (ok) {
+      tgMarkScanSeen(item.baseTokenAddress);
+      tgBumpPublicDay();
+      publicPosts++;
+    }
+  }
+
+  // ─── Path B: PRIVATE AI CONVICTION ───
+  // Top candidates by rank go through the AI for a real verdict. Only
+  // BULLISH / VERY BULLISH / RUNNER CANDIDATE get posted to the private
+  // channel — this is the premium product surface (sub-10 calls/day,
+  // conviction only). Bearish / neutral verdicts are dropped silently.
+  let privatePosts = 0, evaluated = 0;
   for (const { item } of top) {
-    tgMarkScanSeen(item.baseTokenAddress);
+    if (tgAiSeen.has(item.baseTokenAddress)) continue;
+    if (tgPrivateDailyRemaining() <= 0) { console.log('[tg-scan] private daily cap hit'); break; }
+    tgMarkAiSeen(item.baseTokenAddress);
     let summary;
     try {
       const result = await generateAiSummary(
@@ -853,50 +1054,25 @@ async function scanAndPost() {
     if (!summary) { console.log(`[tg-scan] ${item.symbol}: no summary from AI`); continue; }
     const parsed = parseTldr(summary);
     console.log(`[tg-scan] ${item.symbol}: verdict=${parsed.verdict} score=${parsed.score} parseStatus=${parsed.parseStatus}`);
-    if (parsed.parseStatus !== 'ok') { console.log(`[tg-scan] ${item.symbol}: parseStatus !ok, skip`); continue; }
-    if (!TRACKED_VERDICTS.has(parsed.verdict)) { console.log(`[tg-scan] ${item.symbol}: verdict not tracked, skip`); continue; }
-
-    const privateEligible =
-      parsed.verdict === 'RUNNER CANDIDATE' &&
-      Number.isFinite(parsed.score) &&
-      parsed.score >= TG_PRIVATE_MIN_SCORE &&
-      tgPrivateDailyRemaining() > 0;
-
-    if (privateEligible) {
-      const ok = await tgPostToChannel({
-        item, summary, parsed,
-        kind: 'private',
-        channelId: process.env.TELEGRAM_PRIVATE_CHANNEL_ID,
-      });
-      if (ok) {
-        privatePosts++;
-        tgBumpPrivateDay();
-        setTimeout(() => {
-          tgPostToChannel({
-            item, summary, parsed,
-            kind: 'public',
-            channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
-            crossPosted: true,
-          }).catch(err => console.warn(`[tg-scan] cross-post failed for ${item.symbol}:`, err && err.message));
-        }, TG_PREMIUM_HEAD_START_MS).unref();
-        continue;
-      }
-      // Private failed → fall through to try public-only routing.
+    if (parsed.parseStatus !== 'ok') { console.log(`[tg-scan] ${item.symbol}: parseStatus !ok, skip private`); continue; }
+    if (!TG_PRIVATE_VERDICTS.has(parsed.verdict)) {
+      console.log(`[tg-scan] ${item.symbol}: verdict ${parsed.verdict} not conviction-grade, skip private`);
+      continue;
     }
-
-    if (TG_PUBLIC_VERDICTS.has(parsed.verdict)) {
-      const ok = await tgPostToChannel({
-        item, summary, parsed,
-        kind: 'public',
-        channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
-      });
-      if (ok) publicPosts++;
-    } else {
-      console.log(`[tg-scan] ${item.symbol}: verdict ${parsed.verdict} not in public set, no post`);
+    if (Number.isFinite(TG_PRIVATE_MIN_SCORE) && TG_PRIVATE_MIN_SCORE > 0
+        && Number.isFinite(parsed.score) && parsed.score < TG_PRIVATE_MIN_SCORE) {
+      console.log(`[tg-scan] ${item.symbol}: score ${parsed.score} < ${TG_PRIVATE_MIN_SCORE}, skip private`);
+      continue;
     }
+    const ok = await tgPostToChannel({
+      item, summary, parsed,
+      kind: 'private',
+      channelId: process.env.TELEGRAM_PRIVATE_CHANNEL_ID,
+    });
+    if (ok) { privatePosts++; tgBumpPrivateDay(); }
   }
 
-  console.log(`[tg-scan] ${items.length} items → ${candidates.length} candidates → ${evaluated} evaluated → ${publicPosts} public, ${privatePosts} private`);
+  console.log(`[tg-scan] ${items.length} items → ${candidates.length} candidates → ${publicPosts} trending public, ${evaluated} AI-eval, ${privatePosts} conviction private`);
 }
 
 function buildLeaderboardPayload() {
@@ -4731,10 +4907,15 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       mcapCeilingUsd: TG_MCAP_CEILING_USD,
       vol5mFloorUsd: TG_VOL_5M_FLOOR_USD,
       maxAiEvalsPerScan: TG_MAX_AI_EVALS_PER_SCAN,
+      maxPublicPostsPerScan: TG_MAX_PUBLIC_POSTS_PER_SCAN,
+      privateVerdicts: [...TG_PRIVATE_VERDICTS],
       privateMinScore: TG_PRIVATE_MIN_SCORE,
       privateDailyCap: TG_PRIVATE_DAILY_CAP,
+      publicDailyCap: TG_PUBLIC_DAILY_CAP,
       privateDayState: { ...tgPrivateDay, remaining: tgPrivateDailyRemaining() },
+      publicDayState: { ...tgPublicDay, remaining: tgPublicDailyRemaining() },
       scanSeenSize: tgScanSeen.size,
+      aiSeenSize: tgAiSeen.size,
       callsByCaSize: callsByCA.size,
     },
   };
@@ -4794,12 +4975,15 @@ app.get('/api/debug/tg-scan', async (req, res) => {
         try {
           const r = await generateAiSummary([top], `Diag: ${top.symbol} ${top.baseTokenAddress}`);
           const parsed = parseTldr(r && r.summary || '');
-          const wouldPostPublic = parsed.parseStatus === 'ok' && TG_PUBLIC_VERDICTS.has(parsed.verdict);
-          const wouldPostPrivate = parsed.verdict === 'RUNNER CANDIDATE' && Number.isFinite(parsed.score) && parsed.score >= TG_PRIVATE_MIN_SCORE;
+          // Public path no longer uses AI — trending tokens post unconditionally.
+          // Private path: verdict must be in TG_PRIVATE_VERDICTS and parse cleanly.
+          const wouldPostPrivate = parsed.parseStatus === 'ok'
+            && TG_PRIVATE_VERDICTS.has(parsed.verdict)
+            && (!(TG_PRIVATE_MIN_SCORE > 0) || !Number.isFinite(parsed.score) || parsed.score >= TG_PRIVATE_MIN_SCORE);
           result.ai.push({
             sym: cand.sym, ca: cand.ca,
             verdict: parsed.verdict, score: parsed.score, parseStatus: parsed.parseStatus,
-            wouldPostPublic, wouldPostPrivate,
+            wouldPostPrivate,
             summaryPreview: (r && r.summary || '').slice(0, 200),
           });
         } catch (e) {
