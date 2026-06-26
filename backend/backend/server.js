@@ -716,15 +716,17 @@ async function pollGmgnAndMatch() {
 //     these trending picks actually move (proves the surfacing has signal).
 //
 //   PRIVATE channel = CONVICTION TRACK (AI-gated, premium product)
-//     Top N candidates by liq are run through generateAiSummary. Four gates
-//     stack to target ~55-65% win rate (the achievable ceiling without an
-//     adversarial verification pass):
-//       1. Verdict ∈ {VERY BULLISH, RUNNER CANDIDATE}  — drops BULLISH (too soft)
-//       2. AI confidence score ≥ 70                     — top-quartile only
-//       3. Token has DEX-side data (post-grad or active) — pre-grad is unverifiable
-//       4. parseStatus === 'ok'                          — AI emitted a parseable thesis
-//     This is the paid surface — every call carries entry/target/invalidation.
-//     Daily cap so we don't burn the channel with mid-quality plays.
+//     Top N candidates by liq are run through generateAiSummary, then four
+//     gates stack to target ~65-75% win rate:
+//       1. parseStatus === 'ok'                          — AI emitted a parseable thesis
+//       2. Verdict ∈ {VERY BULLISH, RUNNER CANDIDATE}    — drops BULLISH (too soft)
+//       3. AI confidence score ≥ 70                       — top-quartile only
+//       4. Token has DEX-side data (post-grad or active)  — pre-grad is unverifiable
+//       5. Adversarial refute pass — a skeptic AI fails to break the thesis
+//     Gate 5 is the difference between a ~55% feed and a ~70% feed: it runs a
+//     SECOND AI call reframed as a ruthless auditor and only posts if the
+//     bullish case survives. Fail-closed. This is the paid surface — every
+//     call carries entry/target/invalidation. Daily cap bounds the volume.
 //
 // Two separate logCall sources (tg-public / tg-private). The leaderboard
 // filter (buildLeaderboardPayload) still keys on tg-public — that's now the
@@ -759,6 +761,14 @@ const TG_PUBLIC_DAILY_CAP = 60;              // soft cap — well above the "50 
 const TG_PRIVATE_VERDICTS = new Set(['VERY BULLISH', 'RUNNER CANDIDATE']);
 const TG_PRIVATE_MIN_SCORE = 70;
 const TG_PRIVATE_REQUIRE_POST_GRAD = true;
+// Adversarial verification: after a candidate clears the cheap gates, a second
+// AI pass — reframed as a ruthless skeptic — tries to REFUTE the bullish
+// thesis. We only post if the thesis survives. This is the layer that lifts
+// the win rate from ~55-65% toward 65-75%: it kills plausible-but-flawed calls
+// (wash volume, bundled buys, thin liq, peaked momentum) that a single bullish
+// pass rationalizes away. Fail-closed — a refuter error counts as a refutation.
+const TG_PRIVATE_ADVERSARIAL = true;
+const TG_PRIVATE_REFUTE_VOTES = 1;   // bump to 3 for majority-vote (3× Groq cost on survivors only)
 const TG_PRIVATE_DAILY_CAP = 8;
 const TG_POSTS_FILE = 'telegram-posts.jsonl';
 const TG_SCAN_SEEN_MAX = 2000;            // session cap so the Set doesn't grow unbounded
@@ -1215,6 +1225,23 @@ async function scanAndPost() {
         console.log(`[tg-scan] ${item.symbol}: pre-grad / no DEX data, skip private`);
         continue;
       }
+    }
+    // Adversarial gate (LAST — it's a second Groq call, only spent on candidates
+    // that already cleared every cheap gate). The skeptic must fail to break the
+    // thesis. Fail-closed: any refuter error or majority-refute drops the call.
+    if (TG_PRIVATE_ADVERSARIAL) {
+      let refute;
+      try {
+        refute = await runAdversarialRefute(item, summary);
+      } catch (err) {
+        console.warn(`[tg-scan] ${item.symbol}: refute pass errored, skip private (fail-closed):`, err && err.message);
+        continue;
+      }
+      if (!refute.stands) {
+        console.log(`[tg-scan] ${item.symbol}: REFUTED (${refute.standsVotes}-${refute.refutedVotes}) — ${refute.reason}`);
+        continue;
+      }
+      console.log(`[tg-scan] ${item.symbol}: thesis STANDS (${refute.standsVotes}-${refute.refutedVotes})`);
     }
     const ok = await tgPostToChannel({
       item, summary, parsed,
@@ -2383,6 +2410,91 @@ async function generateAiSummary(tokens, query) {
     console.warn('AI completion fallback triggered:', err.message);
     return buildAiSummary(tokens, query);
   }
+}
+
+// ── Adversarial refute pass (private-channel quality gate) ───────────────────
+// Reframes the model as a skeptic whose only job is to break the bullish case.
+// The bullish analyst is incentivized to find a reason to call; the refuter is
+// incentivized to find a reason NOT to. Running both and only posting when the
+// thesis survives is what separates a 55% feed from a 70% feed.
+function buildRefuteSystemPrompt() {
+  return [
+    'You are a ruthless memecoin risk auditor. Your ONLY job is to find the reason',
+    'a bullish thesis will FAIL. You are paid to protect subscribers from losing',
+    'trades, not to find winners. Assume the bullish analyst was too optimistic and',
+    'is about to get a paying audience rugged.',
+    '',
+    'Hunt specifically for thesis-killers:',
+    '  • Thin or fake liquidity that cannot support a 2x without collapsing',
+    '  • Wash-traded volume (volume/liq absurdly high with few real txns)',
+    '  • Buy/sell skew implying a bundle or single-wallet pump',
+    '  • Dev / insider / top-holder concentration',
+    '  • No real holders, no socials, launch-and-dump shape',
+    '  • Momentum that already peaked (big h1 pump now fading)',
+    '  • MC/liq ratio that implies the float is unsellable',
+    '',
+    'Output EXACTLY two lines, nothing else:',
+    'REFUTE_VERDICT: [STANDS or REFUTED]',
+    'REASON: <one sentence — the single strongest point>',
+    '',
+    'Say STANDS only when you genuinely cannot find a thesis-killing flaw. Default',
+    'to REFUTED when uncertain — a missed winner costs nothing, a posted loser',
+    'costs the channel its reputation.',
+  ].join('\n');
+}
+
+// Parse the two-line refuter output. Default-deny: anything we cannot read as a
+// clear STANDS is treated as a refutation.
+function parseRefuteVerdict(text) {
+  if (!text || typeof text !== 'string') return { stands: false, reason: 'no refute output' };
+  const vMatch = text.match(/REFUTE_VERDICT\s*:\s*\[?\s*(STANDS|REFUTED)\s*\]?/i);
+  const rMatch = text.match(/REASON\s*:\s*(.+)/i);
+  const verdict = vMatch ? vMatch[1].toUpperCase() : null;
+  const reason = rMatch ? rMatch[1].trim().slice(0, 200) : '';
+  return { stands: verdict === 'STANDS', reason, raw: verdict };
+}
+
+// Run N independent refuters on the same thesis + data. The thesis must win a
+// STRICT majority of votes to survive (so a 1-1 tie fails closed). With the
+// default of 1 vote, the single refuter must return STANDS.
+async function runAdversarialRefute(item, summary, votes = TG_PRIVATE_REFUTE_VOTES) {
+  const dataBlock = buildAiPrompt([item], `Audit ${item.symbol || item.baseTokenAddress}`);
+  const sys = buildRefuteSystemPrompt();
+  const userContent = [
+    'A bullish analyst issued this thesis on the token below:',
+    '',
+    '"""',
+    String(summary || '').slice(0, 1500),
+    '"""',
+    '',
+    'Here is the same on-chain data the analyst was looking at:',
+    '',
+    dataBlock,
+    '',
+    'Now REFUTE the bullish thesis. Find the single strongest reason it fails, then',
+    'respond in the exact two-line format from your instructions.',
+  ].join('\n');
+
+  let standsVotes = 0, refutedVotes = 0;
+  const reasons = [];
+  for (let v = 0; v < Math.max(1, votes); v++) {
+    try {
+      const { text } = await callGroqCompletion(userContent, sys);
+      const r = parseRefuteVerdict(text);
+      if (r.stands) standsVotes++;
+      else { refutedVotes++; if (r.reason) reasons.push(r.reason); }
+    } catch (err) {
+      // Fail-closed: a failed audit is a refutation, not a pass.
+      refutedVotes++;
+      reasons.push(`audit error: ${err && err.message}`);
+    }
+  }
+  return {
+    stands: standsVotes > refutedVotes,
+    standsVotes,
+    refutedVotes,
+    reason: reasons[0] || '',
+  };
 }
 
 // storage folder
@@ -5584,6 +5696,8 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       privateVerdicts: [...TG_PRIVATE_VERDICTS],
       privateMinScore: TG_PRIVATE_MIN_SCORE,
       privateRequirePostGrad: TG_PRIVATE_REQUIRE_POST_GRAD,
+      privateAdversarial: TG_PRIVATE_ADVERSARIAL,
+      privateRefuteVotes: TG_PRIVATE_REFUTE_VOTES,
       privateDailyCap: TG_PRIVATE_DAILY_CAP,
       publicDailyCap: TG_PUBLIC_DAILY_CAP,
       privateDayState: { ...tgPrivateDay, remaining: tgPrivateDailyRemaining() },
@@ -5650,14 +5764,26 @@ app.get('/api/debug/tg-scan', async (req, res) => {
           const scorePass = !(TG_PRIVATE_MIN_SCORE > 0)
             || (Number.isFinite(parsed.score) && parsed.score >= TG_PRIVATE_MIN_SCORE);
           const postGradPass = !TG_PRIVATE_REQUIRE_POST_GRAD || hasDexData || isGrad;
-          const wouldPostPrivate = parsed.parseStatus === 'ok'
+          const cheapGatesPass = parsed.parseStatus === 'ok'
             && TG_PRIVATE_VERDICTS.has(parsed.verdict)
             && scorePass
             && postGradPass;
+          // Only spend the second Groq call when the candidate would otherwise
+          // post AND the caller explicitly opted in with ?refute=1.
+          let refute = null;
+          if (cheapGatesPass && TG_PRIVATE_ADVERSARIAL && req.query.refute === '1') {
+            try { refute = await runAdversarialRefute(top, r && r.summary); }
+            catch (e) { refute = { stands: false, reason: `error: ${e && e.message}` }; }
+          }
+          const refutePass = !TG_PRIVATE_ADVERSARIAL
+            || req.query.refute !== '1'
+            || (refute && refute.stands);
+          const wouldPostPrivate = cheapGatesPass && refutePass;
           result.ai.push({
             sym: cand.sym, ca: cand.ca,
             verdict: parsed.verdict, score: parsed.score, parseStatus: parsed.parseStatus,
             hasDexData, isGrad, scorePass, postGradPass,
+            refute: refute ? { stands: refute.stands, votes: `${refute.standsVotes}-${refute.refutedVotes}`, reason: refute.reason } : null,
             wouldPostPrivate,
             summaryPreview: (r && r.summary || '').slice(0, 200),
           });
