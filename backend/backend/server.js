@@ -144,6 +144,8 @@ const REASONING_MODEL_RE = /deepseek|qwq|qwen3/i;
 
 // ── Jobber-mode caches (X Job Scanner) ───────────────────────────────────────
 const xScanCache = new Map();
+const jobsScanCache = new Map();           // JSearch + Web3 Jobs unified scan
+const JOBS_SCAN_TTL_MS = 10 * 60 * 1000;   // job boards refresh slowly; cache longer than x-scan
 const devResearchCache = new Map();
 const DEV_TTL_MS = 30 * 60 * 1000;
 const handleLookupCache = new Map();
@@ -3730,6 +3732,163 @@ app.get('/api/x-scan', requireAuth, async (req, res) => {
   }
 });
 
+// ── Job board scanners (JSearch + Web3 Jobs) ────────────────────────────────
+// Both fetchers return items in the shape normalizeJobItem() accepts so the
+// same /api/ingest pipeline can persist them with no special-casing.
+
+// JSearch (Google-for-Jobs aggregator) via RapidAPI. Falls back to the shared
+// RAPIDAPI_KEY when JSEARCH_API_KEY isn't set — RapidAPI keys are interchangeable
+// across hosts as long as the account has subscribed to JSearch.
+async function fetchJSearchJobs({ query = 'web3 developer', page = 1, remote = true } = {}) {
+  const apiKey = process.env.JSEARCH_API_KEY || process.env.RAPIDAPI_KEY;
+  if (!apiKey) throw new Error('JSEARCH_API_KEY (or RAPIDAPI_KEY) not set');
+
+  const params = new URLSearchParams({
+    query,
+    page: String(page),
+    num_pages: '1',
+    date_posted: 'week',
+  });
+  if (remote) params.set('remote_jobs_only', 'true');
+
+  const url = `https://jsearch.p.rapidapi.com/search?${params.toString()}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const r = await fetch(url, {
+      headers: {
+        'X-RapidAPI-Key': apiKey,
+        'X-RapidAPI-Host': 'jsearch.p.rapidapi.com',
+      },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      throw new Error(`JSearch HTTP ${r.status}: ${txt.slice(0, 200)}`);
+    }
+    const data = await r.json();
+    const rows = Array.isArray(data && data.data) ? data.data : [];
+    return rows.map(j => ({
+      sourceJobId: j.job_id,
+      title: j.job_title,
+      companyName: j.employer_name,
+      location: [j.job_city, j.job_state, j.job_country].filter(Boolean).join(', ') || null,
+      remote: !!j.job_is_remote,
+      description: j.job_description,
+      applyUrl: j.job_apply_link || j.job_google_link,
+      salaryMin: j.job_min_salary,
+      salaryMax: j.job_max_salary,
+      postedAt: j.job_posted_at_datetime_utc,
+      tags: Array.isArray(j.job_required_skills) ? j.job_required_skills : [],
+      raw: j,
+    })).filter(it => it.sourceJobId && it.title && it.applyUrl);
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+// web3.career public API — token-gated, no rapidapi host. Returns nested array:
+// [totalCount, jobsArray, pageString]. Free tier is page 1 only.
+async function fetchWeb3Jobs({ page = 1, tag = null } = {}) {
+  const token = process.env.WEB3_JOBS_API_KEY;
+  if (!token) throw new Error('WEB3_JOBS_API_KEY not set');
+
+  const params = new URLSearchParams({ token, page: String(page) });
+  if (tag) params.set('tag', tag);
+
+  const url = `https://web3.career/api/v1?${params.toString()}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const r = await fetch(url, {
+      headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (alphadegen-jobber)' },
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!r.ok) {
+      const txt = await r.text().catch(() => '');
+      throw new Error(`web3.career HTTP ${r.status}: ${txt.slice(0, 200)}`);
+    }
+    const data = await r.json();
+    // API returns either [count, jobs, page] or just an array of jobs depending
+    // on whether a tag filter is set. Normalize both shapes.
+    let rows = [];
+    if (Array.isArray(data)) {
+      if (Array.isArray(data[1])) rows = data[1];
+      else if (data.every(x => x && typeof x === 'object' && (x.id || x.slug))) rows = data;
+    } else if (data && Array.isArray(data.jobs)) {
+      rows = data.jobs;
+    }
+    return rows.map(j => ({
+      sourceJobId: String(j.id || j.slug || ''),
+      title: j.title,
+      companyName: j.company_name || j.company,
+      location: [j.city, j.country].filter(Boolean).join(', ') || null,
+      remote: !!(j.is_remote || j.remote),
+      description: j.description,
+      applyUrl: j.apply_url || j.url || (j.slug ? `https://web3.career/${j.slug}` : null),
+      salaryMin: j.min_annual_salary || j.salary_min,
+      salaryMax: j.max_annual_salary || j.salary_max,
+      postedAt: j.date || j.created_at || j.posted_at,
+      tags: Array.isArray(j.tags) ? j.tags : (typeof j.tags === 'string' ? j.tags.split(',').map(s => s.trim()).filter(Boolean) : []),
+      raw: j,
+    })).filter(it => it.sourceJobId && it.title && it.applyUrl);
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+}
+
+// Unified jobs scanner. Hits whichever sources are configured, dedupes by
+// (source, sourceJobId), caches the merged list per (query, sources) key.
+// Failures on one source don't fail the whole scan — partial results return
+// with a per-source `errors` block so the frontend can show what worked.
+app.get('/api/jobs-scan', requireAuth, async (req, res) => {
+  const query = String(req.query.query || 'web3 developer').slice(0, 200);
+  const remote = String(req.query.remote || 'true').toLowerCase() !== 'false';
+  const tag = req.query.tag ? String(req.query.tag).slice(0, 60) : null;
+  const requested = String(req.query.sources || 'jsearch,web3jobs')
+    .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+
+  const cacheKey = [requested.sort().join(','), query, remote ? 'r' : '', tag || ''].join('|');
+  const cached = cacheGet(jobsScanCache, cacheKey);
+  if (cached) {
+    return res.json({ ok: true, cached: true, fetchedAt: cached.fetchedAt, ...cached.payload });
+  }
+
+  const fetchedAt = new Date().toISOString();
+  const errors = {};
+  const buckets = {};
+  const jobs = [
+    requested.includes('jsearch')
+      ? fetchJSearchJobs({ query, remote }).then(items => { buckets.jsearch = items; }).catch(e => { errors.jsearch = e.message; })
+      : null,
+    requested.includes('web3jobs')
+      ? fetchWeb3Jobs({ tag }).then(items => { buckets.web3jobs = items; }).catch(e => { errors.web3jobs = e.message; })
+      : null,
+  ].filter(Boolean);
+  await Promise.all(jobs);
+
+  // Merge + dedupe by (source, sourceJobId). Tag each item with its source so
+  // the downstream ingest layer writes the correct `source` column.
+  const seen = new Set();
+  const items = [];
+  for (const [source, list] of Object.entries(buckets)) {
+    for (const it of (list || [])) {
+      const k = `${source}:${it.sourceJobId}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      items.push({ ...it, source });
+    }
+  }
+
+  const payload = { items, sources: Object.keys(buckets), errors };
+  cacheSet(jobsScanCache, cacheKey, { payload, fetchedAt }, JOBS_SCAN_TTL_MS);
+  return res.json({ ok: true, cached: false, fetchedAt, ...payload });
+});
+
 // ── Dev Research (Dexscreener launch history for an X handle) ───────────────
 app.post('/api/dev-research', requireAuth, async (req, res) => {
   const handle = String((req.body && req.body.handle) || '').trim().replace(/^@/, '');
@@ -5215,6 +5374,8 @@ app.get('/api/debug/env', (req, res) => {
     'GROQ_API_KEY',
     'GROQ_API_KEY_BACKUP',
     'RAPIDAPI_KEY',
+    'JSEARCH_API_KEY',
+    'WEB3_JOBS_API_KEY',
     'GMGN_API_KEY',
     'TELEGRAM_BOT_TOKEN',
     'TELEGRAM_PUBLIC_CHANNEL_ID',
