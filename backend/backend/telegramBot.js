@@ -16,7 +16,7 @@ class TelegramRateLimitError extends Error {
   }
 }
 
-async function postMessage({ channelId, text, parseMode = 'HTML', disablePreview = false }) {
+async function postMessage({ channelId, text, parseMode = 'HTML', disablePreview = false, replyToMessageId = null }) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) throw new Error('TELEGRAM_BOT_TOKEN not set');
   if (!channelId) throw new Error('channelId is required');
@@ -29,6 +29,14 @@ async function postMessage({ channelId, text, parseMode = 'HTML', disablePreview
     parse_mode: parseMode,
     disable_web_page_preview: !!disablePreview,
   };
+  // Tag the new message as a reply to an earlier post — Telegram renders it
+  // as a native quote, which is how milestone follow-ups link back to the
+  // original call. allow_sending_without_reply lets the message still send
+  // if the original was deleted (we'd rather have an orphan post than crash).
+  if (replyToMessageId) {
+    body.reply_to_message_id = Number(replyToMessageId);
+    body.allow_sending_without_reply = true;
+  }
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 10000);

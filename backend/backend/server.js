@@ -331,6 +331,7 @@ function logCall(annotated, summary, meta = {}) {
     };
     if (meta && meta.source) record.source = meta.source;
     if (meta && meta.tgMessageUrl) record.tgMessageUrl = meta.tgMessageUrl;
+    if (meta && meta.tgMessageId) record.tgMessageId = meta.tgMessageId;
     if (meta && meta.tgChannel) record.tgChannel = meta.tgChannel;
     // Disk first so the JSONL is the authoritative log — if the write fails
     // we bail rather than leaving in-memory state ahead of disk.
@@ -390,6 +391,22 @@ function loadCallsFromDisk() {
         } catch (_) {}
       }
     }
+    // Replay milestone events so we don't double-fire 2x/5x/... after a restart.
+    const milestonesPath = path.join(STORAGE, TG_MILESTONES_FILE);
+    if (fs.existsSync(milestonesPath)) {
+      const lines = fs.readFileSync(milestonesPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const ev = JSON.parse(line);
+          const rec = ev && ev.id ? callsIndex.get(ev.id) : null;
+          if (rec && Number.isFinite(ev.milestone)) {
+            rec.milestonesHit = Array.isArray(rec.milestonesHit) ? rec.milestonesHit : [];
+            if (!rec.milestonesHit.includes(ev.milestone)) rec.milestonesHit.push(ev.milestone);
+          }
+        } catch (_) {}
+      }
+    }
     console.log(`[track-record] loaded ${callsIndex.size} historical calls`);
   } catch (err) {
     console.warn('[track-record] loadCallsFromDisk failed:', err && err.message);
@@ -404,6 +421,56 @@ function writeOutcomeEvent(ev) {
   } catch (_) {}
 }
 
+// Milestone events are append-only so a restart can rebuild `milestonesHit`
+// from disk and avoid double-firing the same notification.
+function writeMilestoneEvent(ev) {
+  try {
+    fs.appendFile(path.join(STORAGE, TG_MILESTONES_FILE), JSON.stringify(ev) + '\n', (err) => {
+      if (err) console.warn('[track-record] milestone write failed:', err.message);
+    });
+  } catch (_) {}
+}
+
+// Post a "5x $SYMBOL" follow-up to the public channel that REPLIES to the
+// original trending call. Only fires for tg-public records with a stored
+// numeric tgMessageId (records logged before this feature shipped have null).
+async function tgPostMilestone({ rec, multiple, currentMc }) {
+  const channelId = process.env.TELEGRAM_PUBLIC_CHANNEL_ID;
+  if (!channelId) return false;
+  if (!rec || !rec.tgMessageId || !rec.entryMc) return false;
+
+  // Tier the emoji so a 100x feels different from a 2x.
+  const emoji = multiple >= 100 ? '💎'
+              : multiple >= 25  ? '🔥'
+              : multiple >= 10  ? '🚀'
+              : '✅';
+  const sym = tgEscapeHtml(rec.symbol || '?');
+  const text = [
+    `${emoji} <b>${multiple}x $${sym}</b>`,
+    `Entry MC: ${tgFormatMc(rec.entryMc)} → Now: ${tgFormatMc(currentMc)}`,
+    rec.peakMc && rec.peakMc > currentMc ? `Peak: ${tgFormatMc(rec.peakMc)}` : null,
+    rec.ca ? `CA: <code>${tgEscapeHtml(rec.ca)}</code>` : null,
+  ].filter(Boolean).join('\n');
+
+  try {
+    await tgPostMessage({
+      channelId,
+      text,
+      disablePreview: true,
+      replyToMessageId: rec.tgMessageId,
+    });
+    console.log(`[milestone] ${multiple}x $${rec.symbol} posted (replied to msg ${rec.tgMessageId})`);
+    return true;
+  } catch (err) {
+    if (err && err.name === 'TelegramRateLimitError') {
+      console.warn(`[milestone] ${multiple}x $${rec.symbol} 429 — retry after ${err.retryAfter}s`);
+    } else {
+      console.warn(`[milestone] failed to post ${multiple}x for $${rec.symbol}:`, err && err.message);
+    }
+    return false;
+  }
+}
+
 async function gradeOpenCalls() {
   try {
     if (dexBreakerOpen()) {
@@ -413,7 +480,10 @@ async function gradeOpenCalls() {
     const now = Date.now();
     const open = [];
     for (const rec of callsIndex.values()) {
-      if (rec.outcome && rec.outcome !== 'OPEN') continue;
+      // LOSS and EXPIRED are terminal — no further price tracking. WIN records
+      // stay in the tracking set so trending posts can keep firing higher
+      // milestones (2x → 5x → 10x ...) as the runner climbs.
+      if (rec.outcome === 'LOSS' || rec.outcome === 'EXPIRED') continue;
       if (now - rec.ts > CALL_EXPIRY_MS) {
         rec.outcome = 'EXPIRED';
         writeOutcomeEvent({ id: rec.id, ts: now, outcome: 'EXPIRED', peakMc: rec.peakMc });
@@ -451,20 +521,43 @@ async function gradeOpenCalls() {
           if (!p) continue;
           const mc = Number(p.fdv || p.marketCap || 0);
           if (!mc) continue;
-          if (mc > rec.peakMc) rec.peakMc = mc;
+          if (mc > (rec.peakMc || 0)) rec.peakMc = mc;
           rec.lastChecked = Date.now();
 
-          const winMultiple = rec.verdict === 'RUNNER CANDIDATE' ? 3 : 2;
-          if (mc >= rec.entryMc * winMultiple) {
-            rec.outcome = 'WIN';
-            writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'WIN', peakMc: rec.peakMc, currentMc: mc });
-            graded++;
-            leaderboardCache = null;
-          } else if (mc <= rec.invalidationMc) {
-            rec.outcome = 'LOSS';
-            writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'LOSS', peakMc: rec.peakMc, currentMc: mc });
-            graded++;
-            leaderboardCache = null;
+          // Milestone follow-ups for trending posts: every time the current MC
+          // crosses a new 2x/5x/10x... threshold, post a reply tagging the
+          // original call. Fires once per milestone via the milestonesHit array.
+          if (rec.source === 'tg-public' && rec.tgMessageId && rec.entryMc) {
+            const multiple = mc / rec.entryMc;
+            rec.milestonesHit = Array.isArray(rec.milestonesHit) ? rec.milestonesHit : [];
+            for (const m of TG_MILESTONES) {
+              if (multiple >= m && !rec.milestonesHit.includes(m)) {
+                rec.milestonesHit.push(m);
+                writeMilestoneEvent({ id: rec.id, ts: Date.now(), milestone: m, currentMc: mc, peakMc: rec.peakMc });
+                // Fire-and-forget — milestone post failure shouldn't block grading.
+                tgPostMilestone({ rec, multiple: m, currentMc: mc }).catch(err =>
+                  console.warn(`[milestone] dispatch error for ${rec.symbol}:`, err && err.message)
+                );
+              }
+            }
+          }
+
+          // WIN/LOSS detection only runs while the record is still OPEN. Once
+          // WIN is set we keep tracking peak + milestones above but don't
+          // re-fire writeOutcomeEvent. LOSS / invalidation halts tracking next sweep.
+          if (!rec.outcome || rec.outcome === 'OPEN') {
+            const winMultiple = rec.verdict === 'RUNNER CANDIDATE' ? 3 : 2;
+            if (mc >= rec.entryMc * winMultiple) {
+              rec.outcome = 'WIN';
+              writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'WIN', peakMc: rec.peakMc, currentMc: mc });
+              graded++;
+              leaderboardCache = null;
+            } else if (mc <= rec.invalidationMc) {
+              rec.outcome = 'LOSS';
+              writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'LOSS', peakMc: rec.peakMc, currentMc: mc });
+              graded++;
+              leaderboardCache = null;
+            }
           }
         }
       } catch (err) {
@@ -634,21 +727,20 @@ async function pollGmgnAndMatch() {
 // shown publicly.
 const { postMessage: tgPostMessage, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
 const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
-const TG_AGE_MIN_MS = 60 * 1000;             // 60s — let pump.fun bonding curve settle a beat
-const TG_AGE_MAX_MS = 14 * 24 * 60 * 60 * 1000;  // 14d — sort=last_trade_timestamp surfaces older
-                                                  // tokens with recent activity; the MC cap below
-                                                  // filters the established blue-chips out.
-// Liquidity gate accepts EITHER real DEX liquidity (post-graduation tokens)
-// OR pump.fun-reported market cap (bonding-curve depth proxy for pre-grad
-// tokens, since DexScreener typically lags pump.fun by 10-30min for fresh
-// launches and reads $0 until then).
-const TG_LIQ_FLOOR_USD = 2000;
-const TG_MCAP_FLOOR_USD = 5000;              // ~5 SOL of real buys — anything less is dev-only noise
-const TG_MCAP_CEILING_USD = 2_000_000;       // skip mega-caps (Fartcoin, etc.) — no 10x left
-// 5m vol only enforced when DexScreener has indexed the token — pump.fun
-// firehose tokens don't expose m5 volume separately; the MC gate above
-// substitutes for "real activity" on those.
-const TG_VOL_5M_FLOOR_USD = 300;
+// Fresh-launch scanner config: catch tokens within the first 30 min of life
+// when MC is still sub-$15K and liq is in the $5-7K bonding-curve sweet spot.
+// This is the entry zone where a 10-100x is still mathematically reachable.
+const TG_AGE_MIN_MS = 60 * 1000;             // 60s — give the bonding curve a beat to settle
+const TG_AGE_MAX_MS = 30 * 60 * 1000;        // 30min — "just launched" hard cap
+const TG_LIQ_FLOOR_USD = 5000;               // pre-grad bonding curve sweet spot
+const TG_LIQ_CEILING_USD = 7000;             // above this, the migration is imminent / done
+const TG_MCAP_CEILING_USD = 15_000;          // sub-$15K MC = early entry; above = too late for a 10x
+// MC floor + vol5m floor intentionally removed — fresh launches start at $0
+// and won't have m5 vol indexed by DexScreener for the first 10-30min anyway.
+// Milestone notifications: each multiple fires ONCE per token, replying to
+// the original call message so subscribers see the win chain.
+const TG_MILESTONES = [2, 5, 10, 25, 50, 100];
+const TG_MILESTONES_FILE = 'call-milestones.jsonl';
 const TG_MAX_AI_EVALS_PER_SCAN = 5;
 const TG_MAX_PUBLIC_POSTS_PER_SCAN = 3;      // cap trending firehose: 3 × 12 cycles/hr = 36/hr ≪ TG limit
 const TG_PUBLIC_DAILY_CAP = 60;              // soft cap — well above the "50 calls/day" funnel target
@@ -796,14 +888,14 @@ function tgFormatTrendingMessage({ item }) {
   const caBlock = ca ? `CA: <code>${tgEscapeHtml(ca)}</code>` : '';
 
   return [
-    `📈 <b>TRENDING ON PUMP.FUN</b>`,
+    `🚀 <b>FRESH LAUNCH ON PUMP.FUN</b>`,
     `<b>$${sym}</b> — ${name}`,
     statsLine || null,
     metaLine,
     socialLine ? `Socials: ${socialLine}` : null,
     caBlock,
     linksLine || null,
-    `<i>Trending surface — not a buy call. Premium channel runs AI conviction analysis on the strongest plays.</i>`,
+    `<i>Early-entry surface — not a buy call. Milestone replies (2x/5x/10x…) auto-post here when this runs. Premium channel runs AI conviction.</i>`,
   ].filter(Boolean).join('\n\n');
 }
 
@@ -842,11 +934,11 @@ async function tgPostToChannel({ item, kind, channelId, summary, parsed }) {
   // (they have verdict + entry + invalidation). Trending posts get a lighter
   // record so the leaderboard can still display them — see logTrendingCall.
   if (kind === 'private' && summary) {
-    try { logCall(item, summary, { source, tgMessageUrl, tgChannel: kind }); } catch (err) {
+    try { logCall(item, summary, { source, tgMessageUrl, tgMessageId: messageId, tgChannel: kind }); } catch (err) {
       console.warn('[tg-scan] logCall failed:', err && err.message);
     }
   } else if (kind === 'public') {
-    try { logTrendingCall(item, { source, tgMessageUrl, tgChannel: kind }); } catch (err) {
+    try { logTrendingCall(item, { source, tgMessageUrl, tgMessageId: messageId, tgChannel: kind }); } catch (err) {
       console.warn('[tg-scan] logTrendingCall failed:', err && err.message);
     }
   }
@@ -906,7 +998,9 @@ function logTrendingCall(annotated, meta) {
     lastChecked: Date.now(),
     source: meta?.source || 'tg-public',
     tgMessageUrl: meta?.tgMessageUrl || null,
+    tgMessageId: meta?.tgMessageId || null,   // numeric — required for milestone reply-tagging
     tgChannel: meta?.tgChannel || 'public',
+    milestonesHit: [],                         // [2, 5, 10, ...] populated by grader as runner climbs
   };
   try {
     fs.appendFileSync(path.join(STORAGE, CALLS_FILE), JSON.stringify(record) + '\n');
@@ -917,20 +1011,19 @@ function logTrendingCall(annotated, meta) {
   callsIndex.set(id, record);
   indexCallByCA(record);
   leaderboardCache = null;
-  console.log(`[trending] logged TRENDING ${record.symbol} @ ${tgFormatMc(entryMc)} (inv <${tgFormatMc(record.invalidationMc)}) [tg-public]`);
+  console.log(`[trending] logged TRENDING ${record.symbol} @ ${tgFormatMc(entryMc)} (inv <${tgFormatMc(record.invalidationMc)}) [tg-public msg ${record.tgMessageId || '?'}]`);
   return record;
 }
 
 async function scanAndPost() {
   if (!process.env.TELEGRAM_BOT_TOKEN) return;
 
-  // Scanner pulls by last_trade_timestamp DESC — that's "tokens that real
-  // people are trading RIGHT NOW", which is the actual momentum signal.
-  // sort=market_cap returns blue-chips like Fartcoin (years old, no upside);
-  // sort=created_timestamp returns the firehose of $0-MC dev launches.
+  // Fresh-launch hunter: sort by created_timestamp DESC so the firehose is
+  // tokens that just spawned on the bonding curve. The tight liq + MC band
+  // below then filters down to the ones in the sub-$15K-MC entry zone.
   let payload;
   try {
-    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'last_trade_timestamp' });
+    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'created_timestamp' });
   } catch (err) {
     console.warn('[tg-scan] fetch failed:', err && err.message);
     return;
@@ -943,7 +1036,7 @@ async function scanAndPost() {
 
   const now = Date.now();
   const candidates = [];
-  const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, mcapMax: 0, vol: 0 };
+  const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, mcap: 0 };
   let firstReject = null;
   for (const item of items) {
     if (!item || !item.baseTokenAddress) { rej.noCa++; continue; }
@@ -955,41 +1048,33 @@ async function scanAndPost() {
     const ageMs = item.pairCreatedAt ? (now - Number(item.pairCreatedAt)) : null;
     if (ageMs == null || ageMs < TG_AGE_MIN_MS || ageMs > TG_AGE_MAX_MS) {
       rej.age++;
-      if (!firstReject) firstReject = { why: 'age', sym: item.symbol, ageMs, liq: item.liquidityUsd, vol24: item.volume24h };
+      if (!firstReject) firstReject = { why: 'age', sym: item.symbol, ageMs, liq: item.liquidityUsd, mcap: item.fdv };
       continue;
     }
 
     const liq = Number(item.liquidityUsd || 0);
     const mcap = Number(item.fdv || 0);   // pump.fun mapper writes usd_market_cap into fdv
-    const hasDexData = !!(item.raw && item.raw._hasDexData);
-    if (liq < TG_LIQ_FLOOR_USD && mcap < TG_MCAP_FLOOR_USD) {
+    // Liq band — must be in $5-7K bonding-curve sweet spot. Skip dust below
+    // and skip tokens already past the migration threshold above.
+    if (liq < TG_LIQ_FLOOR_USD || liq > TG_LIQ_CEILING_USD) {
       rej.liq++;
-      if (!firstReject) firstReject = { why: 'liq', sym: item.symbol, ageMs, liq, mcap, vol24: item.volume24h };
+      if (!firstReject) firstReject = { why: 'liq', sym: item.symbol, ageMs, liq, mcap };
       continue;
     }
+    // MC ceiling — above $15K we've missed the early-entry window.
     if (mcap > TG_MCAP_CEILING_USD) {
-      rej.mcapMax = (rej.mcapMax || 0) + 1;
-      if (!firstReject) firstReject = { why: 'mcapMax', sym: item.symbol, ageMs, liq, mcap };
+      rej.mcap++;
+      if (!firstReject) firstReject = { why: 'mcap', sym: item.symbol, ageMs, liq, mcap };
       continue;
     }
 
-    // 5-min volume lives in DexScreener's pair object. Only enforce the floor
-    // when we actually have DexScreener data — pre-grad pump.fun tokens won't
-    // have m5 vol but the MC gate above already proves real activity.
-    const vol5m = Number((item.raw && item.raw.volume && item.raw.volume.m5) || 0)
-      || (Number(item.volume24h || 0) / 288);
-    if (hasDexData && vol5m < TG_VOL_5M_FLOOR_USD) {
-      rej.vol++;
-      if (!firstReject) firstReject = { why: 'vol', sym: item.symbol, ageMs, liq, mcap, vol5m };
-      continue;
-    }
-
-    // Rank by whichever signal we actually have: DexScreener m5 vol when
-    // available, else pump.fun MC (proxy for bonding-curve momentum).
-    candidates.push({ item, rank: hasDexData ? vol5m : mcap, vol5m, mcap });
+    // Rank by liq (closest-to-ceiling = most momentum within the band).
+    // We don't enforce a vol5m floor — fresh launches won't have m5 vol
+    // indexed by DexScreener for the first 10-30min.
+    candidates.push({ item, rank: liq, mcap });
   }
   if (candidates.length === 0) {
-    console.log(`[tg-scan] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.alreadyCalled} block=${rej.blocklist} age=${rej.age} liq=${rej.liq} mcapMax=${rej.mcapMax} vol=${rej.vol}${firstReject ? ` | first=${JSON.stringify(firstReject)}` : ''}`);
+    console.log(`[tg-scan] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.alreadyCalled} block=${rej.blocklist} age=${rej.age} liq=${rej.liq} mcap=${rej.mcap}${firstReject ? ` | first=${JSON.stringify(firstReject)}` : ''}`);
   }
   candidates.sort((a, b) => b.rank - a.rank);
   const top = candidates.slice(0, TG_MAX_AI_EVALS_PER_SCAN);
@@ -5458,9 +5543,9 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       ageMinSec: TG_AGE_MIN_MS / 1000,
       ageMaxSec: TG_AGE_MAX_MS / 1000,
       liqFloorUsd: TG_LIQ_FLOOR_USD,
-      mcapFloorUsd: TG_MCAP_FLOOR_USD,
+      liqCeilingUsd: TG_LIQ_CEILING_USD,
       mcapCeilingUsd: TG_MCAP_CEILING_USD,
-      vol5mFloorUsd: TG_VOL_5M_FLOOR_USD,
+      milestones: TG_MILESTONES,
       maxAiEvalsPerScan: TG_MAX_AI_EVALS_PER_SCAN,
       maxPublicPostsPerScan: TG_MAX_PUBLIC_POSTS_PER_SCAN,
       privateVerdicts: [...TG_PRIVATE_VERDICTS],
@@ -5475,15 +5560,15 @@ app.get('/api/debug/tg-scan', async (req, res) => {
     },
   };
   try {
-    const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'last_trade_timestamp' });
+    const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'created_timestamp' });
     const items = Array.isArray(payload && payload.items) ? payload.items : [];
-    result.fetch = { ok: true, itemCount: items.length, sort: 'last_trade_timestamp' };
+    result.fetch = { ok: true, itemCount: items.length, sort: 'created_timestamp' };
     if (items.length === 0) return res.json(result);
 
     const now = Date.now();
     const candidates = [];
-    const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, mcapMax: 0, vol: 0 };
-    const samples = { age: null, liq: null, mcapMax: null, vol: null };
+    const rej = { noCa: 0, seen: 0, alreadyCalled: 0, blocklist: 0, age: 0, liq: 0, mcap: 0 };
+    const samples = { age: null, liq: null, mcap: null };
     for (const item of items) {
       if (!item || !item.baseTokenAddress) { rej.noCa++; continue; }
       const ca = item.baseTokenAddress;
@@ -5494,34 +5579,28 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       const liq = Number(item.liquidityUsd || 0);
       const mcap = Number(item.fdv || 0);
       const hasDexData = !!(item.raw && item.raw._hasDexData);
-      const vol5m = Number((item.raw && item.raw.volume && item.raw.volume.m5) || 0) || (Number(item.volume24h || 0) / 288);
       if (ageMs == null || ageMs < TG_AGE_MIN_MS || ageMs > TG_AGE_MAX_MS) {
         rej.age++;
-        if (!samples.age) samples.age = { sym: item.symbol, ageSec: ageMs == null ? null : Math.round(ageMs / 1000), liq, mcap, vol5m };
+        if (!samples.age) samples.age = { sym: item.symbol, ageSec: ageMs == null ? null : Math.round(ageMs / 1000), liq, mcap };
         continue;
       }
-      if (liq < TG_LIQ_FLOOR_USD && mcap < TG_MCAP_FLOOR_USD) {
+      if (liq < TG_LIQ_FLOOR_USD || liq > TG_LIQ_CEILING_USD) {
         rej.liq++;
-        if (!samples.liq) samples.liq = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap, vol5m, hasDexData };
+        if (!samples.liq) samples.liq = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap, hasDexData };
         continue;
       }
       if (mcap > TG_MCAP_CEILING_USD) {
-        rej.mcapMax++;
-        if (!samples.mcapMax) samples.mcapMax = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap };
+        rej.mcap++;
+        if (!samples.mcap) samples.mcap = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap };
         continue;
       }
-      if (hasDexData && vol5m < TG_VOL_5M_FLOOR_USD) {
-        rej.vol++;
-        if (!samples.vol) samples.vol = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap, vol5m };
-        continue;
-      }
-      candidates.push({ sym: item.symbol, ca, ageSec: Math.round(ageMs / 1000), liq: Math.round(liq), mcap: Math.round(mcap), vol5m: Math.round(vol5m), hasDexData });
+      candidates.push({ sym: item.symbol, ca, ageSec: Math.round(ageMs / 1000), liq: Math.round(liq), mcap: Math.round(mcap), hasDexData });
     }
     result.filter = { rejects: rej, samples, candidateCount: candidates.length, candidates: candidates.slice(0, 10) };
 
     // Optional: run AI on top N candidates so we can see the verdict path too.
     if (candidates.length > 0 && req.query.ai === '1') {
-      candidates.sort((a, b) => (b.vol5m || b.mcap) - (a.vol5m || a.mcap));
+      candidates.sort((a, b) => b.liq - a.liq);
       const topN = candidates.slice(0, 3);
       result.ai = [];
       for (const cand of topN) {
