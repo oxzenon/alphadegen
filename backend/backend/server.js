@@ -716,9 +716,14 @@ async function pollGmgnAndMatch() {
 //     these trending picks actually move (proves the surfacing has signal).
 //
 //   PRIVATE channel = CONVICTION TRACK (AI-gated, premium product)
-//     Top N candidates by 5m vol / MC are run through generateAiSummary.
-//     Only RUNNER CANDIDATE / BULLISH / VERY BULLISH verdicts post. This is
-//     the paid surface — every call is a thesis with entry/target/invalidation.
+//     Top N candidates by liq are run through generateAiSummary. Four gates
+//     stack to target ~55-65% win rate (the achievable ceiling without an
+//     adversarial verification pass):
+//       1. Verdict ∈ {VERY BULLISH, RUNNER CANDIDATE}  — drops BULLISH (too soft)
+//       2. AI confidence score ≥ 70                     — top-quartile only
+//       3. Token has DEX-side data (post-grad or active) — pre-grad is unverifiable
+//       4. parseStatus === 'ok'                          — AI emitted a parseable thesis
+//     This is the paid surface — every call carries entry/target/invalidation.
 //     Daily cap so we don't burn the channel with mid-quality plays.
 //
 // Two separate logCall sources (tg-public / tg-private). The leaderboard
@@ -744,8 +749,16 @@ const TG_MILESTONES_FILE = 'call-milestones.jsonl';
 const TG_MAX_AI_EVALS_PER_SCAN = 5;
 const TG_MAX_PUBLIC_POSTS_PER_SCAN = 3;      // cap trending firehose: 3 × 12 cycles/hr = 36/hr ≪ TG limit
 const TG_PUBLIC_DAILY_CAP = 60;              // soft cap — well above the "50 calls/day" funnel target
-const TG_PRIVATE_VERDICTS = new Set(['BULLISH', 'VERY BULLISH', 'RUNNER CANDIDATE']);
-const TG_PRIVATE_MIN_SCORE = 0;              // verdict gate is the quality bar, not raw score
+// Tightened conviction gates targeting ~55-65% win rate (balanced volume).
+// BULLISH dropped — too soft a tier; many BULLISH calls finish flat-to-loss.
+// Score floor raised from 0 → 70: AI's own confidence has to be in the top
+// quartile, not just "lean positive". Pre-grad tokens (no DEX data) are
+// blocked at the post site even when the AI gives a high verdict, because
+// they're un-graded and their on-chain reality often diverges from the
+// bonding-curve metadata the AI is reasoning over.
+const TG_PRIVATE_VERDICTS = new Set(['VERY BULLISH', 'RUNNER CANDIDATE']);
+const TG_PRIVATE_MIN_SCORE = 70;
+const TG_PRIVATE_REQUIRE_POST_GRAD = true;
 const TG_PRIVATE_DAILY_CAP = 8;
 const TG_POSTS_FILE = 'telegram-posts.jsonl';
 const TG_SCAN_SEEN_MAX = 2000;            // session cap so the Set doesn't grow unbounded
@@ -1178,10 +1191,30 @@ async function scanAndPost() {
       console.log(`[tg-scan] ${item.symbol}: verdict ${parsed.verdict} not conviction-grade, skip private`);
       continue;
     }
-    if (Number.isFinite(TG_PRIVATE_MIN_SCORE) && TG_PRIVATE_MIN_SCORE > 0
-        && Number.isFinite(parsed.score) && parsed.score < TG_PRIVATE_MIN_SCORE) {
-      console.log(`[tg-scan] ${item.symbol}: score ${parsed.score} < ${TG_PRIVATE_MIN_SCORE}, skip private`);
-      continue;
+    // Score gate — when MIN_SCORE>0, require AI to ALSO emit a numeric score
+    // that clears the bar. Calls with no score field are dropped, not waved
+    // through (no-score = AI didn't commit to confidence = not conviction).
+    if (TG_PRIVATE_MIN_SCORE > 0) {
+      if (!Number.isFinite(parsed.score)) {
+        console.log(`[tg-scan] ${item.symbol}: no numeric score, skip private (min=${TG_PRIVATE_MIN_SCORE})`);
+        continue;
+      }
+      if (parsed.score < TG_PRIVATE_MIN_SCORE) {
+        console.log(`[tg-scan] ${item.symbol}: score ${parsed.score} < ${TG_PRIVATE_MIN_SCORE}, skip private`);
+        continue;
+      }
+    }
+    // Post-grad gate — pre-grad bonding-curve tokens have no real DEX liquidity
+    // and their on-chain state diverges from pump.fun metadata. Block them
+    // here so the private channel only ships calls on tokens with verified
+    // DEX-side data (graduated or actively trading on Raydium/Meteora).
+    if (TG_PRIVATE_REQUIRE_POST_GRAD) {
+      const hasDexData = !!(item.hasDexData || (item.raw && item.raw._hasDexData));
+      const isGrad = !!item.isGraduated;
+      if (!hasDexData && !isGrad) {
+        console.log(`[tg-scan] ${item.symbol}: pre-grad / no DEX data, skip private`);
+        continue;
+      }
     }
     const ok = await tgPostToChannel({
       item, summary, parsed,
@@ -5550,6 +5583,7 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       maxPublicPostsPerScan: TG_MAX_PUBLIC_POSTS_PER_SCAN,
       privateVerdicts: [...TG_PRIVATE_VERDICTS],
       privateMinScore: TG_PRIVATE_MIN_SCORE,
+      privateRequirePostGrad: TG_PRIVATE_REQUIRE_POST_GRAD,
       privateDailyCap: TG_PRIVATE_DAILY_CAP,
       publicDailyCap: TG_PUBLIC_DAILY_CAP,
       privateDayState: { ...tgPrivateDay, remaining: tgPrivateDailyRemaining() },
@@ -5610,13 +5644,20 @@ app.get('/api/debug/tg-scan', async (req, res) => {
           const r = await generateAiSummary([top], `Diag: ${top.symbol} ${top.baseTokenAddress}`);
           const parsed = parseTldr(r && r.summary || '');
           // Public path no longer uses AI — trending tokens post unconditionally.
-          // Private path: verdict must be in TG_PRIVATE_VERDICTS and parse cleanly.
+          // Private path: must pass verdict + score + (when required) post-grad gates.
+          const hasDexData = !!(top.hasDexData || (top.raw && top.raw._hasDexData));
+          const isGrad = !!top.isGraduated;
+          const scorePass = !(TG_PRIVATE_MIN_SCORE > 0)
+            || (Number.isFinite(parsed.score) && parsed.score >= TG_PRIVATE_MIN_SCORE);
+          const postGradPass = !TG_PRIVATE_REQUIRE_POST_GRAD || hasDexData || isGrad;
           const wouldPostPrivate = parsed.parseStatus === 'ok'
             && TG_PRIVATE_VERDICTS.has(parsed.verdict)
-            && (!(TG_PRIVATE_MIN_SCORE > 0) || !Number.isFinite(parsed.score) || parsed.score >= TG_PRIVATE_MIN_SCORE);
+            && scorePass
+            && postGradPass;
           result.ai.push({
             sym: cand.sym, ca: cand.ca,
             verdict: parsed.verdict, score: parsed.score, parseStatus: parsed.parseStatus,
+            hasDexData, isGrad, scorePass, postGradPass,
             wouldPostPrivate,
             summaryPreview: (r && r.summary || '').slice(0, 200),
           });
