@@ -113,3 +113,22 @@ CREATE TABLE IF NOT EXISTS ingest_counts (
 -- Safe to re-run.
 ALTER TABLE users ADD COLUMN IF NOT EXISTS google_user_id TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS name TEXT;
+
+-- Phase 3: AI call track-record (leaderboard source of truth).
+-- The deploy host's storage/ folder is ephemeral and wiped on every redeploy,
+-- so the JSONL log alone loses the leaderboard each time. This table is the
+-- durable mirror: every call + its grade updates upsert here, and the server
+-- hydrates callsIndex from here on boot. `data` holds the full record as JSONB
+-- so new fields ride along without migrations; the columns are just for
+-- indexing / windowed loads.
+CREATE TABLE IF NOT EXISTS calls (
+  id          TEXT PRIMARY KEY,
+  ca          TEXT,
+  ts          BIGINT,
+  source      TEXT,
+  outcome     TEXT,
+  data        JSONB NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS calls_ts_idx ON calls (ts);
+CREATE INDEX IF NOT EXISTS calls_ca_idx ON calls (ca);

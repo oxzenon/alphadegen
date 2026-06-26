@@ -343,6 +343,7 @@ function logCall(annotated, summary, meta = {}) {
     }
     callsIndex.set(id, record);
     indexCallByCA(record);
+    persistCall(record);   // durable mirror — survives redeploys
     leaderboardCache = null;
     const sourceTag = record.source ? ` [${record.source}]` : '';
     console.log(`[track-record] logged ${record.verdict} call for ${record.symbol} @ $${record.entryMc} (inv <$${record.invalidationMc})${sourceTag}`);
@@ -411,6 +412,78 @@ function loadCallsFromDisk() {
   } catch (err) {
     console.warn('[track-record] loadCallsFromDisk failed:', err && err.message);
   }
+}
+
+// ── Durable call persistence (Postgres) ─────────────────────────────────────
+// The deploy host's storage/ is ephemeral — wiped on every redeploy — so the
+// JSONL log loses the leaderboard each time. Postgres survives redeploys, so
+// it's the real source of truth. JSONL is kept as a local-dev mirror.
+let callsDbReady = false;
+
+async function ensureCallsSchema() {
+  if (!process.env.DATABASE_URL) {
+    console.log('[track-record] no DATABASE_URL — calls persist to JSONL only (NOT redeploy-safe)');
+    return false;
+  }
+  await pool.query(`CREATE TABLE IF NOT EXISTS calls (
+    id          TEXT PRIMARY KEY,
+    ca          TEXT,
+    ts          BIGINT,
+    source      TEXT,
+    outcome     TEXT,
+    data        JSONB NOT NULL,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS calls_ts_idx ON calls (ts)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS calls_ca_idx ON calls (ca)`);
+  callsDbReady = true;
+  return true;
+}
+
+// Fire-and-forget upsert. Called on every create + every grade mutation. We
+// never block the scanner / grader on DB latency; errors are logged, not thrown.
+function persistCall(record) {
+  if (!callsDbReady || !record || !record.id) return;
+  pool.query(
+    `INSERT INTO calls (id, ca, ts, source, outcome, data, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, NOW())
+     ON CONFLICT (id) DO UPDATE SET
+       ca = EXCLUDED.ca, ts = EXCLUDED.ts, source = EXCLUDED.source,
+       outcome = EXCLUDED.outcome, data = EXCLUDED.data, updated_at = NOW()`,
+    [
+      record.id,
+      record.ca || null,
+      record.ts || null,
+      record.source || null,
+      record.outcome || null,
+      JSON.stringify(record),
+    ]
+  ).catch(err => console.warn('[track-record] persistCall failed:', err && err.message));
+}
+
+// Hydrate callsIndex from Postgres on boot. Loads the leaderboard window (30d)
+// which is a superset of the grader's 7d OPEN window. Returns count loaded.
+async function loadCallsFromDb() {
+  if (!callsDbReady) return 0;
+  const cutoff = Date.now() - LEADERBOARD_WINDOW_MS;
+  const { rows } = await pool.query(`SELECT data FROM calls WHERE ts >= $1`, [cutoff]);
+  let n = 0;
+  for (const row of rows) {
+    const rec = row.data;  // pg parses JSONB into a JS object
+    if (rec && rec.id) {
+      const hydrated = {
+        ...rec,
+        peakMc: rec.peakMc || rec.entryMc,
+        outcome: rec.outcome || 'OPEN',
+        lastChecked: rec.lastChecked || rec.ts,
+        milestonesHit: Array.isArray(rec.milestonesHit) ? rec.milestonesHit : [],
+      };
+      callsIndex.set(rec.id, hydrated);
+      indexCallByCA(hydrated);
+      n++;
+    }
+  }
+  return n;
 }
 
 function writeOutcomeEvent(ev) {
@@ -487,6 +560,7 @@ async function gradeOpenCalls() {
       if (now - rec.ts > CALL_EXPIRY_MS) {
         rec.outcome = 'EXPIRED';
         writeOutcomeEvent({ id: rec.id, ts: now, outcome: 'EXPIRED', peakMc: rec.peakMc });
+        persistCall(rec);
         leaderboardCache = null;
         continue;
       }
@@ -559,6 +633,10 @@ async function gradeOpenCalls() {
               leaderboardCache = null;
             }
           }
+
+          // Persist the updated record (peak / milestones / outcome / lastChecked)
+          // so the grade survives a redeploy. One upsert per matched token per sweep.
+          persistCall(rec);
         }
       } catch (err) {
         console.warn('[grader] batch fetch failed:', err && err.message);
@@ -1033,6 +1111,7 @@ function logTrendingCall(annotated, meta) {
   }
   callsIndex.set(id, record);
   indexCallByCA(record);
+  persistCall(record);   // durable mirror — survives redeploys
   leaderboardCache = null;
   console.log(`[trending] logged TRENDING ${record.symbol} @ ${tgFormatMc(entryMc)} (inv <${tgFormatMc(record.invalidationMc)}) [tg-public msg ${record.tgMessageId || '?'}]`);
   return record;
@@ -5835,10 +5914,57 @@ app.get('/api/leaderboard', (req, res) => {
   }
 });
 
+// Persistence health probe — confirms the durable calls store is wired and
+// compares in-memory vs Postgres row counts. Use after a redeploy to verify
+// the leaderboard survived.
+app.get('/api/debug/calls', async (req, res) => {
+  const out = {
+    dbReady: callsDbReady,
+    inMemory: callsIndex.size,
+    byCa: callsByCA.size,
+  };
+  if (callsDbReady) {
+    try {
+      const { rows } = await pool.query(`
+        SELECT COUNT(*)::int AS total,
+               COUNT(*) FILTER (WHERE outcome = 'WIN')::int AS wins,
+               COUNT(*) FILTER (WHERE outcome = 'LOSS')::int AS losses,
+               COUNT(*) FILTER (WHERE outcome = 'OPEN' OR outcome IS NULL)::int AS open
+        FROM calls`);
+      out.db = rows[0];
+    } catch (e) { out.db = { error: e && e.message }; }
+  }
+  res.json(out);
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Boot-time: hydrate callsIndex from disk, then start the grader sweep.
-try { loadCallsFromDisk(); } catch (err) { console.warn('loadCallsFromDisk failed:', err && err.message); }
+// Boot-time: hydrate callsIndex from Postgres (durable, survives redeploys),
+// falling back to the local JSONL only when the DB is empty or unavailable.
+// On first boot against a fresh DB we backfill whatever was on disk so the
+// transition is lossless.
+(async () => {
+  try { await ensureCallsSchema(); }
+  catch (err) { console.warn('[track-record] ensureCallsSchema failed:', err && err.message); }
+
+  let loaded = 0;
+  try { loaded = await loadCallsFromDb(); }
+  catch (err) { console.warn('[track-record] loadCallsFromDb failed:', err && err.message); }
+
+  if (loaded > 0) {
+    console.log(`[track-record] loaded ${loaded} calls from Postgres`);
+  } else {
+    // Empty DB (fresh table) or no DB configured — hydrate from local JSONL.
+    try { loadCallsFromDisk(); } catch (err) { console.warn('loadCallsFromDisk failed:', err && err.message); }
+    // One-time backfill so the next redeploy survives. No-op without a DB.
+    if (callsDbReady && callsIndex.size > 0) {
+      let n = 0;
+      for (const rec of callsIndex.values()) { persistCall(rec); n++; }
+      console.log(`[track-record] backfilled ${n} calls from disk → Postgres`);
+    }
+  }
+})();
+
 setInterval(() => {
   gradeOpenCalls().catch(err => console.warn('[grader] sweep error:', err && err.message));
 }, GRADER_INTERVAL_MS).unref();
