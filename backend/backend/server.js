@@ -295,6 +295,13 @@ function logCall(annotated, summary, meta = {}) {
     const fallbackEntry = Number(annotated.fdv) > 0 ? Math.round(Number(annotated.fdv)) : null;
     const entryMc = parsed.entryMc || fallbackEntry;
     if (!entryMc) return null;
+    // mcAtPost = the REAL, observable market cap at the moment we made the call.
+    // The AI's `entryMc` is an aspirational conditional trigger ("enter on retest
+    // of $5.5k MC") that may never fill — grading off it lets a never-entered
+    // trade count as a win/loss. mcAtPost is what a subscriber could actually have
+    // bought at when the call dropped, so outcomes are graded against it (see
+    // gradeOpenCalls). Falls back to entryMc only when fdv is missing.
+    const mcAtPost = Number(annotated.fdv) > 0 ? Math.round(Number(annotated.fdv)) : entryMc;
 
     // Phase 3: the Telegram scanner cross-posts the SAME call to private then
     // public 60s later. Both writes share the same CA — skipping the dedupe
@@ -320,12 +327,13 @@ function logCall(annotated, summary, meta = {}) {
       verdict: parsed.verdict,
       score: parsed.score != null ? parsed.score : (Number.isFinite(annotated.score) ? annotated.score : null),
       entryMc,
+      mcAtPost,
       targetMc: parsed.targetMc || null,
-      invalidationMc: parsed.invalidationMc || Math.round(entryMc * 0.5),
+      invalidationMc: parsed.invalidationMc || Math.round(mcAtPost * 0.5),
       gate: parsed.gate,
       runnerFactors: parsed.runnerFactors,
       parseStatus: parsed.parseStatus,
-      peakMc: entryMc,
+      peakMc: mcAtPost,
       outcome: 'OPEN',
       lastChecked: Date.now(),
     };
@@ -436,8 +444,43 @@ async function ensureCallsSchema() {
   )`);
   await pool.query(`CREATE INDEX IF NOT EXISTS calls_ts_idx ON calls (ts)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS calls_ca_idx ON calls (ca)`);
+  // Generic durable key-value store. Used by the weekly report to remember which
+  // week it last sent (so a redeploy can't trigger a duplicate recap), and reusable
+  // for any future single-value marker that must survive redeploys.
+  await pool.query(`CREATE TABLE IF NOT EXISTS app_state (
+    key         TEXT PRIMARY KEY,
+    value       TEXT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
   callsDbReady = true;
   return true;
+}
+
+// In-memory fallback when there is no DATABASE_URL — markers won't survive a
+// redeploy in that mode, which is the same (documented) tradeoff as JSONL calls.
+const appStateMem = new Map();
+async function getAppState(key) {
+  if (!callsDbReady) return appStateMem.has(key) ? appStateMem.get(key) : null;
+  try {
+    const { rows } = await pool.query('SELECT value FROM app_state WHERE key = $1', [key]);
+    return rows.length ? rows[0].value : null;
+  } catch (err) {
+    console.warn('[app-state] read failed:', err && err.message);
+    return appStateMem.has(key) ? appStateMem.get(key) : null;
+  }
+}
+async function setAppState(key, value) {
+  appStateMem.set(key, value);
+  if (!callsDbReady) return;
+  try {
+    await pool.query(
+      `INSERT INTO app_state (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [key, value]
+    );
+  } catch (err) {
+    console.warn('[app-state] write failed:', err && err.message);
+  }
 }
 
 // Fire-and-forget upsert. Called on every create + every grade mutation. We
@@ -504,13 +547,26 @@ function writeMilestoneEvent(ev) {
   } catch (_) {}
 }
 
-// Post a "5x $SYMBOL" follow-up to the public channel that REPLIES to the
-// original trending call. Only fires for tg-public records with a stored
-// numeric tgMessageId (records logged before this feature shipped have null).
+// Format a signed PnL percentage from a multiple: 2.0x → "+100%", 11.3x → "+1,030%".
+function tgFormatPnlPct(multiple) {
+  if (!Number.isFinite(multiple) || multiple <= 0) return '—';
+  const pct = (multiple - 1) * 100;
+  const sign = pct >= 0 ? '+' : '';
+  return `${sign}${Math.round(pct).toLocaleString('en-US')}%`;
+}
+
+// Post a PnL follow-up to the public channel that REPLIES to (tags) the original
+// fresh-pair call. Only fires for tg-public records with a stored numeric
+// tgMessageId (records logged before reply-tagging shipped have null), and only
+// from 2x up — the grader gates the call site at TG_MILESTONES[0] === 2, so a
+// PnL reply is never dropped on a flat or losing position. The PnL is measured
+// against mcAtPost (the real MC when the token was shilled), not an aspirational
+// entry, so the number a subscriber sees matches what they could have made.
 async function tgPostMilestone({ rec, multiple, currentMc }) {
   const channelId = process.env.TELEGRAM_PUBLIC_CHANNEL_ID;
   if (!channelId) return false;
-  if (!rec || !rec.tgMessageId || !rec.entryMc) return false;
+  const calledMc = rec && (rec.mcAtPost || rec.entryMc);
+  if (!rec || !rec.tgMessageId || !calledMc) return false;
 
   // Tier the emoji so a 100x feels different from a 2x.
   const emoji = multiple >= 100 ? '💎'
@@ -518,10 +574,13 @@ async function tgPostMilestone({ rec, multiple, currentMc }) {
               : multiple >= 10  ? '🚀'
               : '✅';
   const sym = tgEscapeHtml(rec.symbol || '?');
+  const livePnl = tgFormatPnlPct(currentMc / calledMc);
+  const peakMc  = rec.peakMc && rec.peakMc > currentMc ? rec.peakMc : null;
   const text = [
-    `${emoji} <b>${multiple}x $${sym}</b>`,
-    `Entry MC: ${tgFormatMc(rec.entryMc)} → Now: ${tgFormatMc(currentMc)}`,
-    rec.peakMc && rec.peakMc > currentMc ? `Peak: ${tgFormatMc(rec.peakMc)}` : null,
+    `${emoji} <b>$${sym} — ${multiple}x CALL</b>`,
+    `📈 PnL: <b>${livePnl}</b> (${multiple}x from our call)`,
+    `Called at ${tgFormatMc(calledMc)} MC → Now ${tgFormatMc(currentMc)} MC`,
+    peakMc ? `Peak ${tgFormatMc(peakMc)} MC (${tgFormatPnlPct(peakMc / calledMc)})` : null,
     rec.ca ? `CA: <code>${tgEscapeHtml(rec.ca)}</code>` : null,
   ].filter(Boolean).join('\n');
 
@@ -532,13 +591,13 @@ async function tgPostMilestone({ rec, multiple, currentMc }) {
       disablePreview: true,
       replyToMessageId: rec.tgMessageId,
     });
-    console.log(`[milestone] ${multiple}x $${rec.symbol} posted (replied to msg ${rec.tgMessageId})`);
+    console.log(`[pnl] ${multiple}x $${rec.symbol} ${livePnl} posted (replied to msg ${rec.tgMessageId})`);
     return true;
   } catch (err) {
     if (err && err.name === 'TelegramRateLimitError') {
-      console.warn(`[milestone] ${multiple}x $${rec.symbol} 429 — retry after ${err.retryAfter}s`);
+      console.warn(`[pnl] ${multiple}x $${rec.symbol} 429 — retry after ${err.retryAfter}s`);
     } else {
-      console.warn(`[milestone] failed to post ${multiple}x for $${rec.symbol}:`, err && err.message);
+      console.warn(`[pnl] failed to post ${multiple}x for $${rec.symbol}:`, err && err.message);
     }
     return false;
   }
@@ -598,19 +657,27 @@ async function gradeOpenCalls() {
           if (mc > (rec.peakMc || 0)) rec.peakMc = mc;
           rec.lastChecked = Date.now();
 
-          // Milestone follow-ups for trending posts: every time the current MC
-          // crosses a new 2x/5x/10x... threshold, post a reply tagging the
-          // original call. Fires once per milestone via the milestonesHit array.
-          if (rec.source === 'tg-public' && rec.tgMessageId && rec.entryMc) {
-            const multiple = mc / rec.entryMc;
+          // Base every multiple/PnL figure on the REAL market cap at call time
+          // (mcAtPost), falling back to entryMc for records logged before that
+          // field existed. This is the same base the WIN/LOSS grader uses, so the
+          // public PnL reply and the leaderboard outcome can never disagree.
+          const gradeBase = rec.mcAtPost || rec.entryMc;
+
+          // PnL follow-ups for fresh tg-public pairs: every time the current MC
+          // crosses a new 2x/5x/10x... threshold, post a PnL reply tagging the
+          // original call. Gated at 2x+ by design (TG_MILESTONES starts at 2) —
+          // we never reply with a sub-2x or losing PnL on the public funnel.
+          // Fires once per threshold via the milestonesHit array.
+          if (rec.source === 'tg-public' && rec.tgMessageId && gradeBase) {
+            const multiple = mc / gradeBase;
             rec.milestonesHit = Array.isArray(rec.milestonesHit) ? rec.milestonesHit : [];
             for (const m of TG_MILESTONES) {
               if (multiple >= m && !rec.milestonesHit.includes(m)) {
                 rec.milestonesHit.push(m);
                 writeMilestoneEvent({ id: rec.id, ts: Date.now(), milestone: m, currentMc: mc, peakMc: rec.peakMc });
-                // Fire-and-forget — milestone post failure shouldn't block grading.
+                // Fire-and-forget — PnL post failure shouldn't block grading.
                 tgPostMilestone({ rec, multiple: m, currentMc: mc }).catch(err =>
-                  console.warn(`[milestone] dispatch error for ${rec.symbol}:`, err && err.message)
+                  console.warn(`[pnl] dispatch error for ${rec.symbol}:`, err && err.message)
                 );
               }
             }
@@ -621,7 +688,10 @@ async function gradeOpenCalls() {
           // re-fire writeOutcomeEvent. LOSS / invalidation halts tracking next sweep.
           if (!rec.outcome || rec.outcome === 'OPEN') {
             const winMultiple = rec.verdict === 'RUNNER CANDIDATE' ? 3 : 2;
-            if (mc >= rec.entryMc * winMultiple) {
+            // Grade off mcAtPost (real MC when the call dropped), NOT the AI's
+            // aspirational entry trigger — a never-filled limit entry must not be
+            // scorable as a win or a loss. gradeBase is defined above.
+            if (mc >= gradeBase * winMultiple) {
               rec.outcome = 'WIN';
               writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'WIN', peakMc: rec.peakMc, currentMc: mc });
               graded++;
@@ -817,11 +887,17 @@ const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
 // This is the entry zone where a 10-100x is still mathematically reachable.
 const TG_AGE_MIN_MS = 60 * 1000;             // 60s — give the bonding curve a beat to settle
 const TG_AGE_MAX_MS = 30 * 60 * 1000;        // 30min — "just launched" hard cap
-const TG_LIQ_FLOOR_USD = 5000;               // pre-grad bonding curve sweet spot
+const TG_LIQ_FLOOR_USD = 5000;               // pre-grad bonding curve sweet spot (only enforced when liq is reported)
 const TG_LIQ_CEILING_USD = 7000;             // above this, the migration is imminent / done
+const TG_MCAP_FLOOR_USD = 4000;              // sub-$4K MC = dust / no traction yet — skip
 const TG_MCAP_CEILING_USD = 15_000;          // sub-$15K MC = early entry; above = too late for a 10x
-// MC floor + vol5m floor intentionally removed — fresh launches start at $0
-// and won't have m5 vol indexed by DexScreener for the first 10-30min anyway.
+// NOTE: fresh pump.fun bonding-curve tokens report liquidity = $0 because
+// DexScreener hasn't indexed the pair pre-graduation. The OLD filter required
+// liq in [$5K,$7K], which those tokens can NEVER satisfy → the public feed went
+// permanently dry. The filter now gates pre-grad/liq-unknown tokens on MARKET
+// CAP ([$4K,$15K]) — the bonding-curve depth proxy the AI/rug engine already
+// trusts — and only enforces the liquidity sweet-spot band when liq is actually
+// reported (> 0).
 // Milestone notifications: each multiple fires ONCE per token, replying to
 // the original call message so subscribers see the win chain.
 const TG_MILESTONES = [2, 5, 10, 25, 50, 100];
@@ -857,6 +933,18 @@ const tgScanSeen = new Set();             // CAs we've already TRENDING-posted (
 const tgScanSeenOrder = [];
 const tgAiSeen = new Set();               // CAs we've already AI-evaluated for private
 const tgAiSeenOrder = [];
+
+// ── Scanner liveness telemetry ──────────────────────────────────────────────
+// Lets /api/debug/tg-scan answer "is the 24/7 scanner actually alive, and when
+// did it last post?" without log access. Updated by scanAndPost on every sweep.
+const tgLiveness = {
+  startedAt: Date.now(),
+  lastScanAt: 0,          // last time a scan sweep completed (success or empty)
+  lastScanResult: null,   // { items, candidates, publicPosts, privatePosts } of last sweep
+  lastScanError: null,    // { at, message } of last sweep that threw before completing
+  lastPublicPostAt: 0,    // last time a trending post actually went out
+  totalSweeps: 0,
+};
 
 function tgMarkScanSeen(ca) {
   if (!ca || tgScanSeen.has(ca)) return;
@@ -996,7 +1084,7 @@ function tgFormatTrendingMessage({ item }) {
     socialLine ? `Socials: ${socialLine}` : null,
     caBlock,
     linksLine || null,
-    `<i>Early-entry surface — not a buy call. Milestone replies (2x/5x/10x…) auto-post here when this runs. Premium channel runs AI conviction.</i>`,
+    `<i>Early-entry surface — not a buy call. PnL replies (2x/5x/10x…) auto-tag this post when it runs. Premium channel runs AI conviction.</i>`,
   ].filter(Boolean).join('\n\n');
 }
 
@@ -1091,6 +1179,10 @@ function logTrendingCall(annotated, meta) {
     verdict: 'TRENDING',  // distinct verdict so leaderboard rows can label it
     score: null,
     entryMc,
+    // Public trending posts have no conditional entry trigger — the call IS made
+    // at the live MC, so mcAtPost === entryMc. Stored explicitly so the grader
+    // and the PnL reply share one base with the private path.
+    mcAtPost: entryMc,
     targetMc: entryMc * 2,
     invalidationMc: Math.round(entryMc * 0.5),
     parseStatus: 'ok',  // satisfies leaderboard filter
@@ -1123,16 +1215,21 @@ async function scanAndPost() {
   // Fresh-launch hunter: sort by created_timestamp DESC so the firehose is
   // tokens that just spawned on the bonding curve. The tight liq + MC band
   // below then filters down to the ones in the sub-$15K-MC entry zone.
+  tgLiveness.totalSweeps++;
   let payload;
   try {
     payload = await _runFetchAndIngest('pump', '', { pumpSort: 'created_timestamp' });
   } catch (err) {
     console.warn('[tg-scan] fetch failed:', err && err.message);
+    tgLiveness.lastScanAt = Date.now();
+    tgLiveness.lastScanError = { at: Date.now(), message: `pump fetch failed: ${err && err.message}` };
     return;
   }
   const items = Array.isArray(payload && payload.items) ? payload.items : [];
   if (items.length === 0) {
     console.log('[tg-scan] no items returned by pump fetch');
+    tgLiveness.lastScanAt = Date.now();
+    tgLiveness.lastScanResult = { items: 0, candidates: 0, publicPosts: 0, privatePosts: 0 };
     return;
   }
 
@@ -1156,24 +1253,27 @@ async function scanAndPost() {
 
     const liq = Number(item.liquidityUsd || 0);
     const mcap = Number(item.fdv || 0);   // pump.fun mapper writes usd_market_cap into fdv
-    // Liq band — must be in $5-7K bonding-curve sweet spot. Skip dust below
-    // and skip tokens already past the migration threshold above.
-    if (liq < TG_LIQ_FLOOR_USD || liq > TG_LIQ_CEILING_USD) {
+    // Liq sweet-spot band ONLY when liquidity is actually reported (> 0). Fresh
+    // pre-grad tokens report liq=0 (not yet DEX-indexed) — those skip this and
+    // get gated on MC below. This is the fix for the permanently-dry feed.
+    if (liq > 0 && (liq < TG_LIQ_FLOOR_USD || liq > TG_LIQ_CEILING_USD)) {
       rej.liq++;
       if (!firstReject) firstReject = { why: 'liq', sym: item.symbol, ageMs, liq, mcap };
       continue;
     }
-    // MC ceiling — above $15K we've missed the early-entry window.
-    if (mcap > TG_MCAP_CEILING_USD) {
+    // MC band — the primary gate for fresh launches. Skip dust (<$4K, no traction)
+    // and tokens past the early-entry window (>$15K).
+    if (mcap < TG_MCAP_FLOOR_USD || mcap > TG_MCAP_CEILING_USD) {
       rej.mcap++;
       if (!firstReject) firstReject = { why: 'mcap', sym: item.symbol, ageMs, liq, mcap };
       continue;
     }
 
-    // Rank by liq (closest-to-ceiling = most momentum within the band).
+    // Rank by market cap (bonding-curve depth proxy) — liq is 0 for pre-grad
+    // tokens so it can't rank them. Higher MC within the band = more traction.
     // We don't enforce a vol5m floor — fresh launches won't have m5 vol
     // indexed by DexScreener for the first 10-30min.
-    candidates.push({ item, rank: liq, mcap });
+    candidates.push({ item, rank: mcap, mcap });
   }
   if (candidates.length === 0) {
     console.log(`[tg-scan] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.alreadyCalled} block=${rej.blocklist} age=${rej.age} liq=${rej.liq} mcap=${rej.mcap}${firstReject ? ` | first=${JSON.stringify(firstReject)}` : ''}`);
@@ -1247,6 +1347,7 @@ async function scanAndPost() {
       tgMarkScanSeen(item.baseTokenAddress);
       tgBumpPublicDay();
       publicPosts++;
+      tgLiveness.lastPublicPostAt = Date.now();
     }
   }
 
@@ -1331,6 +1432,9 @@ async function scanAndPost() {
   }
 
   console.log(`[tg-scan] ${items.length} items → ${candidates.length} candidates → ${publicPosts} trending public, ${evaluated} AI-eval, ${privatePosts} conviction private`);
+  tgLiveness.lastScanAt = Date.now();
+  tgLiveness.lastScanResult = { items: items.length, candidates: candidates.length, publicPosts, privatePosts };
+  tgLiveness.lastScanError = null;
 }
 
 function buildLeaderboardPayload() {
@@ -1788,15 +1892,15 @@ MANDATORY 6-SECTION BODY STRUCTURE (NON-NEGOTIABLE)
 
 Every token analysis body MUST contain these 6 labelled sections, in this exact order. Use the section headers as written. No section may be skipped — if data is missing, write the section anyway and flag the gap.
 
-  1. NARRATIVE — What is this token's REAL story? Pull directly from the LORE INTEL block when present: quote a phrase from the project's bio, name a KOL who picked it up (with their @handle and follower size), or cite what the dev is actually shipping/tweeting right now. Tie it to the meta (AI, dog, frog, political, celebrity, cat, absurdism, etc.) ONLY after grounding in the real lore. If LORE INTEL says "not available", say "No verifiable lore — narrative is ticker/symbol mythos only" and stop. Never invent backstory, partnerships, or devs that aren't in the data. 2-3 sentences when lore is present, 1 sentence when it isn't.
+  1. NARRATIVE — What is this token's REAL story? Pull directly from the LORE INTEL block when present: quote a phrase from the project's bio, name a KOL who picked it up (with their @handle and follower size), or cite what the dev is actually shipping/tweeting right now. CRITICAL — when a mention has a "post: <url>" in LORE INTEL, render that KOL/handle as a clickable markdown link to the EXACT post, e.g. "[@ansem (1.2M)](https://x.com/ansem/status/123) quote-shilled it 4m ago". This proves the call is real and is non-negotiable when a post URL exists — use the EXACT url from the data, never invent one. Tie it to the meta (AI, dog, frog, political, celebrity, cat, absurdism, etc.) ONLY after grounding in the real lore. If LORE INTEL says "not available", say "No verifiable lore — narrative is ticker/symbol mythos only" and stop. Never invent backstory, partnerships, devs, or links that aren't in the data. 2-3 sentences when lore is present, 1 sentence when it isn't.
 
   2. STRUCTURE — Liquidity health (Liq/MC %), LP locked/unlocked, contract renounced (yes/no/unknown), dev wallet %, insider wallet count, top holder share, Jupiter tier (STRICT / COMMUNITY / UNLISTED). State each as a fact. 2-3 sentences.
 
   3. MOMENTUM — BSR with interpretation, vol/liq churn ratio, AND price change direction across h1 / h6 / h24 (e.g. "+45% h1, +120% h6, +400% h24 — vertical climb still intact"). Tie the momentum quality label to the actual numbers. 2-3 sentences.
 
-  4. PUMP THESIS — 1-2 sentences. Describe the specific scenario in which this coin pumps next (e.g. "If BSR holds >1.5 through next 30m and a KOL picks up the narrative, $42k → $150k MC is realistic") AND name the on-chain signal that confirms the pump is starting (e.g. "Confirmation = 3 consecutive 5m green candles on rising vol + LP growth").
+  4. PUMP THESIS — 1-2 sentences. Describe the specific scenario in which this coin pumps next, written with THIS token's real MC/BSR/liq numbers (the scenario must reference its actual current values, not round placeholders) AND name the on-chain signal that confirms the pump is starting (a concrete candle/volume/BSR/LP pattern derived from this token — do NOT reuse a stock phrase; build it from the data).
 
-  5. RUG THESIS — 1-2 sentences. Describe the specific scenario in which this rugs or bleeds (e.g. "If dev wallet starts unloading or LP shrinks below $8k, this dumps to sub-$10k MC in minutes") AND name the on-chain signal that confirms the rug is starting (e.g. "Confirmation = BSR flipping <0.7 with one large sell tx >$5k").
+  5. RUG THESIS — 1-2 sentences. Describe the specific scenario in which this rugs or bleeds, anchored to THIS token's real liq/dev/holder numbers (e.g. its actual LP size and top-holder share, not a generic figure) AND name the on-chain signal that confirms the rug is starting (a concrete sell-pressure/LP-drain pattern sized to this token's real liquidity — do NOT reuse a stock phrase).
 
   6. ACTION — Three concrete numbers, all in MC:
        (a) Entry trigger — one MC-based conditional with real numbers (e.g. "Enter on retest of $35k MC with BSR >1.3").
@@ -1948,6 +2052,9 @@ Apply override rules FIRST — structural rug flags (Rug risk ≥ 50, honeypot, 
 WRITING STYLE & PHRASING RULES (STRICT)
 ═══════════════════════════════════════════════════════════════
 
+ANTI-PARROTING (CRITICAL — this is what separates a real analysis from a generic one):
+  Every example phrase in this prompt (e.g. "3 consecutive 5m green candles", "single sell tx >$5k", "retest of $35k MC", "BSR >1.3") is an ILLUSTRATION OF FORMAT ONLY. NEVER copy these phrases verbatim. Build EVERY entry, target, invalidation, and confirmation signal from THIS token's actual numbers in the TOKEN DATA block. If your PUMP/RUG/ACTION lines could be pasted onto a different token unchanged, they are WRONG — rewrite them with this token's real MC, BSR, liq, and price-change values. Generic, templated output is a failure.
+
 OPENING NARRATIVE — open the NARRATIVE section directly with the token's REAL story, grounded in LORE INTEL. No meta-narration like "Analyzing this token..." or "Looking at the data...". No generic memetic restatements of the ticker either — degens trade narratives, not vibes. Cite something concrete: a bio phrase, a dev tweet, a KOL @handle.
   - GOOD (Conviction, mature): "Dev (@catdevsol, 12k followers) tweeted CEX listing tease 8m ago, bio reads 'the only cat that survives the dog meta', and @ansem (1.2M) just quote-shilled it — narrative is fresh and accelerating."
   - GOOD (Runner Candidate, fresh): "Fresh AI-cat hybrid, 8m old, dev (@kittyaisol, 2.1k followers) tweeting nonstop since launch, @cobie (1.1M) quote-shilled CA 3m ago — narrative + early KOL pickup + m5 +47% on rising vol = real runner signature, not a rug pattern. Score is 22 because mature metrics haven't formed yet, but Runner factors 4/5 — this is a lottery, not a coinflip."
@@ -2048,20 +2155,22 @@ function buildLoreIntelBlock(t) {
   }
 
   if (Array.isArray(intel.communityMentions) && intel.communityMentions.length > 0) {
-    lines.push(`  Community/KOL mentions of $${t.symbol || 'symbol'} (real social pickup):`);
+    lines.push(`  Community/KOL mentions of $${t.symbol || 'symbol'} (real social pickup — cite the POST URL so the user can verify):`);
     intel.communityMentions.forEach((tw, i) => {
       const f = tw.followers != null ? ` (${Number(tw.followers).toLocaleString()}f)` : '';
       const ago = formatTimeAgo(tw.postedAt);
-      lines.push(`    ${i + 1}. @${tw.handle}${f}${ago ? ` [${ago}]` : ''}: ${tw.text}`);
+      const link = tw.url ? ` | post: ${tw.url}` : '';
+      lines.push(`    ${i + 1}. @${tw.handle}${f}${ago ? ` [${ago}]` : ''}: ${tw.text}${link}`);
     });
   }
 
   if (Array.isArray(intel.caMentions) && intel.caMentions.length > 0) {
-    lines.push(`  CA-anchored mentions (alpha drops, KOL pickups):`);
+    lines.push(`  CA-anchored mentions (alpha drops, KOL pickups — cite the POST URL so the user can verify):`);
     intel.caMentions.forEach((tw, i) => {
       const f = tw.followers != null ? ` (${Number(tw.followers).toLocaleString()}f)` : '';
       const ago = formatTimeAgo(tw.postedAt);
-      lines.push(`    ${i + 1}. @${tw.handle}${f}${ago ? ` [${ago}]` : ''}: ${tw.text}`);
+      const link = tw.url ? ` | post: ${tw.url}` : '';
+      lines.push(`    ${i + 1}. @${tw.handle}${f}${ago ? ` [${ago}]` : ''}: ${tw.text}${link}`);
     });
   }
 
@@ -2114,6 +2223,13 @@ function buildAiPrompt(tokens, query) {
     const lpLock    = t.convictionMetrics?.lpLocked || t.lpLocked || false;
     const renounced = t.convictionMetrics?.contractRenounced || t.contractRenounced || false;
     const graduated = t.convictionMetrics?.isGraduated || t.isGraduated || false;
+    // Tri-state strings (YES/NO/UNKNOWN) so the model never emits a blank like
+    // "LP locked status of ." — the old ✓/✗ rendering was ambiguous to verbalize
+    // and lost the distinction between "known false" and "unknown".
+    const lpLockedRaw  = t.convictionMetrics?.lpLocked ?? t.lpLocked ?? null;
+    const renouncedRaw = t.convictionMetrics?.contractRenounced ?? t.contractRenounced ?? null;
+    const lpLockStr    = lpLockedRaw === true ? 'YES (locked)' : lpLockedRaw === false ? 'NO (unlocked)' : 'UNKNOWN';
+    const renouncedStr = renouncedRaw === true ? 'YES' : renouncedRaw === false ? 'NO' : 'UNKNOWN';
 
     // Price change data — h1/h6/h24/m5
     const pc        = t.priceChange || t.raw?.priceChange || {};
@@ -2164,7 +2280,13 @@ function buildAiPrompt(tokens, query) {
     }
 
     let bsrNote = '';
-    if (sells > 0 || buys > 0) {
+    if (sells === 0 && buys > 0) {
+      // BSR is ∞ when there are zero sells. That is NOT confirmed demand — it
+      // usually means the token is too new for any exits yet, or buys are bundled.
+      // Flag it as insufficient so the gate's "BSR ≥ 1.5" factor isn't passed
+      // trivially on a token with no real two-sided market.
+      bsrNote = '  ⚠ BSR ∞ but 0 sells — insufficient exit data, do NOT treat as confirmed demand';
+    } else if (sells > 0 || buys > 0) {
       if (bsrNum > 2)        bsrNote = '  🟢 STRONG buy dominance';
       else if (bsrNum > 1.3) bsrNote = '  🟡 Moderate buy pressure';
       else if (bsrNum < 0.7) bsrNote = '  🔴 SELL dominance — jeets in control';
@@ -2191,7 +2313,15 @@ function buildAiPrompt(tokens, query) {
     // so DexScreener typically lags 10-30min and returns $0 liquidity / no
     // BSR for them. Without this block the AI was treating "Liq: $0" as a
     // honeypot and scoring every fresh launch at rug risk 100/100.
-    const hasDexData = !!(t.hasDexData || t._hasDexData || t.raw?._hasDexData);
+    // Don't trust the flag alone. If liquidity, volume, or ANY price-change value
+    // is actually present, the pair IS DEX-indexed — regardless of whether the
+    // upstream flag got set. The old flag-only check let a token with real
+    // liq/MC fall into the "pre-grad, treat Liq as $0/unknown" branch, producing
+    // a SELF-CONTRADICTORY prompt ("Pool: $13.7k" alongside "not indexed yet,
+    // treat Liq: $0 as unknown") — which the model then echoed as garbage.
+    const hasDexFlag = !!(t.hasDexData || t._hasDexData || t.raw?._hasDexData);
+    const hasRealDexData = liq > 0 || vol > 0 || pcM5 != null || pcH1 != null || pcH6 != null || pcH24 != null;
+    const hasDexData = hasDexFlag || hasRealDexData;
     const isPreGrad = !graduated && !hasDexData;
     let dataAvailabilityBlock;
     if (hasDexData) {
@@ -2218,7 +2348,7 @@ Recommendation: ${t.riskRecommendation || 'N/A'}
 
 LIQUIDITY HEALTH
   Pool: ${fmt(liq)}  |  Liq/MCap Ratio: ${liqMcap}%${liqMcapNote}
-  LP Locked: ${bool(lpLock)}  |  Renounced: ${bool(renounced)}
+  LP Locked: ${lpLockStr}  |  Contract Renounced: ${renouncedStr}
 
 PRICE ACTION (DIRECTIONAL)
   m5: ${pcM5Str}  |  h1: ${pcH1Str}  |  h6: ${pcH6Str}  |  h24: ${pcH24Str}${h1Note}
@@ -2260,8 +2390,8 @@ INSTRUCTIONS (NON-NEGOTIABLE):
   1a. NARRATIVE GROUNDING — the NARRATIVE section MUST be grounded in the LORE INTEL block when it has content. Specifically:
        - Quote or paraphrase a concrete phrase from the project bio if present.
        - Reference what the dev is actually shipping/tweeting if Last project tweets has entries (e.g. "dev just teased a CEX listing 12m ago").
-       - Name at least one KOL by handle if Community/KOL mentions are present and call out their follower size (e.g. "@xyz (45k followers) just shilled this").
-       - If LORE INTEL says "not available", the NARRATIVE section must say "No verifiable lore — narrative is ticker/symbol mythos only" and stay short. Do NOT invent backstory, partnerships, devs, or meta connections that aren't in the data.
+       - Name at least one KOL by handle if Community/KOL mentions are present and call out their follower size. When that mention has a "post: <url>", you MUST render it as a clickable markdown link to the exact post, e.g. "[@xyz (45k)](https://x.com/xyz/status/123) shilled this 6m ago". Use the EXACT url from the data — never fabricate a link or a handle.
+       - If LORE INTEL says "not available", the NARRATIVE section must say "No verifiable lore — narrative is ticker/symbol mythos only" and stay short. Do NOT claim KOL pickup or interest that isn't in the data, and do NOT invent backstory, partnerships, devs, links, or meta connections.
 
   2. In the MOMENTUM section, you MUST cite the actual h1, h6, and h24 % price changes from the PRICE ACTION block above. Tie the Momentum Quality label to the numbers.
 
@@ -2317,12 +2447,18 @@ const QWEN_MODELS = [
   'qwen-14b'
 ];
 
-async function callGroqCompletion(userContent, systemPromptOverride) {
+async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) {
   const keys = getGroqApiKeys();
   if (keys.length === 0) throw new Error('Missing GROQ_API_KEY in backend environment');
 
   const systemPrompt = systemPromptOverride || buildAiSystemPrompt();
   const TIMEOUT_MS = 28000;
+  // Callers can override sampling. Defaults preserve the original token-analysis
+  // behaviour (temp 0.3, 1400 tokens). The adversarial refuter raises temperature
+  // for genuine vote diversity; multi-token prompts raise maxTokens to avoid
+  // truncating the per-token 6-section bodies into an unparseable tail.
+  const temperature = Number.isFinite(opts.temperature) ? opts.temperature : 0.3;
+  const maxTokens = Number.isFinite(opts.maxTokens) ? opts.maxTokens : 1400;
 
   for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
     const apiKey = keys[keyIdx];
@@ -2340,8 +2476,8 @@ async function callGroqCompletion(userContent, systemPromptOverride) {
             { role: 'system', content: systemPrompt },
             { role: 'user',   content: userContent },
           ],
-          temperature: 0.3,
-          max_tokens: 1400,
+          temperature,
+          max_tokens: maxTokens,
         };
         // Disable qwen3's <think> block — without this it burns all tokens on
         // internal monologue and returns empty visible content.
@@ -2408,12 +2544,18 @@ async function callGroqCompletion(userContent, systemPromptOverride) {
   throw new Error('All Groq keys and models failed');
 }
 
-async function callQwenCompletion(prompt) {
+async function callQwenCompletion(prompt, opts = {}) {
   const apiKey = process.env.QWEN_API_KEY;
   if (!apiKey) throw new Error('Missing QWEN_API_KEY in backend environment');
 
   const model = process.env.QWEN_MODEL || QWEN_MODELS[0];
   const apiBase = process.env.QWEN_API_BASE || 'https://api.qwen.ai/v1/chat/completions';
+  // Default raised from 400 → 1400: the mandatory TL;DR + 6-section format does
+  // not fit in 400 tokens, so the old default truncated every Qwen-fallback
+  // analysis into a body that parseTldr could not read (parseStatus 'partial'),
+  // silently dropping every call whenever Groq exhausted and Qwen took over.
+  const maxTokens = Number.isFinite(opts.maxTokens) ? opts.maxTokens : 1400;
+  const temperature = Number.isFinite(opts.temperature) ? opts.temperature : 0.2;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20000);
@@ -2431,8 +2573,8 @@ async function callQwenCompletion(prompt) {
           { role: 'system', content: 'You are a concise memecoin trading analyst.' },
           { role: 'user', content: prompt }
         ],
-        max_tokens: 400,
-        temperature: 0.2,
+        max_tokens: maxTokens,
+        temperature,
       }),
     });
     clearTimeout(timer);
@@ -2454,36 +2596,96 @@ async function callQwenCompletion(prompt) {
   }
 }
 
-async function callAiCompletion(userContent) {
+async function callAiCompletion(userContent, opts = {}) {
   const provider = (process.env.AI_PROVIDER || 'groq').toLowerCase();
   const hasQwenKey = !!process.env.QWEN_API_KEY;
 
   if (provider === 'qwen' && hasQwenKey) {
     try {
-      return await callQwenCompletion(userContent);
+      return await callQwenCompletion(userContent, opts);
     } catch (err) {
       console.warn('[ai] Qwen failed, falling back to Groq:', err.message);
-      return await callGroqCompletion(userContent);
+      return await callGroqCompletion(userContent, undefined, opts);
     }
   }
 
   // Default: Groq. Only fall back to Qwen if the key exists.
   try {
-    return await callGroqCompletion(userContent);
+    return await callGroqCompletion(userContent, undefined, opts);
   } catch (err) {
     console.warn('[ai] Groq exhausted all models:', err.message);
     if (hasQwenKey) {
       console.warn('[ai] falling back to Qwen');
-      return await callQwenCompletion(userContent);
+      return await callQwenCompletion(userContent, opts);
     }
     throw err;
   }
 }
 
+// Canonical example phrases that live in the system prompt as format
+// illustrations. If the model echoes one verbatim, it parroted the template
+// instead of computing from the token's real numbers — the genericness tell.
+const ANALYSIS_PARROT_PHRASES = [
+  '3 consecutive 5m green candles',
+  'single sell tx >$5k',
+  'one large sell tx >$5k',
+  'retest of $35k mc',
+  'enter on retest of $35k',
+];
+
+// Detect generic / ungrounded output worth one corrective retry. Single-token
+// only (multi-token bodies are harder to attribute). Returns issue strings.
+function detectAnalysisIssues(text, token) {
+  const issues = [];
+  const low = String(text || '').toLowerCase();
+  const parroted = ANALYSIS_PARROT_PHRASES.find(p => low.includes(p));
+  if (parroted) {
+    issues.push(`You copied the example phrase "${parroted}" verbatim — rewrite that confirmation/entry using THIS token's real BSR, MC, liq and price-change numbers.`);
+  }
+  // KOL-link grounding: if the data carries a real post URL, the analysis must
+  // include a clickable link (markdown or a raw x.com/status URL).
+  const intel = token && token.narrativeIntel;
+  const mentions = intel ? [].concat(intel.communityMentions || [], intel.caMentions || []) : [];
+  if (mentions.some(m => m && m.url)) {
+    const hasLink = /\]\(https?:\/\//.test(text) || /https?:\/\/x\.com\/[^\s)]+\/status\//i.test(text);
+    if (!hasLink) {
+      issues.push('LORE INTEL provides a real KOL post URL but your analysis has no clickable link — cite at least one mention as a markdown link [@handle (Nf)](post_url) using the exact url from the data.');
+    }
+  }
+  return issues;
+}
+
 async function generateAiSummary(tokens, query) {
   const userContent = buildAiPrompt(tokens, query);
+  // Each token gets a full TL;DR + 6-section body (~350 tokens of output). A
+  // single-token call fits comfortably in 1400; multi-token queries need more
+  // headroom or the later tokens get truncated into an unparseable tail. Scale
+  // the budget by token count, capped so we never blow past the model's window.
+  const tokenCount = Array.isArray(tokens) ? tokens.length : 0;
+  const maxTokens = tokenCount > 1
+    ? Math.min(6000, 1400 + (tokenCount - 1) * 900)
+    : 1400;
   try {
-    const { text, reasoning } = await callAiCompletion(userContent);
+    let { text, reasoning } = await callAiCompletion(userContent, { maxTokens });
+    // Quality gate (single-token only): if the model parroted a template phrase
+    // or omitted a KOL link the data supports, retry ONCE with the violations
+    // fed back. Only fires on detected issues, so clean outputs cost nothing.
+    if (tokenCount === 1) {
+      const issues = detectAnalysisIssues(text, tokens[0]);
+      if (issues.length) {
+        console.log(`[ai] analysis quality retry — ${issues.length} issue(s): ${issues.map(i => i.slice(0, 48)).join(' | ')}`);
+        const fixContent = `${userContent}\n\nYOUR PREVIOUS ATTEMPT VIOLATED THE RULES. Fix ALL of these and rewrite the FULL analysis (TL;DR + all 6 sections):\n${issues.map(i => `- ${i}`).join('\n')}`;
+        try {
+          const retry = await callAiCompletion(fixContent, { maxTokens });
+          if (retry && retry.text && detectAnalysisIssues(retry.text, tokens[0]).length < issues.length) {
+            text = retry.text;
+            reasoning = retry.reasoning;
+          }
+        } catch (err) {
+          console.warn('[ai] quality retry failed (keeping first attempt):', err && err.message);
+        }
+      }
+    }
     return { summary: text.trim(), reasoning };
   } catch (err) {
     console.warn('AI completion fallback triggered:', err.message);
@@ -2536,10 +2738,21 @@ function parseRefuteVerdict(text) {
 // Run N independent refuters on the same thesis + data. The thesis must win a
 // STRICT majority of votes to survive (so a 1-1 tie fails closed). With the
 // default of 1 vote, the single refuter must return STANDS.
+// Distinct attack lenses for multi-vote refutation. Redundant identical voters
+// add almost nothing at low temperature; pointing each voter at a different
+// failure mode is where ensemble value actually comes from. Vote v uses
+// REFUTE_LENSES[v % len].
+const REFUTE_LENSES = [
+  'liquidity depth & exit feasibility — can a real position actually be sold into this book without collapsing it?',
+  'wash trading & fake volume — does volume/liq vs txn count imply manufactured activity?',
+  'holder, dev & insider concentration — is this a bundle or a single-wallet pump waiting to dump?',
+  'momentum exhaustion & timing — has the move already peaked, leaving buyers as exit liquidity?',
+];
+
 async function runAdversarialRefute(item, summary, votes = TG_PRIVATE_REFUTE_VOTES) {
   const dataBlock = buildAiPrompt([item], `Audit ${item.symbol || item.baseTokenAddress}`);
   const sys = buildRefuteSystemPrompt();
-  const userContent = [
+  const baseContent = [
     'A bullish analyst issued this thesis on the token below:',
     '',
     '"""',
@@ -2556,9 +2769,18 @@ async function runAdversarialRefute(item, summary, votes = TG_PRIVATE_REFUTE_VOT
 
   let standsVotes = 0, refutedVotes = 0;
   const reasons = [];
-  for (let v = 0; v < Math.max(1, votes); v++) {
+  const totalVotes = Math.max(1, votes);
+  for (let v = 0; v < totalVotes; v++) {
+    // Single-vote (default) runs the general audit; multi-vote points each voter
+    // at a distinct failure mode for real diversity.
+    const userContent = totalVotes > 1
+      ? `${baseContent}\n\nFOCUS LENS for this audit — scrutinise above all: ${REFUTE_LENSES[v % REFUTE_LENSES.length]}`
+      : baseContent;
     try {
-      const { text } = await callGroqCompletion(userContent, sys);
+      // Higher temperature than the analysis path: deterministic 0.3 voters on an
+      // identical prompt are near-perfectly correlated, so extra votes bought no
+      // independence. maxTokens is small — the refuter output is two short lines.
+      const { text } = await callGroqCompletion(userContent, sys, { temperature: 0.85, maxTokens: 256 });
       const r = parseRefuteVerdict(text);
       if (r.stands) standsVotes++;
       else { refutedVotes++; if (r.reason) reasons.push(r.reason); }
@@ -3785,18 +4007,21 @@ async function enrichTokenNarrative(token) {
     projectTweets: (projectData?.recentTweets || []).slice(0, 5).map(t => ({
       text: trim(t.text, 220),
       postedAt: t.postedAt || null,
+      url: t.url || null,
     })),
     communityMentions: dropProjectSelfMentions(symbolMentions).slice(0, 5).map(t => ({
       handle: t.handle,
       followers: t.profileFollowers ?? null,
       text: trim(t.text, 200),
       postedAt: t.postedAt || null,
+      url: t.url || (t.handle && t.id ? `https://x.com/${t.handle}/status/${t.id}` : null),
     })),
     caMentions: dropProjectSelfMentions(caMentionsRaw).slice(0, 3).map(t => ({
       handle: t.handle,
       followers: t.profileFollowers ?? null,
       text: trim(t.text, 200),
       postedAt: t.postedAt || null,
+      url: t.url || (t.handle && t.id ? `https://x.com/${t.handle}/status/${t.id}` : null),
     })),
   };
 
@@ -4048,7 +4273,7 @@ app.get('/api/x-scan', requireAuth, async (req, res) => {
 // JSearch (Google-for-Jobs aggregator) via RapidAPI. Falls back to the shared
 // RAPIDAPI_KEY when JSEARCH_API_KEY isn't set — RapidAPI keys are interchangeable
 // across hosts as long as the account has subscribed to JSearch.
-async function fetchJSearchJobs({ query = 'web3 developer', page = 1, remote = true } = {}) {
+async function fetchJSearchJobs({ query = 'web3 developer', page = 1, remote = true, publisher = null } = {}) {
   const apiKey = process.env.JSEARCH_API_KEY || process.env.RAPIDAPI_KEY;
   if (!apiKey) throw new Error('JSEARCH_API_KEY (or RAPIDAPI_KEY) not set');
 
@@ -4060,14 +4285,19 @@ async function fetchJSearchJobs({ query = 'web3 developer', page = 1, remote = t
   });
   if (remote) params.set('remote_jobs_only', 'true');
 
-  const url = `https://jsearch.p.rapidapi.com/search?${params.toString()}`;
+  // Host is configurable in case the subscription is on a JSearch variant served
+  // from a different RapidAPI host. The X-RapidAPI-Host header MUST match the
+  // host of the exact API the key is subscribed to, or the gateway 404s with
+  // "Endpoint '/search' does not exist" before ever reaching JSearch.
+  const host = (process.env.JSEARCH_API_HOST || 'jsearch.p.rapidapi.com').trim();
+  const url = `https://${host}/search?${params.toString()}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
     const r = await fetch(url, {
       headers: {
         'X-RapidAPI-Key': apiKey,
-        'X-RapidAPI-Host': 'jsearch.p.rapidapi.com',
+        'X-RapidAPI-Host': host,
       },
       signal: controller.signal,
     });
@@ -4077,7 +4307,14 @@ async function fetchJSearchJobs({ query = 'web3 developer', page = 1, remote = t
       throw new Error(`JSearch HTTP ${r.status}: ${txt.slice(0, 200)}`);
     }
     const data = await r.json();
-    const rows = Array.isArray(data && data.data) ? data.data : [];
+    let rows = Array.isArray(data && data.data) ? data.data : [];
+    // Publisher filter (used by the LinkedIn source): JSearch aggregates many
+    // boards, so narrow to rows whose job_publisher matches. Case-insensitive
+    // substring so "LinkedIn"/"LinkedIn Jobs" both match.
+    if (publisher) {
+      const pub = String(publisher).toLowerCase();
+      rows = rows.filter(j => String(j && j.job_publisher || '').toLowerCase().includes(pub));
+    }
     return rows.map(j => ({
       sourceJobId: j.job_id,
       title: j.job_title,
@@ -4121,6 +4358,14 @@ async function fetchWeb3Jobs({ page = 1, tag = null } = {}) {
       throw new Error(`web3.career HTTP ${r.status}: ${txt.slice(0, 200)}`);
     }
     const data = await r.json();
+    // Auth failure mode: web3.career returns HTTP 200 with its API help text
+    // (an array whose first element is the "Web3 Jobs API ..." usage string)
+    // when the token is missing or invalid — NOT an error status. Detect that
+    // explicitly so it surfaces as a clear error instead of silently looking
+    // like "0 jobs found".
+    if (Array.isArray(data) && typeof data[0] === 'string' && /web3 jobs api/i.test(data[0])) {
+      throw new Error('web3.career returned API help text — WEB3_JOBS_API_KEY is missing or invalid');
+    }
     // API returns either [count, jobs, page] or just an array of jobs depending
     // on whether a tag filter is set. Normalize both shapes.
     let rows = [];
@@ -4173,6 +4418,12 @@ app.get('/api/jobs-scan', requireAuth, async (req, res) => {
   const jobs = [
     requested.includes('jsearch')
       ? fetchJSearchJobs({ query, remote }).then(items => { buckets.jsearch = items; }).catch(e => { errors.jsearch = e.message; })
+      : null,
+    // LinkedIn = JSearch narrowed to the LinkedIn publisher (reuses the JSearch
+    // key, no separate LinkedIn API). JSearch returns mixed publishers, so the
+    // LinkedIn subset depends on the query; remote + date_posted=week scope it.
+    requested.includes('linkedin')
+      ? fetchJSearchJobs({ query, remote, publisher: 'LinkedIn' }).then(items => { buckets.linkedin = items; }).catch(e => { errors.linkedin = e.message; })
       : null,
     requested.includes('web3jobs')
       ? fetchWeb3Jobs({ tag }).then(items => { buckets.web3jobs = items; }).catch(e => { errors.web3jobs = e.message; })
@@ -4342,6 +4593,127 @@ async function callGroqJson(systemPrompt, userPrompt) {
   throw new Error('All Groq keys and models failed for pitch JSON');
 }
 
+// ── Jobber pitch quality: system prompt + validation/cleanup helpers ─────────
+function buildJobberPitchSystemPrompt() {
+  return [
+    'You are Alpha Jobber AI — you write personalized pitches that help web3 jobbers',
+    '(community managers, shillers, meme creators, moderators) land paid gigs from',
+    'memecoin devs hiring on X.',
+    '',
+    'VOICE:',
+    '  - Degen-native and human. Talk like a competent operator in the trenches, not a',
+    '    LinkedIn recruiter. Lowercase-casual is fine.',
+    '  - Zero corporate filler. BANNED phrases: "I am reaching out", "I would love the',
+    '    opportunity", "synergy", "leverage my skills", "passionate about", "circle back",',
+    '    "to whom it may concern", "I hope this message finds you".',
+    '  - No emoji spam. At most ONE emoji, only if it actually lands. Usually zero.',
+    '  - Confident, not desperate. You offer to fix a problem — you do not beg.',
+    '',
+    'GROUNDING (the rule that separates a real pitch from spam):',
+    '  - Every pitch MUST reference something concrete from the input: the dev\'s @handle,',
+    '    a NAMED prior launch (by symbol/name), or a specific phrase from their post.',
+    '  - A pitch that could be copy-pasted to any other dev is a FAILURE. Be specific.',
+    '  - Tie that concrete detail to a SPECIFIC gap, and to the ONE jobber skill that fixes it.',
+    '  - NEVER invent launches, metrics, partnerships, or details not in the input. If data',
+    '    is thin, lead with a concrete observation from their post text instead.',
+    '',
+    'PITCH CRAFT:',
+    '  - dmPitch: <= 80 words. Open with the concrete hook, name the gap, name the fix,',
+    '    end with a low-friction ask. One tight paragraph.',
+    '  - replyPitch: <= 40 words. Public — no neediness. Hook + value in one line, end with',
+    '    a SOFT CTA (a question or a light "dms?" nudge). Do not reveal the full offer.',
+    '',
+    'OUTPUT: STRICT JSON only — no prose, no markdown fences, no comments.',
+  ].join('\n');
+}
+
+const PITCH_EMOJI_RE = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{2190}-\u{21FF}\u{FE0F}\u{200D}]/gu;
+const PITCH_STOPWORDS = new Set([
+  'about','their','there','which','would','could','should','hiring','looking','community',
+  'manager','project','launch','token','memecoin','please','someone','really','these','those',
+  'where','while','need','needs','want','wants','people','great','thanks','message','reply',
+]);
+
+function countWords(s) {
+  return String(s || '').trim().split(/\s+/).filter(Boolean).length;
+}
+
+// Cap emoji usage — keep at most `max`, strip the rest plus any orphaned
+// zero-width-joiner / variation-selector marks left behind.
+function capEmojis(s, max = 1) {
+  let kept = 0;
+  return String(s || '')
+    .replace(PITCH_EMOJI_RE, (m) => (kept++ < max ? m : ''))
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+// Hard-trim to a word cap at a word boundary, preserving a trailing "?" so a
+// soft-CTA question isn't lost by the trim.
+function trimToWords(s, max) {
+  const str = String(s || '').trim();
+  const words = str.split(/\s+/).filter(Boolean);
+  if (words.length <= max) return str;
+  let out = words.slice(0, max).join(' ');
+  if (/\?\s*$/.test(str) && !/\?\s*$/.test(out)) out = out.replace(/[.,;:!\s]*$/, '') + '?';
+  return out;
+}
+
+// Does the pitch reference something REAL — the dev handle, a named prior launch,
+// or a distinctive word from the post text? Generic copy-paste pitches fail this.
+function pitchIsGrounded(pitch, { handle, postText, launches }) {
+  const p = String(pitch || '').toLowerCase();
+  if (!p) return false;
+  if (handle && p.includes(String(handle).toLowerCase().replace(/^@/, ''))) return true;
+  for (const l of (launches || [])) {
+    const sym = String(l.symbol || '').toLowerCase();
+    const nm = String(l.name || '').toLowerCase();
+    if (sym && sym.length >= 2 && sym !== '??' && p.includes(sym)) return true;
+    if (nm && nm.length >= 3 && nm !== 'unknown' && p.includes(nm)) return true;
+  }
+  const words = String(postText || '').toLowerCase().match(/[a-z0-9$#]{5,}/g) || [];
+  for (const w of words) { if (!PITCH_STOPWORDS.has(w) && p.includes(w)) return true; }
+  return false;
+}
+
+// Reply needs a soft CTA — a question or a DM nudge.
+function hasSoftCta(s) {
+  const t = String(s || '').toLowerCase();
+  return /\?/.test(t) || /\bdm\b|dms|message me|reach out|hit me up|lmk/.test(t);
+}
+
+// Validate against spec; returns issue strings the corrective retry feeds back.
+function validatePitch(parsed, ctx) {
+  const issues = [];
+  if (typeof parsed.dmPitch !== 'string' || !parsed.dmPitch.trim()) {
+    issues.push('dmPitch is empty — write it');
+  } else {
+    const w = countWords(parsed.dmPitch);
+    if (w > 80) issues.push(`dmPitch is ${w} words — cut it to 80 or fewer`);
+    if (!pitchIsGrounded(parsed.dmPitch, ctx)) issues.push('dmPitch is generic — it MUST name the dev handle, a specific prior launch, or a real phrase from their post');
+  }
+  if (typeof parsed.replyPitch !== 'string' || !parsed.replyPitch.trim()) {
+    issues.push('replyPitch is empty — write it');
+  } else {
+    const w = countWords(parsed.replyPitch);
+    if (w > 40) issues.push(`replyPitch is ${w} words — cut it to 40 or fewer`);
+    if (!hasSoftCta(parsed.replyPitch)) issues.push('replyPitch has no soft CTA — end with a light DM nudge or a question');
+  }
+  return issues;
+}
+
+// Deterministic final pass — runs after the model's retry so output is always in
+// spec even if the model still drifts. Caps emojis, enforces word limits, and
+// guarantees a soft CTA on the reply.
+function cleanupPitch(parsed) {
+  parsed.dmPitch = trimToWords(capEmojis(parsed.dmPitch, 1), 80);
+  parsed.replyPitch = trimToWords(capEmojis(parsed.replyPitch, 1), 40);
+  if (parsed.replyPitch && !hasSoftCta(parsed.replyPitch)) {
+    parsed.replyPitch = trimToWords(parsed.replyPitch, 38).replace(/[.\s]*$/, '') + ' — dms open?';
+  }
+  return parsed;
+}
+
 app.post('/api/jobber-pitch', requireAuth, async (req, res) => {
   try {
     const post = (req.body && typeof req.body.post === 'object' && req.body.post) || {};
@@ -4361,7 +4733,7 @@ app.post('/api/jobber-pitch', requireAuth, async (req, res) => {
       ? launches.slice(0, 5).map(l => `- ${l.name} (${l.symbol}) | ${l.status} | MC~$${Math.round(l.currentMarketCap || 0).toLocaleString()} | liq $${Math.round(l.liquidityUsd || 0).toLocaleString()}`).join('\n')
       : '(no prior launches found)';
 
-    const systemPrompt = `You are Alpha Jobber AI — you help web3 jobbers (community managers, shillers, meme creators, moderators) write personalized pitches to memecoin devs hiring on X. Voice: degen-native, concise, no corporate filler, no emoji spam. You output STRICT JSON only — never prose, never markdown fences. Be specific: every pitch must reference a real detail from the dev's post or launch history.`;
+    const systemPrompt = buildJobberPitchSystemPrompt();
 
     const userPrompt = `JOB POST:
 Handle: @${post.handle || 'unknown'}
@@ -4396,11 +4768,33 @@ Scoring:
 
 Output ONLY the JSON object.`;
 
+    // Grounding context the validator checks pitches against.
+    const ctx = { handle: post.handle, postText, launches };
+
     let parsed = null;
     try {
       parsed = await callGroqJson(systemPrompt, userPrompt);
     } catch (err) {
       console.warn('[jobber-pitch] AI failed, using fallback:', err && err.message);
+    }
+
+    // Quality gate: validate the first attempt, and if it breaks the spec
+    // (too long, generic/ungrounded, no CTA), give the model ONE corrective pass
+    // with the exact violations fed back. Keep the retry only if it's no worse.
+    if (parsed && typeof parsed === 'object') {
+      const issues = validatePitch(parsed, ctx);
+      if (issues.length) {
+        console.log(`[jobber-pitch] attempt 1 issues: ${issues.join('; ')} — retrying`);
+        const fixPrompt = `${userPrompt}\n\nYOUR PREVIOUS ATTEMPT VIOLATED THE SPEC. Fix ALL of these and output the JSON again:\n${issues.map(i => `- ${i}`).join('\n')}`;
+        try {
+          const retry = await callGroqJson(systemPrompt, fixPrompt);
+          if (retry && typeof retry === 'object' && validatePitch(retry, ctx).length <= issues.length) {
+            parsed = retry;
+          }
+        } catch (err) {
+          console.warn('[jobber-pitch] corrective retry failed:', err && err.message);
+        }
+      }
     }
 
     if (!parsed || typeof parsed !== 'object') {
@@ -4413,7 +4807,7 @@ Output ONLY the JSON object.`;
         opportunityReason: 'Fallback — AI offline. Manual review recommended.',
         gaps,
         dmPitch: `gm @${post.handle || 'there'} — saw your post. Spotted: ${gap}. I run ${skill} for memecoin launches and can plug that gap fast. Worth a quick chat?`,
-        replyPitch: `gm @${post.handle || 'there'} — I can fix the ${gap.toLowerCase()}. DMs open?`,
+        replyPitch: `gm @${post.handle || 'there'} — I can fix the ${gap.toLowerCase()}. dms open?`,
       };
     }
 
@@ -4424,7 +4818,12 @@ Output ONLY the JSON object.`;
     if (typeof parsed.replyPitch !== 'string') parsed.replyPitch = '';
     if (typeof parsed.opportunityReason !== 'string') parsed.opportunityReason = '';
 
-    return res.json({ ok: true, ...parsed, dmAvailable: dmOpen });
+    // Deterministic final pass — guarantees emoji/word/CTA spec even if the model
+    // still drifted after the retry. `grounded` is surfaced for transparency.
+    cleanupPitch(parsed);
+    const grounded = pitchIsGrounded(parsed.dmPitch, ctx);
+
+    return res.json({ ok: true, ...parsed, grounded, dmAvailable: dmOpen });
   } catch (err) {
     console.warn('[jobber-pitch] error', err && err.message);
     return res.status(500).json({ ok: false, error: err.message || 'pitch generation failed' });
@@ -5755,6 +6154,194 @@ app.get('/api/debug/upstream', async (req, res) => {
   res.json(out);
 });
 
+// Aggregate win-rate for the AI-gated PRIVATE channel. The public leaderboard
+// deliberately mirrors only tg-public (premium calls stay private), which left
+// the conviction gate — the entire point of the private product — with no
+// measured feedback loop, so the "65-75% win rate" target was an assertion, not
+// a measurement. This reports aggregate COUNTS ONLY (no CAs, no symbols), so the
+// operator can verify whether the gate hits its target without leaking which
+// tokens were called. Mirrors the leaderboard's win = WIN/(WIN+LOSS) convention.
+function buildPrivateStats() {
+  const cutoff = Date.now() - LEADERBOARD_WINDOW_MS;
+  const mkBucket = () => ({ calls: 0, wins: 0, losses: 0, open: 0, expired: 0 });
+  const buckets = { 'VERY BULLISH': mkBucket(), 'RUNNER CANDIDATE': mkBucket() };
+  const all = mkBucket();
+  const tally = (t) => {
+    t.calls++;
+    if (t._o === 'WIN') t.wins++;
+    else if (t._o === 'LOSS') t.losses++;
+    else if (t._o === 'EXPIRED') t.expired++;
+    else t.open++;
+  };
+  for (const rec of callsIndex.values()) {
+    if (rec.source !== 'tg-private') continue;
+    if (rec.ts < cutoff) continue;
+    all._o = rec.outcome; tally(all);
+    const b = buckets[rec.verdict];
+    if (b) { b._o = rec.outcome; tally(b); }
+  }
+  const winRate = (t) => { const d = t.wins + t.losses; return d > 0 ? Math.round((t.wins / d) * 1000) / 1000 : null; };
+  const clean = (t) => ({ calls: t.calls, wins: t.wins, losses: t.losses, open: t.open, expired: t.expired, winRate: winRate(t) });
+  return {
+    windowDays: Math.round(LEADERBOARD_WINDOW_MS / 86400000),
+    all: clean(all),
+    'VERY BULLISH': clean(buckets['VERY BULLISH']),
+    'RUNNER CANDIDATE': clean(buckets['RUNNER CANDIDATE']),
+  };
+}
+
+// ── Weekly private PnL report ────────────────────────────────────────────────
+// At each week boundary we post a recap to the PRIVATE channel: every conviction
+// call from the week that just ended, with its peak PnL, then a graded winners
+// section for everything that traded over +100% (2x). PnL is measured against
+// mcAtPost (real MC at call time), the same base the grader and the public PnL
+// replies use, so all three surfaces always agree.
+const WEEKLY_REPORT_STATE_KEY = 'weekly_private_report_week';
+
+// Monday 00:00 UTC of the week containing `date`.
+function mondayOfWeekUTC(date) {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const dow = d.getUTCDay();               // 0=Sun .. 6=Sat
+  d.setUTCDate(d.getUTCDate() + (dow === 0 ? -6 : 1 - dow));
+  return d;
+}
+function isoDateUTC(d) { return d.toISOString().slice(0, 10); }
+function fmtDayUTC(ms) {
+  return new Date(ms).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric' });
+}
+// Key (Monday date) of the most-recently-COMPLETED week at `now` — i.e. the week
+// that ended at the boundary we just crossed. Constant through the current week,
+// advancing each Monday, which is what makes the once-per-week fire idempotent.
+function lastCompletedWeekKey(now) {
+  const prevMon = mondayOfWeekUTC(now);
+  prevMon.setUTCDate(prevMon.getUTCDate() - 7);
+  return isoDateUTC(prevMon);
+}
+
+// Build the recap for the week starting at `weekKey` (a Monday date string).
+// Returns null when the channel had no private calls that week.
+function buildWeeklyPrivateReport(weekKey) {
+  const start = Date.parse(`${weekKey}T00:00:00.000Z`);
+  if (!Number.isFinite(start)) return null;
+  const end = start + 7 * 86400000;
+
+  const calls = [];
+  for (const rec of callsIndex.values()) {
+    if (rec.source !== 'tg-private') continue;
+    if (!(rec.ts >= start && rec.ts < end)) continue;
+    const base = rec.mcAtPost || rec.entryMc;
+    if (!base) continue;
+    const peakMult = (rec.peakMc || base) / base;
+    calls.push({
+      symbol: rec.symbol || '?',
+      verdict: rec.verdict,
+      outcome: rec.outcome || 'OPEN',
+      peakMult,
+      peakPnl: (peakMult - 1) * 100,
+      isWinner: peakMult >= 2,   // "over 100%" PnL == 2x the call-time MC
+    });
+  }
+  if (calls.length === 0) return null;
+
+  calls.sort((a, b) => b.peakMult - a.peakMult);
+  const winners = calls.filter(c => c.isWinner);
+  const others = calls.filter(c => !c.isWinner);
+  const total = calls.length;
+  const hitRate = winners.length / total;
+  const best = calls[0];
+  const avgPnl = calls.reduce((s, c) => s + c.peakPnl, 0) / total;
+  const grade = hitRate >= 0.70 ? 'A' : hitRate >= 0.55 ? 'B' : hitRate >= 0.40 ? 'C' : hitRate >= 0.25 ? 'D' : 'F';
+  const avgStr = `${avgPnl >= 0 ? '+' : ''}${Math.round(avgPnl)}%`;
+
+  const WIN_CAP = 25, OTHER_CAP = 15;
+  const winLines = winners.slice(0, WIN_CAP).map(c =>
+    `✅ $${tgEscapeHtml(c.symbol)} — <b>${tgFormatPnlPct(c.peakMult)}</b> (${c.peakMult.toFixed(1)}x)`);
+  if (winners.length > WIN_CAP) winLines.push(`…and ${winners.length - WIN_CAP} more`);
+
+  const otherLines = others.slice(0, OTHER_CAP).map(c => {
+    const tag = c.outcome === 'LOSS' ? '❌' : c.outcome === 'EXPIRED' ? '⌛' : '⚪';
+    const note = c.outcome === 'LOSS' ? ' (invalidated)' : c.outcome === 'EXPIRED' ? ' (expired)' : ' (open)';
+    return `${tag} $${tgEscapeHtml(c.symbol)} — ${tgFormatPnlPct(c.peakMult)}${note}`;
+  });
+  if (others.length > OTHER_CAP) otherLines.push(`…and ${others.length - OTHER_CAP} more`);
+
+  const year = new Date(start).getUTCFullYear();
+  const blocks = [
+    `📊 <b>WEEKLY CONVICTION REPORT</b>`,
+    `Week of ${fmtDayUTC(start)} – ${fmtDayUTC(end - 1)}, ${year} · private calls`,
+    `${total} calls · <b>${winners.length} hit 2x+</b> (${Math.round(hitRate * 100)}%) · Week grade: <b>${grade}</b>\nAvg peak PnL ${avgStr} · Best $${tgEscapeHtml(best.symbol)} ${tgFormatPnlPct(best.peakMult)}`,
+    `🏆 <b>100%+ CLUB</b> — graded winners (peaked over 2x)\n${winLines.length ? winLines.join('\n') : 'none this week'}`,
+  ];
+  if (otherLines.length) blocks.push(`📉 <b>Under 100%</b>\n${otherLines.join('\n')}`);
+  blocks.push(`<i>Peak PnL measured from market cap at call time. Premium subscribers only — NFA.</i>`);
+
+  return { weekKey, text: blocks.join('\n\n'), total, winners: winners.length, hitRate, grade };
+}
+
+async function sendWeeklyPrivateReport(weekKey) {
+  const channelId = process.env.TELEGRAM_PRIVATE_CHANNEL_ID;
+  if (!channelId) { console.warn('[weekly] no TELEGRAM_PRIVATE_CHANNEL_ID — cannot send'); return false; }
+  const report = buildWeeklyPrivateReport(weekKey);
+  if (!report) { console.log(`[weekly] no private calls for week ${weekKey} — nothing to send`); return false; }
+  try {
+    await tgPostMessage({ channelId, text: report.text, disablePreview: true });
+    console.log(`[weekly] sent week ${weekKey}: ${report.total} calls, ${report.winners} winners, grade ${report.grade}`);
+    return true;
+  } catch (err) {
+    if (err && err.name === 'TelegramRateLimitError') {
+      console.warn(`[weekly] 429 — retry after ${err.retryAfter}s`);
+    } else {
+      console.warn('[weekly] post failed:', err && err.message);
+    }
+    return false;
+  }
+}
+
+// Idempotent week-boundary check — safe to call on any interval. Fires the recap
+// for the just-completed week exactly once, persisting the week marker so a
+// redeploy can't double-post.
+async function maybeSendWeeklyReport() {
+  if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_PRIVATE_CHANNEL_ID) return;
+  const wk = lastCompletedWeekKey(new Date());
+  const last = await getAppState(WEEKLY_REPORT_STATE_KEY);
+  if (last === wk) return;  // already handled this week
+  if (last == null) {
+    // First run ever: seed the marker so we don't blast a recap for a week that
+    // ended before this feature existed. Real reports begin at the next boundary.
+    await setAppState(WEEKLY_REPORT_STATE_KEY, wk);
+    console.log(`[weekly] seeded marker at ${wk} (no report on first run)`);
+    return;
+  }
+  await sendWeeklyPrivateReport(wk);
+  // Advance the marker whether or not there were calls, so an empty week doesn't
+  // retry every check.
+  await setAppState(WEEKLY_REPORT_STATE_KEY, wk);
+}
+
+// Weekly-report inspector / manual trigger. Guarded by the internal secret since
+// it can post to the private channel. Default is a dry run that returns the
+// rendered text. Pass ?send=1 to actually post; ?week=YYYY-MM-DD to target a
+// specific week (Monday date), otherwise the just-completed week is used.
+app.get('/api/debug/weekly-report', requireInternalSecret, async (req, res) => {
+  const wk = /^\d{4}-\d{2}-\d{2}$/.test(req.query.week || '')
+    ? req.query.week
+    : lastCompletedWeekKey(new Date());
+  const report = buildWeeklyPrivateReport(wk);
+  if (req.query.send === '1') {
+    const sent = await sendWeeklyPrivateReport(wk);
+    if (sent) await setAppState(WEEKLY_REPORT_STATE_KEY, wk);
+    return res.json({
+      week: wk, sent,
+      summary: report ? { total: report.total, winners: report.winners, grade: report.grade } : null,
+    });
+  }
+  return res.json({
+    week: wk, dryRun: true,
+    summary: report ? { total: report.total, winners: report.winners, hitRate: report.hitRate, grade: report.grade } : 'no private calls this week',
+    text: report ? report.text : null,
+  });
+});
+
 // Telegram scanner diagnostic: runs the real scan pipeline once and reports
 // each stage's counts + sample data, without actually posting to Telegram.
 // Use this when posts stop appearing to find which gate is rejecting tokens.
@@ -5768,6 +6355,7 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       ageMaxSec: TG_AGE_MAX_MS / 1000,
       liqFloorUsd: TG_LIQ_FLOOR_USD,
       liqCeilingUsd: TG_LIQ_CEILING_USD,
+      mcapFloorUsd: TG_MCAP_FLOOR_USD,
       mcapCeilingUsd: TG_MCAP_CEILING_USD,
       milestones: TG_MILESTONES,
       maxAiEvalsPerScan: TG_MAX_AI_EVALS_PER_SCAN,
@@ -5785,6 +6373,24 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       aiSeenSize: tgAiSeen.size,
       callsByCaSize: callsByCA.size,
     },
+    // Measured win-rate of the AI-gated private stream (aggregate counts only).
+    // This is the feedback loop for whether the conviction gate actually works.
+    privateStats: buildPrivateStats(),
+    // Scanner liveness — the fast answer to "is the 24/7 scanner alive and posting?"
+    liveness: (() => {
+      const now = Date.now();
+      const ago = (t) => (t ? Math.round((now - t) / 1000) : null);
+      return {
+        uptimeSec: ago(tgLiveness.startedAt),
+        totalSweeps: tgLiveness.totalSweeps,
+        lastScanAgoSec: ago(tgLiveness.lastScanAt),
+        lastPublicPostAgoSec: ago(tgLiveness.lastPublicPostAt),
+        lastScanResult: tgLiveness.lastScanResult,
+        lastScanError: tgLiveness.lastScanError,
+        // Stale if the scan loop hasn't completed within ~3 scan intervals.
+        scanStale: tgLiveness.lastScanAt ? (now - tgLiveness.lastScanAt) > (3 * TG_SCAN_INTERVAL_MS) : true,
+      };
+    })(),
   };
   try {
     const payload = await _runFetchAndIngest('pump', '', { pumpSort: 'created_timestamp' });
@@ -5811,12 +6417,13 @@ app.get('/api/debug/tg-scan', async (req, res) => {
         if (!samples.age) samples.age = { sym: item.symbol, ageSec: ageMs == null ? null : Math.round(ageMs / 1000), liq, mcap };
         continue;
       }
-      if (liq < TG_LIQ_FLOOR_USD || liq > TG_LIQ_CEILING_USD) {
+      // Mirror of scanAndPost(): liq band only when liq is reported; otherwise MC-gated.
+      if (liq > 0 && (liq < TG_LIQ_FLOOR_USD || liq > TG_LIQ_CEILING_USD)) {
         rej.liq++;
         if (!samples.liq) samples.liq = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap, hasDexData };
         continue;
       }
-      if (mcap > TG_MCAP_CEILING_USD) {
+      if (mcap < TG_MCAP_FLOOR_USD || mcap > TG_MCAP_CEILING_USD) {
         rej.mcap++;
         if (!samples.mcap) samples.mcap = { sym: item.symbol, ageSec: Math.round(ageMs / 1000), liq, mcap };
         continue;
@@ -5969,6 +6576,22 @@ setInterval(() => {
   gradeOpenCalls().catch(err => console.warn('[grader] sweep error:', err && err.message));
 }, GRADER_INTERVAL_MS).unref();
 
+// Weekly private PnL report. Checked hourly; fires once per week boundary (the
+// check is idempotent via a durable week marker). Disabled gracefully when the
+// bot token / private channel aren't configured.
+if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_PRIVATE_CHANNEL_ID) {
+  console.log('[weekly] private PnL report scheduler started (hourly boundary check)');
+  // Small warm-up so the marker check runs after calls hydrate from the DB.
+  setTimeout(() => {
+    maybeSendWeeklyReport().catch(err => console.warn('[weekly] init error:', err && err.message));
+  }, 30000).unref();
+  setInterval(() => {
+    maybeSendWeeklyReport().catch(err => console.warn('[weekly] check error:', err && err.message));
+  }, 60 * 60 * 1000).unref();
+} else {
+  console.log('[weekly] private PnL report disabled (need TELEGRAM_BOT_TOKEN + TELEGRAM_PRIVATE_CHANNEL_ID)');
+}
+
 // Phase 2: whale-match poller. Disabled gracefully if no API key is configured.
 try { loadWhaleMatchesFromDisk(); } catch (err) { console.warn('loadWhaleMatchesFromDisk failed:', err && err.message); }
 if (process.env.GMGN_API_KEY) {
@@ -5992,11 +6615,32 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
     scanAndPost().catch(err => console.warn('[tg-scan] init error:', err && err.message));
   }, 15000).unref();
   setInterval(() => {
-    scanAndPost().catch(err => console.warn('[tg-scan] sweep error:', err && err.message));
+    scanAndPost().catch(err => {
+      console.warn('[tg-scan] sweep error:', err && err.message);
+      tgLiveness.lastScanError = { at: Date.now(), message: `sweep threw: ${err && err.message}` };
+    });
   }, TG_SCAN_INTERVAL_MS).unref();
 } else {
   console.log('[tg-scan] disabled (no TELEGRAM_BOT_TOKEN)');
 }
+
+// ── Process-level crash guards (keep the 24/7 scanner alive) ────────────────
+// Node 20 TERMINATES the process on an unhandled promise rejection by default.
+// This file has many fire-and-forget async calls (Telegram posts, DB upserts,
+// milestone replies); a single un-awaited rejection would silently take the
+// scanner down until the host restarts it — which on a sleep-prone tier may be
+// never. We log loudly and KEEP RUNNING for rejections (recoverable: the next
+// scan sweep retries). For a truly uncaught synchronous exception we log and
+// exit non-zero so the platform restarts a clean process rather than limping on
+// corrupt state.
+process.on('unhandledRejection', (reason) => {
+  const msg = reason && reason.stack ? reason.stack : String(reason);
+  console.error('[fatal-guard] unhandledRejection (kept alive):', msg);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[fatal-guard] uncaughtException — exiting for clean restart:', err && err.stack || err);
+  process.exit(1);
+});
 
 if (require.main === module) {
   app.listen(PORT, () => {
@@ -6009,4 +6653,8 @@ if (require.main === module) {
 }
 
 module.exports = app;
+// Test-only exports — inert in production (just attaches references to the
+// exported app object). Used by local harnesses to exercise the AI analysis
+// path without booting the HTTP server or the schedulers.
+module.exports._test = { generateAiSummary, buildAiPrompt, buildAiSystemPrompt, detectAnalysisIssues };
 

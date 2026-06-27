@@ -200,7 +200,7 @@
 
     const plans = [
       { id: 'free',    label: 'Free',    price: 0,  annualPrice: 0,   features: ['3 AI credits/mo', 'Basic token feed', 'Pump.fun + DexScreener'] },
-      { id: 'starter', label: 'Starter', price: 9,  annualPrice: 75,  features: ['10 AI credits/mo', 'All data sources', 'X Job Scanner'] },
+      { id: 'starter', label: 'Starter', price: 9,  annualPrice: 75,  features: ['10 AI credits/mo', 'All data sources', 'Job Scanner'] },
       { id: 'pro',     label: 'Pro',     price: 19, annualPrice: 158, features: ['25 AI credits/mo', 'Credit rollover', 'Priority support'] },
       { id: 'alpha',   label: 'Alpha',   price: 29, annualPrice: 241, features: ['50 AI credits/mo', 'Early-adopter lock', 'All future features'] },
     ];
@@ -381,7 +381,7 @@
     document.getElementById('jobberBody').innerHTML = `
       <div class="s-card">
         <p style="color:var(--text-secondary);font-size:14px;margin-bottom:20px">
-          Select the roles you're available for in X Job Scanner projects.
+          Select the roles you're available for in Job Scanner projects.
         </p>
         <div class="s-skills-grid" id="skillsGrid">
           ${skills.map(sk => `
@@ -425,7 +425,7 @@
     const sources = [
       { id: 'pump',   label: 'Pump.fun',      icon: 'fa-solid fa-fire' },
       { id: 'dex',    label: 'DexScreener',   icon: 'fa-solid fa-chart-line' },
-      { id: 'x_jobs', label: 'X Job Scanner', icon: 'fa-brands fa-x-twitter' },
+      { id: 'x_jobs', label: 'Job Scanner', icon: 'fa-solid fa-briefcase' },
     ];
 
     document.getElementById('preferencesBody').innerHTML = `

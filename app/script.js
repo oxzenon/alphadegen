@@ -913,6 +913,11 @@ function escapeHtml(text) {
 
 function markdownToHtml(text) {
     let html = escapeHtml(text);
+    // Markdown links [label](https://…) → anchor. Runs before bold/italic so the
+    // URL's contents aren't mangled. Only http(s) URLs are linkified. This is what
+    // makes KOL mentions in token analyses clickable through to the actual post.
+    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+        '<a href="$2" target="_blank" rel="noopener" class="ai-inline-link">$1</a>');
     html = html.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
     html = html.replace(/\*(.*?)\*/g, '<em>$1</em>');
     html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
@@ -1545,6 +1550,27 @@ function setJobberSkills(arr) {
 
 let lastJobItems = [];
 
+// Job Scanner source selection (multi-select). Persisted like alpha_data_source.
+// Valid sources: 'x' (hiring tweets via /api/x-scan), 'web3jobs' + 'linkedin'
+// (job boards via /api/jobs-scan). Default: all on.
+const JOB_SOURCES_ALL = ['x', 'web3jobs', 'linkedin'];
+const JOB_SOURCE_LABELS = { x: 'X', web3jobs: 'Web3 Jobs', linkedin: 'LinkedIn' };
+function getJobSources() {
+    try {
+        const raw = JSON.parse(localStorage.getItem('alpha_job_sources') || 'null');
+        if (Array.isArray(raw)) {
+            const cleaned = raw.filter(s => JOB_SOURCES_ALL.includes(s));
+            if (cleaned.length) return cleaned;
+        }
+    } catch (e) {}
+    return [...JOB_SOURCES_ALL];
+}
+function setJobSources(list) {
+    const cleaned = (Array.isArray(list) ? list : []).filter(s => JOB_SOURCES_ALL.includes(s));
+    if (!cleaned.length) return;  // never allow zero selected
+    try { localStorage.setItem('alpha_job_sources', JSON.stringify(cleaned)); } catch (e) {}
+}
+
 function escapeJobHtml(s) {
     return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -1602,42 +1628,85 @@ function stopXScanPoll() {
 
 function fetchJobs(silent = false) {
     const main = document.querySelector('.main-content');
+    const sources = getJobSources();
     if (!silent && main) {
         main.innerHTML = `
             <div class="loading-container">
                 <div class="loading-spinner"></div>
-                <div>Scanning X for live posts…</div>
-                <div style="margin-top:8px;font-size:0.8rem;color:var(--text-muted)">Firing parallel searches — usually 20–40s</div>
+                <div>Scanning job sources…</div>
+                <div style="margin-top:8px;font-size:0.8rem;color:var(--text-muted)">${escapeJobHtml(sources.map(s => JOB_SOURCE_LABELS[s]).join(' · '))} — usually 20–40s</div>
             </div>`;
     }
-    fetch('/api/x-scan', { credentials: 'same-origin' })
-        .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
-        .then(({ ok, status, data }) => {
-            if (!ok || !data || data.ok === false) {
-                const msg = (data && (data.error || data.message)) || `HTTP ${status}`;
+
+    // Fan out: X hiring posts (/api/x-scan) and/or job boards (/api/jobs-scan).
+    // Each source is tagged so renderJobs can pick the right card, and a failure
+    // on one source becomes a notice rather than blanking the whole page.
+    const wantX = sources.includes('x');
+    const boardSources = sources.filter(s => s === 'web3jobs' || s === 'linkedin');
+    const errors = {};
+    const tasks = [];
+
+    if (wantX) {
+        tasks.push(
+            fetch('/api/x-scan', { credentials: 'same-origin' })
+                .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
+                .then(({ ok, status, data }) => {
+                    if (!ok || !data || data.ok === false) {
+                        errors.x = (data && (data.error || data.message)) || `HTTP ${status}`;
+                        return [];
+                    }
+                    return (Array.isArray(data.items) ? data.items : []).map(it => ({ ...it, _kind: 'x', _source: 'x' }));
+                })
+                .catch(err => { errors.x = err.message || 'network error'; return []; })
+        );
+    }
+    if (boardSources.length) {
+        const qs = new URLSearchParams({ sources: boardSources.join(','), query: 'web3' });
+        tasks.push(
+            fetch('/api/jobs-scan?' + qs.toString(), { credentials: 'same-origin' })
+                .then(r => r.json().then(data => ({ ok: r.ok, status: r.status, data })))
+                .then(({ ok, status, data }) => {
+                    if (!ok || !data || data.ok === false) {
+                        boardSources.forEach(s => { errors[s] = (data && (data.error || data.message)) || `HTTP ${status}`; });
+                        return [];
+                    }
+                    // Surface per-source errors the backend reported.
+                    if (data.errors && typeof data.errors === 'object') Object.assign(errors, data.errors);
+                    return (Array.isArray(data.items) ? data.items : []).map(it => ({ ...it, _kind: 'job', _source: it.source || 'web3jobs' }));
+                })
+                .catch(err => { boardSources.forEach(s => { errors[s] = err.message || 'network error'; }); return []; })
+        );
+    }
+
+    Promise.all(tasks)
+        .then(results => {
+            const items = results.flat();
+            // Newest first when a timestamp is available; undated items sink down.
+            items.sort((a, b) => (Date.parse(b.postedAt || 0) || 0) - (Date.parse(a.postedAt || 0) || 0));
+            lastJobItems = items;
+            try { window.lastJobItems = items; } catch (_) {}
+
+            if (!items.length && Object.keys(errors).length) {
+                const msg = Object.entries(errors).map(([s, e]) => `${JOB_SOURCE_LABELS[s] || s}: ${e}`).join(' · ');
                 if (main) main.innerHTML = `
                     <div class="error-container">
                         <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
-                        <div class="error-title">X Scanner unavailable</div>
+                        <div class="error-title">Job Scanner unavailable</div>
                         <div class="error-details">${escapeJobHtml(msg)}</div>
-                        <div style="margin-top:18px;color:var(--text-muted);font-size:0.9rem;">Set <code style="color:var(--green-primary);">X_AUTH_TOKEN</code> and <code style="color:var(--green-primary);">X_CT0</code> in <code style="color:var(--green-primary);">backend/backend/.env</code> and restart.</div>
                     </div>`;
                 return;
             }
-            const items = Array.isArray(data.items) ? data.items : [];
-            lastJobItems = items;
-            try { window.lastJobItems = items; } catch (_) {}
-            renderJobs(items, data.fetchedAt, data.cached);
+            renderJobs(items, new Date().toISOString(), false, errors);
             updateJobberStats(items);
-            // Start polling now that we have a successful response
-            startXScanPoll();
+            // Poll only when X is selected — boards rely on the 10-min backend cache.
+            if (wantX) startXScanPoll(); else stopXScanPoll();
         })
         .catch(err => {
-            console.error('x-scan fetch failed', err);
+            console.error('job scan fetch failed', err);
             if (!silent && main) main.innerHTML = `
                 <div class="error-container">
                     <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
-                    <div class="error-title">Failed to reach X Scanner</div>
+                    <div class="error-title">Failed to reach Job Scanner</div>
                     <div class="error-details">${escapeJobHtml(err.message || 'network error')}</div>
                 </div>`;
         });
@@ -1649,10 +1718,13 @@ const XSCAN_DEFAULT_TERMS = [
     "Let's collaborate","When tg?","Let's collab",
 ];
 
-function renderJobs(items, fetchedAt, cached) {
+function renderJobs(items, fetchedAt, cached, errors = {}) {
     const main = document.querySelector('.main-content');
     if (!main) return;
     main.innerHTML = '';
+
+    const sources = getJobSources();
+    const wantX = sources.includes('x');
 
     // Last-updated label
     let updatedLabel = '';
@@ -1668,10 +1740,10 @@ function renderJobs(items, fetchedAt, cached) {
     header.className = 'jobber-header';
     header.innerHTML = `
         <div class="jobber-header-title">
-            <i class="fa-brands fa-x-twitter"></i>
-            <span>X Scanner</span>
-            <span class="xscan-live-dot" title="Auto-refreshes every 2 minutes"></span>
-            <small>${items.length} posts${updatedLabel ? ' · updated ' + updatedLabel : ''}${cached ? ' · cached' : ''}</small>
+            <i class="fa-solid fa-briefcase"></i>
+            <span>Job Scanner</span>
+            ${wantX ? '<span class="xscan-live-dot" title="X auto-refreshes every 2 minutes"></span>' : ''}
+            <small>${items.length} results${updatedLabel ? ' · updated ' + updatedLabel : ''}${cached ? ' · cached' : ''}</small>
         </div>
         <div class="jobber-header-actions">
             <button class="jobber-skills-btn" id="jobberSkillsBtn">
@@ -1683,28 +1755,72 @@ function renderJobs(items, fetchedAt, cached) {
         </div>`;
     main.appendChild(header);
 
-    // Search term pills
-    const pillsRow = document.createElement('div');
-    pillsRow.className = 'xscan-terms-row';
-    pillsRow.innerHTML = XSCAN_DEFAULT_TERMS.map(t =>
-        `<span class="xscan-term-pill">${escapeJobHtml(t)}</span>`
-    ).join('');
-    main.appendChild(pillsRow);
+    // Source filter chips (multi-select)
+    const filterRow = document.createElement('div');
+    filterRow.className = 'job-source-filter';
+    filterRow.innerHTML = JOB_SOURCES_ALL.map(s => {
+        const on = sources.includes(s);
+        const icon = s === 'x' ? 'fa-brands fa-x-twitter'
+                   : s === 'linkedin' ? 'fa-brands fa-linkedin'
+                   : 'fa-solid fa-cube';
+        return `<button class="job-source-chip${on ? ' active' : ''}" data-source="${s}" aria-pressed="${on}">
+            <i class="${icon}"></i> ${escapeJobHtml(JOB_SOURCE_LABELS[s])}
+        </button>`;
+    }).join('');
+    main.appendChild(filterRow);
+
+    // Per-source error notice (partial failures don't blank the page)
+    const errKeys = Object.keys(errors || {});
+    if (errKeys.length) {
+        const note = document.createElement('div');
+        note.className = 'job-source-error';
+        note.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> ` +
+            errKeys.map(s => `${escapeJobHtml(JOB_SOURCE_LABELS[s] || s)}: ${escapeJobHtml(errors[s])}`).join(' · ');
+        main.appendChild(note);
+    }
+
+    // X search-term pills only when X is one of the selected sources
+    if (wantX) {
+        const pillsRow = document.createElement('div');
+        pillsRow.className = 'xscan-terms-row';
+        pillsRow.innerHTML = XSCAN_DEFAULT_TERMS.map(t =>
+            `<span class="xscan-term-pill">${escapeJobHtml(t)}</span>`
+        ).join('');
+        main.appendChild(pillsRow);
+    }
 
     if (!items.length) {
         const empty = document.createElement('div');
         empty.className = 'jobber-empty';
         empty.innerHTML = `
             <div class="ai-empty-icon">✦</div>
-            <h4>No posts found yet</h4>
-            <p>The scanner is live across ${XSCAN_DEFAULT_TERMS.length} terms. Auto-refreshes every 2 min — or hit Refresh now.</p>`;
+            <h4>No results found yet</h4>
+            <p>Scanning ${escapeJobHtml(sources.map(s => JOB_SOURCE_LABELS[s]).join(', '))}. Toggle sources above, or hit Refresh.</p>`;
         main.appendChild(empty);
     } else {
         const grid = document.createElement('div');
         grid.className = 'jobs-grid';
-        items.forEach(j => grid.appendChild(buildJobCard(j)));
+        items.forEach(j => grid.appendChild(j._kind === 'job' ? buildJobBoardCard(j) : buildJobCard(j)));
         main.appendChild(grid);
     }
+
+    // Chip toggles: flip selection, persist, refetch.
+    filterRow.querySelectorAll('.job-source-chip').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const s = btn.getAttribute('data-source');
+            const current = getJobSources();
+            let next;
+            if (current.includes(s)) {
+                next = current.filter(x => x !== s);
+                if (!next.length) return;  // keep at least one
+            } else {
+                next = [...current, s];
+            }
+            setJobSources(next);
+            stopXScanPoll();
+            fetchJobs(false);
+        });
+    });
 
     document.getElementById('jobberRefreshBtn')?.addEventListener('click', () => {
         stopXScanPoll();
@@ -1760,6 +1876,58 @@ function buildJobCard(j) {
 
     card.querySelector('.job-btn-analyze')?.addEventListener('click', () => runDevResearch(j));
     card.querySelector('.job-btn-pitch')?.addEventListener('click', () => runPitchFlow(j));
+    return card;
+}
+
+// Card for job-board postings (Web3 Jobs / LinkedIn via /api/jobs-scan). Shape
+// differs from X tweets (title/company/salary/applyUrl), so it renders its own
+// layout. Analyze/Pitch are X-only (they need an X handle + DexScreener dev
+// research), so board cards expose an Apply link instead.
+function buildJobBoardCard(j) {
+    const card = document.createElement('div');
+    card.className = 'job-card job-board-card';
+
+    const company = j.companyName || 'Unknown company';
+    const initial = escapeJobHtml(company.charAt(0).toUpperCase() || '?');
+    const sourceLabel = JOB_SOURCE_LABELS[j._source] || (j._source === 'linkedin' ? 'LinkedIn' : 'Web3 Jobs');
+
+    const fmtSalary = (n) => {
+        const v = Number(n);
+        if (!v) return null;
+        return v >= 1000 ? `$${Math.round(v / 1000)}k` : `$${Math.round(v)}`;
+    };
+    const sMin = fmtSalary(j.salaryMin), sMax = fmtSalary(j.salaryMax);
+    const salary = sMin && sMax ? `${sMin}–${sMax}` : (sMin || sMax || null);
+
+    const meta = [
+        j.location ? `<span class="job-board-meta-item"><i class="fa-solid fa-location-dot"></i> ${escapeJobHtml(j.location)}</span>` : '',
+        j.remote ? `<span class="job-board-meta-item job-board-remote"><i class="fa-solid fa-house-laptop"></i> Remote</span>` : '',
+        salary ? `<span class="job-board-meta-item"><i class="fa-solid fa-sack-dollar"></i> ${escapeJobHtml(salary)}</span>` : '',
+    ].filter(Boolean).join('');
+
+    const tags = Array.isArray(j.tags) ? j.tags.slice(0, 6) : [];
+
+    card.innerHTML = `
+        <div class="job-card-head">
+            <div class="job-avatar job-avatar-fallback">${initial}</div>
+            <div class="job-card-handle">
+                <div class="job-card-name">${escapeJobHtml(j.title || 'Untitled role')}</div>
+                <div class="job-card-handle-row">
+                    <span>${escapeJobHtml(company)}</span>
+                    <span class="job-card-time">${escapeJobHtml(jobTimeAgo(j.postedAt))}</span>
+                </div>
+            </div>
+            <span class="job-source-badge job-source-badge-${escapeJobHtml(j._source || 'web3jobs')}">${escapeJobHtml(sourceLabel)}</span>
+        </div>
+        ${meta ? `<div class="job-board-meta">${meta}</div>` : ''}
+        <div class="job-card-tags">
+            ${tags.map(t => `<span class="job-tag">${escapeJobHtml(t)}</span>`).join('')}
+        </div>
+        <div class="job-card-actions">
+            <a class="job-btn job-btn-secondary" href="${escapeJobHtml(j.applyUrl || '#')}" target="_blank" rel="noopener">
+                <i class="fa-solid fa-up-right-from-square"></i> View / Apply
+            </a>
+        </div>`;
     return card;
 }
 

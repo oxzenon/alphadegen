@@ -789,6 +789,15 @@ body{
     word-wrap: break-word;
   }
 
+  /* Inline links inside AI analyses (e.g. clickable KOL post citations) */
+  .ai-inline-link {
+    color: var(--green-primary);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    word-break: break-all;
+  }
+  .ai-inline-link:hover { opacity: 0.85; }
+
   .assistant-message {
     background: rgba(57, 255, 136, 0.12);
     border: 1px solid rgba(57, 255, 136, 0.22);
@@ -2221,6 +2230,74 @@ body.ai-panel-open .ai-bot {
     border-radius: 20px;
     letter-spacing: 0.01em;
 }
+
+/* Source filter chips (X / Web3 Jobs / LinkedIn) */
+.job-source-filter {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 0 22px 14px;
+}
+.job-source-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: 1px solid var(--border-light);
+    color: var(--text-secondary, #9fb3c8);
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 20px;
+    cursor: pointer;
+    transition: border-color 0.18s ease, color 0.18s ease, background 0.18s ease;
+}
+.job-source-chip:hover { border-color: rgba(57,255,136,0.4); }
+.job-source-chip.active {
+    background: rgba(57,255,136,0.1);
+    border-color: var(--green-primary);
+    color: var(--green-primary);
+}
+
+/* Per-source failure notice (partial failures keep the page populated) */
+.job-source-error {
+    margin: 0 22px 14px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: rgba(255,170,40,0.08);
+    border: 1px solid rgba(255,170,40,0.28);
+    color: #ffb545;
+    font-size: 0.78rem;
+}
+.job-source-error i { margin-right: 6px; }
+
+/* Board-job card extras (Web3 Jobs / LinkedIn) */
+.job-source-badge {
+    font-size: 0.66rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background: rgba(57,255,136,0.1);
+    border: 1px solid rgba(57,255,136,0.25);
+    color: var(--green-primary);
+    white-space: nowrap;
+}
+.job-source-badge-linkedin {
+    background: rgba(40,140,255,0.12);
+    border-color: rgba(40,140,255,0.3);
+    color: #4aa3ff;
+}
+.job-board-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 0.78rem;
+    color: var(--text-secondary, #9fb3c8);
+}
+.job-board-meta-item i { margin-right: 4px; color: var(--green-primary); opacity: 0.8; }
+.job-board-remote { color: var(--green-primary); }
 
 .jobs-grid {
     display: grid;
