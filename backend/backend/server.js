@@ -106,16 +106,21 @@ function requireInternalSecret(req, res, next) {
   next();
 }
 
-// Real Groq model IDs. Reasoning models (qwen3, deepseek, qwq) return <think>
-// tags which we extract below. Keep this list to currently-supported Groq models
-// — decommissioned ones 400 with `model_decommissioned`.
+// Real Groq model IDs. Reasoning models (qwen3, deepseek, qwq, gpt-oss) emit a
+// reasoning trace which we strip below. Keep this list to currently-supported
+// GROQ PRODUCTION models — decommissioned ones 400 with `model_decommissioned`,
+// and PREVIEW models (llama-4-scout, qwen3-32b) are "evaluation only" and can be
+// pulled without notice, so they're intentionally NOT in the primary chain.
+//
+// Deprecation note (2026): Groq is decommissioning llama-3.1-8b-instant on
+// Aug 16 2026 — it was never in this list, but documenting here so it's not
+// re-added. All three models below are on Groq's PRODUCTION tier.
+//
 // Primary model first — fastest and most reliable for token analysis.
-// qwen3 is last because its <think> block consumes most of max_tokens unless
-// thinking is explicitly disabled (handled in callGroqCompletion).
 const GROQ_MODELS = [
-  'llama-3.3-70b-versatile',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'qwen/qwen3-32b',
+  'llama-3.3-70b-versatile',  // Primary  — production, 128k ctx, fast, no reasoning trace
+  'openai/gpt-oss-120b',      // Backup   — production reasoning model, very capable
+  'openai/gpt-oss-20b',       // Fallback — production, fast, lighter
 ];
 
 // Primary + backup Groq API keys. We rotate to the backup on auth/quota
@@ -193,6 +198,12 @@ const CALLS_FILE = 'calls.jsonl';
 const OUTCOMES_FILE = 'call-outcomes.jsonl';
 const CALL_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 const LEADERBOARD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+// Which Telegram stream the public landing-page leaderboard mirrors. Switched
+// from 'tg-public' (trending firehose) to 'tg-private' (the AI-gated premium
+// conviction calls) so the "Track Record / Proof Layer" on the landing page
+// showcases the paid product's real graded win rate, not the unfiltered feed.
+// Private calls are graded WIN/LOSS by the same on-chain sweep as public ones.
+const LEADERBOARD_SOURCE = 'tg-private';
 const GRADER_INTERVAL_MS = 5 * 60 * 1000;
 const LEADERBOARD_CACHE_TTL_MS = 60 * 1000;
 const TRACKED_VERDICTS = new Set([
@@ -905,6 +916,16 @@ const TG_MILESTONES_FILE = 'call-milestones.jsonl';
 const TG_MAX_AI_EVALS_PER_SCAN = 5;
 const TG_MAX_PUBLIC_POSTS_PER_SCAN = 3;      // cap trending firehose: 3 × 12 cycles/hr = 36/hr ≪ TG limit
 const TG_PUBLIC_DAILY_CAP = 60;              // soft cap — well above the "50 calls/day" funnel target
+// PACING — spread the daily cap across the whole UTC day instead of front-loading.
+// BUG THIS FIXES: the daily counter resets at UTC midnight (tgTodayUtc uses
+// toISOString, always UTC). Without pacing, 3 posts/scan × 12 scans/hr = up to
+// 36/hr, which burns the 60-call cap in under 2 hours right after the midnight
+// reset — so for an operator at UTC+1 the feed comes alive ~1am local, dumps all
+// 60 calls by ~3am, then goes dark for the next ~21 hours. Enforcing a minimum
+// gap between public posts spreads ~60 calls evenly across 24h (24h/60 ≈ 24m;
+// 18m gives headroom for an intermittent fresh-launch feed that isn't always hot).
+const TG_PUBLIC_MIN_GAP_MS = 18 * 60 * 1000; // ≥18 min between public posts
+let tgLastPublicPostAt = 0;
 // Tightened conviction gates targeting ~55-65% win rate (balanced volume).
 // BULLISH dropped — too soft a tier; many BULLISH calls finish flat-to-loss.
 // Score floor raised from 0 → 70: AI's own confidence has to be in the top
@@ -914,6 +935,13 @@ const TG_PUBLIC_DAILY_CAP = 60;              // soft cap — well above the "50 
 // bonding-curve metadata the AI is reasoning over.
 const TG_PRIVATE_VERDICTS = new Set(['VERY BULLISH', 'RUNNER CANDIDATE']);
 const TG_PRIVATE_MIN_SCORE = 70;
+// RUNNER CANDIDATEs are fresh launches (age 1-30m) — their mature metrics
+// (h24 vol, BSR, liq depth) haven't formed yet, so the conviction score is
+// structurally lower even when early-signal factors (KOL pickup, narrative,
+// clean launch) are strong. Applying the 70 floor here was silently dropping
+// valid runners. Use a lower floor for Track B; the RUNNER CHECKLIST (factors
+// ≥3/5) + adversarial refute are the real quality gates for these.
+const TG_PRIVATE_MIN_RUNNER_SCORE = 50;
 const TG_PRIVATE_REQUIRE_POST_GRAD = true;
 // Adversarial verification: after a candidate clears the cheap gates, a second
 // AI pass — reframed as a ruthless skeptic — tries to REFUTE the bullish
@@ -1338,6 +1366,15 @@ async function scanAndPost() {
   for (const { item } of trendingTop) {
     if (tgScanSeen.has(item.baseTokenAddress)) continue;
     if (tgPublicDailyRemaining() <= 0) { console.log('[tg-scan] public daily cap hit'); break; }
+    // Pace the feed — don't fire if we posted publicly within the min gap. This
+    // is what stops the daily cap from burning out in a 2-hour window after the
+    // UTC-midnight reset. break (not continue): all of trendingTop is gated by
+    // the same clock, so once one is too-soon the rest are too.
+    const sinceLast = Date.now() - tgLastPublicPostAt;
+    if (tgLastPublicPostAt > 0 && sinceLast < TG_PUBLIC_MIN_GAP_MS) {
+      console.log(`[tg-scan] public pacing — ${Math.ceil((TG_PUBLIC_MIN_GAP_MS - sinceLast) / 60000)}m until next public post`);
+      break;
+    }
     const ok = await tgPostToChannel({
       item,
       kind: 'public',
@@ -1347,7 +1384,9 @@ async function scanAndPost() {
       tgMarkScanSeen(item.baseTokenAddress);
       tgBumpPublicDay();
       publicPosts++;
+      tgLastPublicPostAt = Date.now();
       tgLiveness.lastPublicPostAt = Date.now();
+      break; // one public post per scan max — pacing handles the rest
     }
   }
 
@@ -1381,28 +1420,37 @@ async function scanAndPost() {
       console.log(`[tg-scan] ${item.symbol}: verdict ${parsed.verdict} not conviction-grade, skip private`);
       continue;
     }
-    // Score gate — when MIN_SCORE>0, require AI to ALSO emit a numeric score
-    // that clears the bar. Calls with no score field are dropped, not waved
-    // through (no-score = AI didn't commit to confidence = not conviction).
-    if (TG_PRIVATE_MIN_SCORE > 0) {
+    // Score gate — require the AI to ALSO emit a numeric score that clears the
+    // bar. Calls with no score field are dropped, not waved through (no-score =
+    // AI didn't commit to confidence = not conviction). RUNNER CANDIDATEs use a
+    // lower floor because their mature metrics haven't formed yet (see
+    // TG_PRIVATE_MIN_RUNNER_SCORE) — the runner checklist + refute gate them instead.
+    const minScore = parsed.verdict === 'RUNNER CANDIDATE'
+      ? TG_PRIVATE_MIN_RUNNER_SCORE
+      : TG_PRIVATE_MIN_SCORE;
+    if (minScore > 0) {
       if (!Number.isFinite(parsed.score)) {
-        console.log(`[tg-scan] ${item.symbol}: no numeric score, skip private (min=${TG_PRIVATE_MIN_SCORE})`);
+        console.log(`[tg-scan] ${item.symbol}: no numeric score, skip private (min=${minScore})`);
         continue;
       }
-      if (parsed.score < TG_PRIVATE_MIN_SCORE) {
-        console.log(`[tg-scan] ${item.symbol}: score ${parsed.score} < ${TG_PRIVATE_MIN_SCORE}, skip private`);
+      if (parsed.score < minScore) {
+        console.log(`[tg-scan] ${item.symbol}: score ${parsed.score} < ${minScore}, skip private`);
         continue;
       }
     }
-    // Post-grad gate — pre-grad bonding-curve tokens have no real DEX liquidity
-    // and their on-chain state diverges from pump.fun metadata. Block them
-    // here so the private channel only ships calls on tokens with verified
-    // DEX-side data (graduated or actively trading on Raydium/Meteora).
-    if (TG_PRIVATE_REQUIRE_POST_GRAD) {
+    // Post-grad gate — applies to the CONVICTION track (VERY BULLISH) ONLY.
+    // Conviction calls are graded on mature DEX metrics, so pre-grad / no-DEX
+    // tokens (whose on-chain reality diverges from pump.fun bonding-curve
+    // metadata) are blocked there. RUNNER CANDIDATE is EXEMPT: the runner track
+    // exists precisely to call fresh pre-grad launches BEFORE DEX indexing — and
+    // since the scanner only surfaces fresh sub-$15k pre-grad tokens, requiring
+    // post-grad data here made the private track emit ZERO calls in 30 days.
+    // Runners are still gated by the runner score floor + the adversarial refute.
+    if (TG_PRIVATE_REQUIRE_POST_GRAD && parsed.verdict !== 'RUNNER CANDIDATE') {
       const hasDexData = !!(item.hasDexData || (item.raw && item.raw._hasDexData));
       const isGrad = !!item.isGraduated;
       if (!hasDexData && !isGrad) {
-        console.log(`[tg-scan] ${item.symbol}: pre-grad / no DEX data, skip private`);
+        console.log(`[tg-scan] ${item.symbol}: pre-grad / no DEX data, skip private (conviction track)`);
         continue;
       }
     }
@@ -1444,10 +1492,11 @@ function buildLeaderboardPayload() {
   for (const rec of callsIndex.values()) {
     if (rec.ts < cutoff) continue;
     if (rec.parseStatus !== 'ok') continue;
-    // Phase 3: leaderboard mirrors the autonomous public Telegram channel only.
+    // Leaderboard mirrors a single Telegram stream (LEADERBOARD_SOURCE).
     // User-pasted calls (no source) are excluded — they were misrepresented as
-    // "AlphaDegen calls" pre-Phase 3. Private calls stay private end-to-end.
-    if (rec.source !== 'tg-public') continue;
+    // "AlphaDegen calls" pre-Phase 3. Now keyed to the private conviction stream
+    // so the landing-page proof layer reflects the premium product's track record.
+    if (rec.source !== LEADERBOARD_SOURCE) continue;
     records.push(rec);
   }
   const totals = {
@@ -1483,7 +1532,9 @@ function buildLeaderboardPayload() {
       multiple: r.peakMc / r.entryMc,
       outcome: r.outcome,
       ts: r.ts,
-      tgMessageUrl: r.tgMessageUrl || null,
+      // Private channel message URLs are t.me/c/<id> links that only resolve for
+      // members — omit them on the public leaderboard so we never render a dead link.
+      tgMessageUrl: LEADERBOARD_SOURCE === 'tg-private' ? null : (r.tgMessageUrl || null),
     }))
     .sort((a, b) => b.multiple - a.multiple)
     .slice(0, 10);
@@ -1498,7 +1549,7 @@ function buildLeaderboardPayload() {
       outcome: r.outcome,
       multiple: r.peakMc && r.entryMc ? r.peakMc / r.entryMc : null,
       ts: r.lastChecked || r.ts,
-      tgMessageUrl: r.tgMessageUrl || null,
+      tgMessageUrl: LEADERBOARD_SOURCE === 'tg-private' ? null : (r.tgMessageUrl || null),
     }));
 
   const whaleMatches = whaleMatchesRecent.slice(-8).reverse().map(m => ({
@@ -2470,6 +2521,7 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
       const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
       try {
         const isQwen3 = model.includes('qwen3');
+        const isGptOss = model.includes('gpt-oss');
         const requestBody = {
           model,
           messages: [
@@ -2482,6 +2534,13 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
         // Disable qwen3's <think> block — without this it burns all tokens on
         // internal monologue and returns empty visible content.
         if (isQwen3) requestBody.thinking = { type: 'disabled' };
+        // gpt-oss reasoning models: keep the reasoning trace OUT of content
+        // (parsed → separate field) so the visible answer is clean, and cap
+        // reasoning effort to 'low' so the trace doesn't eat the token budget.
+        if (isGptOss) {
+          requestBody.reasoning_format = 'parsed';
+          requestBody.reasoning_effort = 'low';
+        }
 
         const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
@@ -2507,18 +2566,23 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
         }
 
         const data = await response.json();
-        const rawContent = data?.choices?.[0]?.message?.content;
+        const msg = data?.choices?.[0]?.message;
+        const rawContent = msg?.content;
         if (typeof rawContent !== 'string' || !rawContent.trim()) {
           console.warn(`[groq] ${keyLabel} ${model} returned empty content`);
           continue;
         }
 
-        // Extract <think>...</think> reasoning block (deepseek-r1 / qwq / qwen3 pattern)
-        let reasoning = null;
+        // Reasoning trace comes back two ways depending on the model:
+        //   • gpt-oss with reasoning_format=parsed → separate message.reasoning field
+        //   • deepseek-r1 / qwq / qwen3 → inline <think>...</think> in content
+        let reasoning = (typeof msg.reasoning === 'string' && msg.reasoning.trim())
+          ? msg.reasoning.trim()
+          : null;
         let text = rawContent;
         const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i);
         if (thinkMatch) {
-          reasoning = thinkMatch[1].trim();
+          if (!reasoning) reasoning = thinkMatch[1].trim();
           text = rawContent.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
         }
 
@@ -6342,6 +6406,54 @@ app.get('/api/debug/weekly-report', requireInternalSecret, async (req, res) => {
   });
 });
 
+// Lightweight win-rate snapshot — the fast feedback loop for "are the gates
+// actually working?". Unlike /api/debug/tg-scan this runs NO scan pipeline and
+// makes NO external calls; it just tallies the in-memory call index. Returns
+// private (per-verdict, via buildPrivateStats) AND public stream win rates, plus
+// a private score-band breakdown so the score floors can be tuned with data.
+app.get('/api/debug/win-rate', (req, res) => {
+  const cutoff = Date.now() - LEADERBOARD_WINDOW_MS;
+  const mkBucket = () => ({ calls: 0, wins: 0, losses: 0, open: 0, expired: 0 });
+  const winRate = (t) => { const d = t.wins + t.losses; return d > 0 ? Math.round((t.wins / d) * 1000) / 1000 : null; };
+  const clean = (t) => ({ ...t, winRate: winRate(t) });
+  const tally = (t, outcome) => {
+    t.calls++;
+    if (outcome === 'WIN') t.wins++;
+    else if (outcome === 'LOSS') t.losses++;
+    else if (outcome === 'EXPIRED') t.expired++;
+    else t.open++;
+  };
+
+  // Public stream (trending firehose) — separate quality signal from private.
+  const pub = mkBucket();
+  // Private score bands — shows whether the 70 floor (and 50 runner floor) are
+  // set right: if the 50-69 band wins at target rate, the floor is too strict.
+  const bands = { '<50': mkBucket(), '50-69': mkBucket(), '70-84': mkBucket(), '85-100': mkBucket(), 'no-score': mkBucket() };
+  const bandOf = (s) => !Number.isFinite(s) ? 'no-score' : s < 50 ? '<50' : s < 70 ? '50-69' : s < 85 ? '70-84' : '85-100';
+
+  for (const rec of callsIndex.values()) {
+    if (rec.ts < cutoff) continue;
+    const outcome = rec.outcome || 'OPEN';
+    if (rec.source === 'tg-public') tally(pub, outcome);
+    else if (rec.source === 'tg-private') tally(bands[bandOf(rec.score)], outcome);
+  }
+
+  return res.json({
+    windowDays: Math.round(LEADERBOARD_WINDOW_MS / 86400000),
+    note: 'winRate = wins / (wins + losses); open & expired excluded from the denominator',
+    private: buildPrivateStats(),
+    privateScoreBands: Object.fromEntries(Object.entries(bands).map(([k, v]) => [k, clean(v)])),
+    public: clean(pub),
+    gates: {
+      privateMinScore: TG_PRIVATE_MIN_SCORE,
+      privateMinRunnerScore: TG_PRIVATE_MIN_RUNNER_SCORE,
+      privateVerdicts: [...TG_PRIVATE_VERDICTS],
+      adversarialRefute: TG_PRIVATE_ADVERSARIAL,
+      refuteVotes: TG_PRIVATE_REFUTE_VOTES,
+    },
+  });
+});
+
 // Telegram scanner diagnostic: runs the real scan pipeline once and reports
 // each stage's counts + sample data, without actually posting to Telegram.
 // Use this when posts stop appearing to find which gate is rejecting tokens.
@@ -6447,9 +6559,15 @@ app.get('/api/debug/tg-scan', async (req, res) => {
           // Private path: must pass verdict + score + (when required) post-grad gates.
           const hasDexData = !!(top.hasDexData || (top.raw && top.raw._hasDexData));
           const isGrad = !!top.isGraduated;
-          const scorePass = !(TG_PRIVATE_MIN_SCORE > 0)
-            || (Number.isFinite(parsed.score) && parsed.score >= TG_PRIVATE_MIN_SCORE);
-          const postGradPass = !TG_PRIVATE_REQUIRE_POST_GRAD || hasDexData || isGrad;
+          const diagMinScore = parsed.verdict === 'RUNNER CANDIDATE'
+            ? TG_PRIVATE_MIN_RUNNER_SCORE
+            : TG_PRIVATE_MIN_SCORE;
+          const scorePass = !(diagMinScore > 0)
+            || (Number.isFinite(parsed.score) && parsed.score >= diagMinScore);
+          // RUNNER CANDIDATE is exempt from the post-grad gate (see scan path).
+          const postGradPass = !TG_PRIVATE_REQUIRE_POST_GRAD
+            || parsed.verdict === 'RUNNER CANDIDATE'
+            || hasDexData || isGrad;
           const cheapGatesPass = parsed.parseStatus === 'ok'
             && TG_PRIVATE_VERDICTS.has(parsed.verdict)
             && scorePass
