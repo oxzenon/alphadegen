@@ -197,6 +197,10 @@ function dexBreakerOpen() { return Date.now() < dexBreakerOpenUntil; }
 const CALLS_FILE = 'calls.jsonl';
 const OUTCOMES_FILE = 'call-outcomes.jsonl';
 const CALL_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
+// A call must sit below its invalidation MC for this many consecutive grader
+// sweeps (~5min apart) before it's locked as a LOSS. Stops a recoverable −50%
+// wick from being graded as a permanent loss the instant it touches the level.
+const LOSS_CONFIRM_STRIKES = 2;
 const LEADERBOARD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 // Which Telegram stream the public landing-page leaderboard mirrors. Switched
 // from 'tg-public' (trending firehose) to 'tg-private' (the AI-gated premium
@@ -704,14 +708,30 @@ async function gradeOpenCalls() {
             // scorable as a win or a loss. gradeBase is defined above.
             if (mc >= gradeBase * winMultiple) {
               rec.outcome = 'WIN';
+              rec.lossStrikes = 0;
               writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'WIN', peakMc: rec.peakMc, currentMc: mc });
               graded++;
               leaderboardCache = null;
             } else if (mc <= rec.invalidationMc) {
-              rec.outcome = 'LOSS';
-              writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'LOSS', peakMc: rec.peakMc, currentMc: mc });
-              graded++;
-              leaderboardCache = null;
+              // Sustained-breach rule: a single sweep below invalidation is NOT a
+              // loss. Fresh memecoins routinely wick −50% and recover within
+              // minutes — grading on the first touch marked recoverable wicks as
+              // permanent LOSSES and inflated the loss count. Require the breach
+              // to hold across LOSS_CONFIRM_STRIKES consecutive sweeps (~5min
+              // apart) before locking the LOSS.
+              rec.lossStrikes = (rec.lossStrikes || 0) + 1;
+              if (rec.lossStrikes >= LOSS_CONFIRM_STRIKES) {
+                rec.outcome = 'LOSS';
+                writeOutcomeEvent({ id: rec.id, ts: Date.now(), outcome: 'LOSS', peakMc: rec.peakMc, currentMc: mc });
+                graded++;
+                leaderboardCache = null;
+              } else {
+                console.log(`[grader] ${rec.symbol} below invalidation ${tgFormatMc(rec.invalidationMc)} (strike ${rec.lossStrikes}/${LOSS_CONFIRM_STRIKES}) — awaiting confirm`);
+              }
+            } else if (rec.lossStrikes) {
+              // Recovered back above invalidation before confirmation — it was a
+              // wick, not a breakdown. Reset so it isn't held against the call.
+              rec.lossStrikes = 0;
             }
           }
 
@@ -1005,6 +1025,7 @@ function tgBumpPrivateDay() {
   const day = tgTodayUtc();
   if (tgPrivateDay.date !== day) { tgPrivateDay.date = day; tgPrivateDay.count = 0; }
   tgPrivateDay.count++;
+  persistTgDailyState();
 }
 function tgPublicDailyRemaining() {
   const day = tgTodayUtc();
@@ -1015,6 +1036,41 @@ function tgBumpPublicDay() {
   const day = tgTodayUtc();
   if (tgPublicDay.date !== day) { tgPublicDay.date = day; tgPublicDay.count = 0; }
   tgPublicDay.count++;
+  persistTgDailyState();
+}
+
+// ── Durable daily-cap + pacing state ─────────────────────────────────────────
+// The daily caps and the pacing clock are in-memory, so a mid-day redeploy used
+// to reset them to zero — re-opening the full daily cap (burst risk) and zeroing
+// the pacing gap. Persist to app_state (Postgres) so they survive restarts.
+const TG_DAILY_STATE_KEY = 'tg_daily_state';
+function persistTgDailyState() {
+  setAppState(TG_DAILY_STATE_KEY, JSON.stringify({
+    publicDay: tgPublicDay,
+    privateDay: tgPrivateDay,
+    lastPublicPostAt: tgLastPublicPostAt,
+  })).catch(() => {});
+}
+async function hydrateTgDailyState() {
+  try {
+    const raw = await getAppState(TG_DAILY_STATE_KEY);
+    if (!raw) return;
+    const s = JSON.parse(raw);
+    const today = tgTodayUtc();
+    // Only restore counters that belong to the CURRENT UTC day — a stale day's
+    // count must not carry over (that would wrongly suppress today's feed). The
+    // pacing clock is always restored so a redeploy can't bypass the min-gap.
+    if (s.publicDay && s.publicDay.date === today) {
+      tgPublicDay.date = s.publicDay.date; tgPublicDay.count = Number(s.publicDay.count) || 0;
+    }
+    if (s.privateDay && s.privateDay.date === today) {
+      tgPrivateDay.date = s.privateDay.date; tgPrivateDay.count = Number(s.privateDay.count) || 0;
+    }
+    if (Number.isFinite(s.lastPublicPostAt)) tgLastPublicPostAt = s.lastPublicPostAt;
+    console.log(`[tg-state] hydrated caps — public ${tgPublicDay.count}/${TG_PUBLIC_DAILY_CAP}, private ${tgPrivateDay.count}/${TG_PRIVATE_DAILY_CAP}`);
+  } catch (err) {
+    console.warn('[tg-state] hydrate failed:', err && err.message);
+  }
 }
 
 function tgEscapeHtml(s) {
@@ -1382,107 +1438,158 @@ async function scanAndPost() {
     });
     if (ok) {
       tgMarkScanSeen(item.baseTokenAddress);
-      tgBumpPublicDay();
-      publicPosts++;
-      tgLastPublicPostAt = Date.now();
+      tgLastPublicPostAt = Date.now();          // set before bump so it's persisted
       tgLiveness.lastPublicPostAt = Date.now();
+      tgBumpPublicDay();                          // persists caps + pacing clock
+      publicPosts++;
       break; // one public post per scan max — pacing handles the rest
     }
   }
 
-  // ─── Path B: PRIVATE AI CONVICTION ───
-  // Top candidates by rank go through the AI for a real verdict. Only
-  // BULLISH / VERY BULLISH / RUNNER CANDIDATE get posted to the private
-  // channel — this is the premium product surface (sub-10 calls/day,
-  // conviction only). Bearish / neutral verdicts are dropped silently.
+  // ─── Path B: PRIVATE AI CONVICTION (fresh-launch RUNNER track) ───
+  // Each fresh candidate goes through the shared private gate stack. For tokens
+  // <30m old the AI can only emit RUNNER CANDIDATE (BULLISH+ is forbidden that
+  // early); the mature VERY BULLISH conviction track is handled separately by
+  // scanConvictionAndPost(). Bearish / neutral verdicts are dropped silently.
   let privatePosts = 0, evaluated = 0;
   for (const { item } of top) {
-    if (tgAiSeen.has(item.baseTokenAddress)) continue;
     if (tgPrivateDailyRemaining() <= 0) { console.log('[tg-scan] private daily cap hit'); break; }
-    tgMarkAiSeen(item.baseTokenAddress);
-    let summary;
-    try {
-      const result = await generateAiSummary(
-        [item],
-        `Auto-scan call: ${item.name || item.symbol} (${item.symbol}) — CA: ${item.baseTokenAddress}`
-      );
-      summary = result && result.summary;
-      evaluated++;
-    } catch (err) {
-      console.warn(`[tg-scan] AI failed for ${item.symbol}:`, err && err.message);
-      continue;
-    }
-    if (!summary) { console.log(`[tg-scan] ${item.symbol}: no summary from AI`); continue; }
-    const parsed = parseTldr(summary);
-    console.log(`[tg-scan] ${item.symbol}: verdict=${parsed.verdict} score=${parsed.score} parseStatus=${parsed.parseStatus}`);
-    if (parsed.parseStatus !== 'ok') { console.log(`[tg-scan] ${item.symbol}: parseStatus !ok, skip private`); continue; }
-    if (!TG_PRIVATE_VERDICTS.has(parsed.verdict)) {
-      console.log(`[tg-scan] ${item.symbol}: verdict ${parsed.verdict} not conviction-grade, skip private`);
-      continue;
-    }
-    // Score gate — require the AI to ALSO emit a numeric score that clears the
-    // bar. Calls with no score field are dropped, not waved through (no-score =
-    // AI didn't commit to confidence = not conviction). RUNNER CANDIDATEs use a
-    // lower floor because their mature metrics haven't formed yet (see
-    // TG_PRIVATE_MIN_RUNNER_SCORE) — the runner checklist + refute gate them instead.
-    const minScore = parsed.verdict === 'RUNNER CANDIDATE'
-      ? TG_PRIVATE_MIN_RUNNER_SCORE
-      : TG_PRIVATE_MIN_SCORE;
-    if (minScore > 0) {
-      if (!Number.isFinite(parsed.score)) {
-        console.log(`[tg-scan] ${item.symbol}: no numeric score, skip private (min=${minScore})`);
-        continue;
-      }
-      if (parsed.score < minScore) {
-        console.log(`[tg-scan] ${item.symbol}: score ${parsed.score} < ${minScore}, skip private`);
-        continue;
-      }
-    }
-    // Post-grad gate — applies to the CONVICTION track (VERY BULLISH) ONLY.
-    // Conviction calls are graded on mature DEX metrics, so pre-grad / no-DEX
-    // tokens (whose on-chain reality diverges from pump.fun bonding-curve
-    // metadata) are blocked there. RUNNER CANDIDATE is EXEMPT: the runner track
-    // exists precisely to call fresh pre-grad launches BEFORE DEX indexing — and
-    // since the scanner only surfaces fresh sub-$15k pre-grad tokens, requiring
-    // post-grad data here made the private track emit ZERO calls in 30 days.
-    // Runners are still gated by the runner score floor + the adversarial refute.
-    if (TG_PRIVATE_REQUIRE_POST_GRAD && parsed.verdict !== 'RUNNER CANDIDATE') {
-      const hasDexData = !!(item.hasDexData || (item.raw && item.raw._hasDexData));
-      const isGrad = !!item.isGraduated;
-      if (!hasDexData && !isGrad) {
-        console.log(`[tg-scan] ${item.symbol}: pre-grad / no DEX data, skip private (conviction track)`);
-        continue;
-      }
-    }
-    // Adversarial gate (LAST — it's a second Groq call, only spent on candidates
-    // that already cleared every cheap gate). The skeptic must fail to break the
-    // thesis. Fail-closed: any refuter error or majority-refute drops the call.
-    if (TG_PRIVATE_ADVERSARIAL) {
-      let refute;
-      try {
-        refute = await runAdversarialRefute(item, summary);
-      } catch (err) {
-        console.warn(`[tg-scan] ${item.symbol}: refute pass errored, skip private (fail-closed):`, err && err.message);
-        continue;
-      }
-      if (!refute.stands) {
-        console.log(`[tg-scan] ${item.symbol}: REFUTED (${refute.standsVotes}-${refute.refutedVotes}) — ${refute.reason}`);
-        continue;
-      }
-      console.log(`[tg-scan] ${item.symbol}: thesis STANDS (${refute.standsVotes}-${refute.refutedVotes})`);
-    }
-    const ok = await tgPostToChannel({
-      item, summary, parsed,
-      kind: 'private',
-      channelId: process.env.TELEGRAM_PRIVATE_CHANNEL_ID,
-    });
-    if (ok) { privatePosts++; tgBumpPrivateDay(); }
+    const r = await evaluatePrivateCandidate(item, 'tg-scan');
+    if (r.evaluated) evaluated++;
+    if (r.posted) privatePosts++;
   }
 
   console.log(`[tg-scan] ${items.length} items → ${candidates.length} candidates → ${publicPosts} trending public, ${evaluated} AI-eval, ${privatePosts} conviction private`);
   tgLiveness.lastScanAt = Date.now();
   tgLiveness.lastScanResult = { items: items.length, candidates: candidates.length, publicPosts, privatePosts };
   tgLiveness.lastScanError = null;
+}
+
+// Evaluate ONE token through the full private gate stack and post it to the
+// private channel if it survives. Shared by the fresh-launch runner pass
+// (scanAndPost) and the mature conviction pass (scanConvictionAndPost) so both
+// go through byte-identical gates: verdict ∈ TG_PRIVATE_VERDICTS → score floor
+// (runner vs conviction) → post-grad gate (conviction only) → adversarial
+// refute. Returns { evaluated, posted }. Caller owns the daily-cap break.
+async function evaluatePrivateCandidate(item, tag = 'tg-scan') {
+  if (!item || !item.baseTokenAddress) return { evaluated: false, posted: false };
+  if (tgAiSeen.has(item.baseTokenAddress)) return { evaluated: false, posted: false };
+  tgMarkAiSeen(item.baseTokenAddress);
+
+  let summary;
+  try {
+    const result = await generateAiSummary(
+      [item],
+      `Auto-scan call: ${item.name || item.symbol} (${item.symbol}) — CA: ${item.baseTokenAddress}`
+    );
+    summary = result && result.summary;
+  } catch (err) {
+    console.warn(`[${tag}] AI failed for ${item.symbol}:`, err && err.message);
+    return { evaluated: false, posted: false };
+  }
+  if (!summary) { console.log(`[${tag}] ${item.symbol}: no summary from AI`); return { evaluated: true, posted: false }; }
+
+  const parsed = parseTldr(summary);
+  console.log(`[${tag}] ${item.symbol}: verdict=${parsed.verdict} score=${parsed.score} parseStatus=${parsed.parseStatus}`);
+  if (parsed.parseStatus !== 'ok') { console.log(`[${tag}] ${item.symbol}: parseStatus !ok, skip private`); return { evaluated: true, posted: false }; }
+  if (!TG_PRIVATE_VERDICTS.has(parsed.verdict)) {
+    console.log(`[${tag}] ${item.symbol}: verdict ${parsed.verdict} not conviction-grade, skip private`);
+    return { evaluated: true, posted: false };
+  }
+
+  // Score gate — RUNNER CANDIDATE uses a lower floor (mature metrics haven't
+  // formed yet); the runner checklist + refute carry the quality there.
+  const minScore = parsed.verdict === 'RUNNER CANDIDATE' ? TG_PRIVATE_MIN_RUNNER_SCORE : TG_PRIVATE_MIN_SCORE;
+  if (minScore > 0) {
+    if (!Number.isFinite(parsed.score)) { console.log(`[${tag}] ${item.symbol}: no numeric score, skip private (min=${minScore})`); return { evaluated: true, posted: false }; }
+    if (parsed.score < minScore) { console.log(`[${tag}] ${item.symbol}: score ${parsed.score} < ${minScore}, skip private`); return { evaluated: true, posted: false }; }
+  }
+
+  // Post-grad gate — CONVICTION track only; RUNNER CANDIDATE is exempt.
+  if (TG_PRIVATE_REQUIRE_POST_GRAD && parsed.verdict !== 'RUNNER CANDIDATE') {
+    const hasDexData = !!(item.hasDexData || (item.raw && item.raw._hasDexData));
+    const isGrad = !!item.isGraduated;
+    if (!hasDexData && !isGrad) { console.log(`[${tag}] ${item.symbol}: pre-grad / no DEX data, skip private (conviction track)`); return { evaluated: true, posted: false }; }
+  }
+
+  // Adversarial gate (LAST — second Groq call, only on candidates that cleared
+  // every cheap gate). Fail-closed: refuter error or majority-refute drops it.
+  if (TG_PRIVATE_ADVERSARIAL) {
+    let refute;
+    try { refute = await runAdversarialRefute(item, summary); }
+    catch (err) { console.warn(`[${tag}] ${item.symbol}: refute pass errored, skip private (fail-closed):`, err && err.message); return { evaluated: true, posted: false }; }
+    if (!refute.stands) { console.log(`[${tag}] ${item.symbol}: REFUTED (${refute.standsVotes}-${refute.refutedVotes}) — ${refute.reason}`); return { evaluated: true, posted: false }; }
+    console.log(`[${tag}] ${item.symbol}: thesis STANDS (${refute.standsVotes}-${refute.refutedVotes})`);
+  }
+
+  const ok = await tgPostToChannel({
+    item, summary, parsed,
+    kind: 'private',
+    channelId: process.env.TELEGRAM_PRIVATE_CHANNEL_ID,
+  });
+  if (ok) { tgBumpPrivateDay(); return { evaluated: true, posted: true }; }
+  return { evaluated: true, posted: false };
+}
+
+// ── Conviction pass: mature / graduated tokens (VERY BULLISH track) ──────────
+// scanAndPost() only surfaces fresh sub-$15k pre-grad launches → there the AI
+// can ONLY emit RUNNER CANDIDATE (BULLISH+ is forbidden <30m). This second pass
+// pulls pump.fun's HIGHEST market-cap tokens (graduated / near-graduation,
+// DEX-indexed, >30m old) so the AI can issue the flagship VERY BULLISH calls the
+// 70%-win product is built on. Same private gate stack; lower cadence because
+// mature setups evolve slower than fresh launches. Shares the private daily cap.
+// OFF by default — the conviction pass posts VERY BULLISH calls to the LIVE
+// private channel, so it ships dark and is enabled explicitly once you're ready
+// to watch the first calls. Set TG_CONVICTION_ENABLED=true on the host to arm it.
+const TG_CONVICTION_ENABLED = String(process.env.TG_CONVICTION_ENABLED || '').toLowerCase() === 'true';
+const TG_CONVICTION_SCAN_INTERVAL_MS = 10 * 60 * 1000;
+const TG_CONVICTION_AGE_MIN_MS = 30 * 60 * 1000;   // >30m → Track A (BULLISH+) eligible
+const TG_CONVICTION_MCAP_FLOOR = 30_000;            // conviction sweet spot (matches conviction-engine cat 8)
+const TG_CONVICTION_MCAP_CEILING = 3_000_000;       // above this it's mostly priced in
+const TG_CONVICTION_MAX_EVALS = 4;                  // AI budget per pass
+
+async function scanConvictionAndPost() {
+  if (!process.env.TELEGRAM_BOT_TOKEN) return;
+  if (!TG_CONVICTION_ENABLED) return;  // dark until explicitly armed via env
+  if (tgPrivateDailyRemaining() <= 0) { console.log('[tg-conviction] private daily cap hit, skip'); return; }
+
+  let payload;
+  try {
+    payload = await _runFetchAndIngest('pump', '', { pumpSort: 'market_cap' });
+  } catch (err) {
+    console.warn('[tg-conviction] fetch failed:', err && err.message);
+    return;
+  }
+  const items = Array.isArray(payload && payload.items) ? payload.items : [];
+  const now = Date.now();
+  const candidates = [];
+  const rej = { noCa: 0, seen: 0, called: 0, age: 0, noDex: 0, mcap: 0 };
+  for (const item of items) {
+    if (!item || !item.baseTokenAddress) { rej.noCa++; continue; }
+    if (tgAiSeen.has(item.baseTokenAddress)) { rej.seen++; continue; }
+    if (callsByCA.has(item.baseTokenAddress)) { rej.called++; continue; }
+    const ageMs = item.pairCreatedAt ? (now - Number(item.pairCreatedAt)) : null;
+    if (ageMs == null || ageMs < TG_CONVICTION_AGE_MIN_MS) { rej.age++; continue; }   // must be mature (>30m)
+    const hasDexData = !!(item.hasDexData || (item.raw && item.raw._hasDexData));
+    if (!hasDexData && !item.isGraduated) { rej.noDex++; continue; }                  // conviction needs real DEX metrics
+    const mcap = Number(item.fdv || 0);
+    if (mcap < TG_CONVICTION_MCAP_FLOOR || mcap > TG_CONVICTION_MCAP_CEILING) { rej.mcap++; continue; }
+    candidates.push({ item, mcap });
+  }
+  candidates.sort((a, b) => b.mcap - a.mcap);
+  const top = candidates.slice(0, TG_CONVICTION_MAX_EVALS);
+  if (candidates.length === 0) {
+    console.log(`[tg-conviction] rejects: noCa=${rej.noCa} seen=${rej.seen} called=${rej.called} age=${rej.age} noDex=${rej.noDex} mcap=${rej.mcap}`);
+  }
+
+  let posts = 0, evaluated = 0;
+  for (const { item } of top) {
+    if (tgPrivateDailyRemaining() <= 0) { console.log('[tg-conviction] private daily cap hit'); break; }
+    const r = await evaluatePrivateCandidate(item, 'tg-conviction');
+    if (r.evaluated) evaluated++;
+    if (r.posted) posts++;
+  }
+  console.log(`[tg-conviction] ${items.length} items → ${candidates.length} candidates → ${evaluated} AI-eval, ${posts} conviction private`);
 }
 
 function buildLeaderboardPayload() {
@@ -6676,6 +6783,10 @@ app.get('/api/debug/calls', async (req, res) => {
   try { loaded = await loadCallsFromDb(); }
   catch (err) { console.warn('[track-record] loadCallsFromDb failed:', err && err.message); }
 
+  // Restore daily caps + pacing clock so a redeploy can't re-open the cap.
+  try { await hydrateTgDailyState(); }
+  catch (err) { console.warn('[tg-state] hydrate failed:', err && err.message); }
+
   if (loaded > 0) {
     console.log(`[track-record] loaded ${loaded} calls from Postgres`);
   } else {
@@ -6725,6 +6836,64 @@ if (process.env.GMGN_API_KEY) {
   console.log('[gmgn] poller disabled (no GMGN_API_KEY)');
 }
 
+// ── Liveness + win-rate heartbeat ────────────────────────────────────────────
+// tgLiveness was pull-only, so a stalled scanner went unnoticed (the UTC-cap
+// stall is the case in point). This PUSHES an alert when (1) the scan loop dies
+// or (2) the measured private win rate drifts below target. Alert sink is a
+// dedicated monitor channel if configured, else console.error (always logged).
+// State-edge de-duped: a persistent condition pings once, and once on recovery.
+const TG_MONITOR_CHANNEL_ID = process.env.TELEGRAM_MONITOR_CHANNEL_ID || null;
+const TG_HEARTBEAT_INTERVAL_MS = 30 * 60 * 1000;
+const TG_WINRATE_TARGET = 0.55;       // alert if private win rate falls below this…
+const TG_WINRATE_MIN_SAMPLE = 10;     // …once there are at least this many decided calls
+const tgAlertState = { scanStale: false, winRate: false };
+
+async function tgSendAlert(text) {
+  console.error(`[heartbeat][ALERT] ${text}`);
+  if (!TG_MONITOR_CHANNEL_ID) return;
+  try {
+    await tgPostMessage({
+      channelId: TG_MONITOR_CHANNEL_ID,
+      text: `🚨 <b>AlphaDegen monitor</b>\n${tgEscapeHtml(text)}`,
+      disablePreview: true,
+    });
+  } catch (err) {
+    console.warn('[heartbeat] alert post failed:', err && err.message);
+  }
+}
+
+async function tgHeartbeat() {
+  if (!process.env.TELEGRAM_BOT_TOKEN) return;  // scanner disabled → nothing to watch
+  const now = Date.now();
+
+  // 1) Scan-loop liveness — no sweep in 3× the interval ⇒ the loop died or hung.
+  const lastScan = tgLiveness.lastScanAt || tgLiveness.startedAt || 0;
+  const scanStale = lastScan > 0 && (now - lastScan) > (3 * TG_SCAN_INTERVAL_MS);
+  if (scanStale && !tgAlertState.scanStale) {
+    tgAlertState.scanStale = true;
+    const errMsg = tgLiveness.lastScanError ? tgLiveness.lastScanError.message : 'none';
+    await tgSendAlert(`Scanner STALLED — no scan sweep in ${Math.round((now - lastScan) / 60000)}m. Last error: ${errMsg}`);
+  } else if (!scanStale && tgAlertState.scanStale) {
+    tgAlertState.scanStale = false;
+    await tgSendAlert('Scanner RECOVERED — sweeps resumed.');
+  }
+
+  // 2) Private win-rate drift — the self-measuring quality gate.
+  try {
+    const all = buildPrivateStats().all;
+    const decided = all.wins + all.losses;
+    if (decided >= TG_WINRATE_MIN_SAMPLE && all.winRate != null) {
+      if (all.winRate < TG_WINRATE_TARGET && !tgAlertState.winRate) {
+        tgAlertState.winRate = true;
+        await tgSendAlert(`Private win rate ${Math.round(all.winRate * 100)}% is BELOW target ${Math.round(TG_WINRATE_TARGET * 100)}% over ${decided} decided calls — gates may need tightening.`);
+      } else if (all.winRate >= TG_WINRATE_TARGET && tgAlertState.winRate) {
+        tgAlertState.winRate = false;
+        await tgSendAlert(`Private win rate recovered to ${Math.round(all.winRate * 100)}%.`);
+      }
+    }
+  } catch (_) { /* stats unavailable — skip this cycle */ }
+}
+
 // Phase 3: Telegram autonomous scanner. Disabled gracefully when token missing.
 if (process.env.TELEGRAM_BOT_TOKEN) {
   console.log(`[tg-scan] scanner started, interval ${TG_SCAN_INTERVAL_MS / 1000}s`);
@@ -6738,6 +6907,21 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
       tgLiveness.lastScanError = { at: Date.now(), message: `sweep threw: ${err && err.message}` };
     });
   }, TG_SCAN_INTERVAL_MS).unref();
+  // Conviction pass — mature/graduated tokens for the VERY BULLISH track.
+  // Dark until TG_CONVICTION_ENABLED=true (it posts to the live private channel).
+  if (TG_CONVICTION_ENABLED) {
+    console.log(`[tg-conviction] conviction pass ARMED, interval ${TG_CONVICTION_SCAN_INTERVAL_MS / 1000}s`);
+    setTimeout(() => {
+      scanConvictionAndPost().catch(err => console.warn('[tg-conviction] init error:', err && err.message));
+    }, 45000).unref();
+    setInterval(() => {
+      scanConvictionAndPost().catch(err => console.warn('[tg-conviction] sweep error:', err && err.message));
+    }, TG_CONVICTION_SCAN_INTERVAL_MS).unref();
+  } else {
+    console.log('[tg-conviction] conviction pass DISABLED (set TG_CONVICTION_ENABLED=true to arm)');
+  }
+  // Liveness + win-rate heartbeat.
+  setInterval(() => { tgHeartbeat().catch(() => {}); }, TG_HEARTBEAT_INTERVAL_MS).unref();
 } else {
   console.log('[tg-scan] disabled (no TELEGRAM_BOT_TOKEN)');
 }

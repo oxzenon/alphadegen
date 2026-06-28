@@ -1571,6 +1571,95 @@ function setJobSources(list) {
     try { localStorage.setItem('alpha_job_sources', JSON.stringify(cleaned)); } catch (e) {}
 }
 
+// ── Job result filters (client-side) ─────────────────────────────────────────
+// These refine WHAT is shown from the already-fetched set — orthogonal to the
+// source chips (which decide what is fetched). Persisted so prefs stick.
+//   q          : free-text keyword (title / company / tags / tweet text)
+//   remoteOnly : board jobs must be remote (X gig posts pass through)
+//   paidOnly   : board jobs must report a salary
+//   matchSkills: rank by overlap with the user's "My skills" profile
+const JOB_FILTER_KEY = 'alpha_job_filters';
+function getJobFilters() {
+    try {
+        const f = JSON.parse(localStorage.getItem(JOB_FILTER_KEY) || '{}');
+        return {
+            q: typeof f.q === 'string' ? f.q : '',
+            remoteOnly: !!f.remoteOnly,
+            paidOnly: !!f.paidOnly,
+            matchSkills: !!f.matchSkills,
+        };
+    } catch (_) {
+        return { q: '', remoteOnly: false, paidOnly: false, matchSkills: false };
+    }
+}
+function setJobFilters(patch) {
+    const next = { ...getJobFilters(), ...patch };
+    try { localStorage.setItem(JOB_FILTER_KEY, JSON.stringify(next)); } catch (_) {}
+    return next;
+}
+
+// Searchable haystack for a job/tweet item.
+function jobSearchText(item) {
+    const parts = [
+        item.title, item.companyName, item.text, item.location, item.handle,
+        Array.isArray(item.tags) ? item.tags.join(' ') : '',
+        Array.isArray(item.hashtags) ? item.hashtags.join(' ') : '',
+    ];
+    return parts.filter(Boolean).join(' ').toLowerCase();
+}
+
+// Distinct skill tokens from the "My skills" profile. Multi-word skills are also
+// split into words so "Community Manager" matches "community" or "manager".
+function jobSkillTokens() {
+    const raw = (typeof getJobberSkills === 'function' ? getJobberSkills() : []) || [];
+    const toks = new Set();
+    for (const s of raw) {
+        const low = String(s).toLowerCase().trim();
+        if (low.length >= 3) toks.add(low);
+        for (const w of low.split(/[^a-z0-9]+/)) { if (w.length >= 3) toks.add(w); }
+    }
+    return [...toks];
+}
+function jobSkillMatchCount(item, toks) {
+    if (!toks.length) return 0;
+    const hay = jobSearchText(item);
+    let n = 0;
+    for (const t of toks) { if (t && hay.includes(t)) n++; }
+    return n;
+}
+
+// Apply the active filters + (optional) skill ranking to a list of items.
+function applyJobFilters(items) {
+    const f = getJobFilters();
+    let out = Array.isArray(items) ? items.slice() : [];
+    if (f.q) {
+        const q = f.q.toLowerCase();
+        out = out.filter(it => jobSearchText(it).includes(q));
+    }
+    if (f.remoteOnly) {
+        // X gig posts have no remote flag — they're inherently remote-friendly.
+        out = out.filter(it => it._kind !== 'job' || it.remote === true);
+    }
+    if (f.paidOnly) {
+        out = out.filter(it => it._kind !== 'job' || Number(it.salaryMin || 0) > 0 || Number(it.salaryMax || 0) > 0);
+    }
+    // Always annotate match counts (used for the card badge); only re-sort when
+    // the user opts into skill matching, so default chronological order is kept.
+    const toks = jobSkillTokens();
+    out.forEach(it => { it._skillMatch = jobSkillMatchCount(it, toks); });
+    if (f.matchSkills && toks.length) {
+        out.sort((a, b) => (b._skillMatch || 0) - (a._skillMatch || 0));
+    }
+    return out;
+}
+
+// Small badge shown on a card when it overlaps the user's skills profile.
+function jobSkillBadge(j) {
+    const n = j && j._skillMatch;
+    if (!n || n < 1) return '';
+    return `<span class="job-skill-badge" title="Matches ${n} of your skills"><i class="fa-solid fa-wand-magic-sparkles"></i> ${n} skill${n > 1 ? 's' : ''}</span>`;
+}
+
 function escapeJobHtml(s) {
     return String(s == null ? '' : s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -1789,20 +1878,78 @@ function renderJobs(items, fetchedAt, cached, errors = {}) {
         main.appendChild(pillsRow);
     }
 
-    if (!items.length) {
-        const empty = document.createElement('div');
-        empty.className = 'jobber-empty';
-        empty.innerHTML = `
-            <div class="ai-empty-icon">✦</div>
-            <h4>No results found yet</h4>
-            <p>Scanning ${escapeJobHtml(sources.map(s => JOB_SOURCE_LABELS[s]).join(', '))}. Toggle sources above, or hit Refresh.</p>`;
-        main.appendChild(empty);
-    } else {
+    // ── Result filter bar (search + skill-match / remote / paid) ──
+    const f = getJobFilters();
+    const filterBar = document.createElement('div');
+    filterBar.className = 'job-filter-bar';
+    filterBar.innerHTML = `
+        <input type="text" class="job-filter-search" id="jobFilterSearch"
+               placeholder="Filter by role, company, tag…" value="${escapeJobHtml(f.q)}" />
+        <div class="job-filter-toggles">
+            <button class="job-filter-toggle${f.matchSkills ? ' active' : ''}" data-filter="matchSkills" aria-pressed="${f.matchSkills}">
+                <i class="fa-solid fa-wand-magic-sparkles"></i> Match my skills
+            </button>
+            <button class="job-filter-toggle${f.remoteOnly ? ' active' : ''}" data-filter="remoteOnly" aria-pressed="${f.remoteOnly}">
+                <i class="fa-solid fa-house-laptop"></i> Remote
+            </button>
+            <button class="job-filter-toggle${f.paidOnly ? ' active' : ''}" data-filter="paidOnly" aria-pressed="${f.paidOnly}">
+                <i class="fa-solid fa-sack-dollar"></i> Paid
+            </button>
+        </div>
+        <span class="job-filter-count" id="jobFilterCount"></span>`;
+    main.appendChild(filterBar);
+
+    const gridWrap = document.createElement('div');
+    gridWrap.id = 'jobsGridWrap';
+    main.appendChild(gridWrap);
+
+    // Re-render ONLY the grid from the full fetched set, applying the live
+    // filters. Keeps the search input mounted so it never loses focus mid-type.
+    function refreshJobGrid() {
+        const all = Array.isArray(lastJobItems) && lastJobItems.length ? lastJobItems : items;
+        const visible = applyJobFilters(all);
+        const countEl = document.getElementById('jobFilterCount');
+        if (countEl) countEl.textContent = visible.length === all.length
+            ? `${all.length} results`
+            : `${visible.length} of ${all.length}`;
+        gridWrap.innerHTML = '';
+        if (!visible.length) {
+            const empty = document.createElement('div');
+            empty.className = 'jobber-empty';
+            empty.innerHTML = `
+                <div class="ai-empty-icon">✦</div>
+                <h4>${all.length ? 'No matches for these filters' : 'No results found yet'}</h4>
+                <p>${all.length
+                    ? 'Loosen the filters above or clear the search.'
+                    : 'Scanning ' + escapeJobHtml(sources.map(s => JOB_SOURCE_LABELS[s]).join(', ')) + '. Toggle sources above, or hit Refresh.'}</p>`;
+            gridWrap.appendChild(empty);
+            return;
+        }
         const grid = document.createElement('div');
         grid.className = 'jobs-grid';
-        items.forEach(j => grid.appendChild(j._kind === 'job' ? buildJobBoardCard(j) : buildJobCard(j)));
-        main.appendChild(grid);
+        visible.forEach(j => grid.appendChild(j._kind === 'job' ? buildJobBoardCard(j) : buildJobCard(j)));
+        gridWrap.appendChild(grid);
     }
+    refreshJobGrid();
+
+    // Search: debounced, re-render grid only (input keeps focus).
+    let jobSearchDebounce = null;
+    filterBar.querySelector('#jobFilterSearch')?.addEventListener('input', (e) => {
+        setJobFilters({ q: e.target.value });
+        clearTimeout(jobSearchDebounce);
+        jobSearchDebounce = setTimeout(refreshJobGrid, 180);
+    });
+    // Toggles: flip state, persist, re-render grid only.
+    filterBar.querySelectorAll('.job-filter-toggle').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const key = btn.getAttribute('data-filter');
+            const cur = getJobFilters();
+            const next = setJobFilters({ [key]: !cur[key] });
+            btn.classList.toggle('active', !!next[key]);
+            btn.setAttribute('aria-pressed', String(!!next[key]));
+            refreshJobGrid();
+        });
+    });
 
     // Chip toggles: flip selection, persist, refetch.
     filterRow.querySelectorAll('.job-source-chip').forEach(btn => {
@@ -1858,6 +2005,7 @@ function buildJobCard(j) {
             </div>
             ${dmBadge}
         </div>
+        ${jobSkillBadge(j) ? `<div class="job-skill-row">${jobSkillBadge(j)}</div>` : ''}
         <div class="job-card-text">${escapeJobHtml(truncated)}</div>
         <div class="job-card-tags">
             ${tags.map(t => `<span class="job-tag">${escapeJobHtml(t)}</span>`).join('')}
@@ -1919,6 +2067,7 @@ function buildJobBoardCard(j) {
             </div>
             <span class="job-source-badge job-source-badge-${escapeJobHtml(j._source || 'web3jobs')}">${escapeJobHtml(sourceLabel)}</span>
         </div>
+        ${jobSkillBadge(j) ? `<div class="job-skill-row">${jobSkillBadge(j)}</div>` : ''}
         ${meta ? `<div class="job-board-meta">${meta}</div>` : ''}
         <div class="job-card-tags">
             ${tags.map(t => `<span class="job-tag">${escapeJobHtml(t)}</span>`).join('')}

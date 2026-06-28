@@ -2271,6 +2271,71 @@ body.ai-panel-open .ai-bot {
 }
 .job-source-error i { margin-right: 6px; }
 
+/* Result filter bar (search + skill-match / remote / paid) */
+.job-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    padding: 0 22px 14px;
+}
+.job-filter-search {
+    flex: 1 1 220px;
+    min-width: 180px;
+    background: var(--bg-elevated, rgba(255,255,255,0.03));
+    border: 1px solid var(--border-light);
+    color: var(--text-primary, #e6edf3);
+    font-size: 0.82rem;
+    padding: 8px 14px;
+    border-radius: 10px;
+    outline: none;
+    transition: border-color 0.18s ease;
+}
+.job-filter-search:focus { border-color: var(--green-primary); }
+.job-filter-search::placeholder { color: var(--text-muted, #6b7a8d); }
+.job-filter-toggles { display: flex; flex-wrap: wrap; gap: 8px; }
+.job-filter-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    border: 1px solid var(--border-light);
+    color: var(--text-secondary, #9fb3c8);
+    font-size: 0.76rem;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 20px;
+    cursor: pointer;
+    transition: border-color 0.18s ease, color 0.18s ease, background 0.18s ease;
+}
+.job-filter-toggle:hover { border-color: rgba(57,255,136,0.4); }
+.job-filter-toggle.active {
+    background: rgba(57,255,136,0.1);
+    border-color: var(--green-primary);
+    color: var(--green-primary);
+}
+.job-filter-count {
+    font-size: 0.74rem;
+    color: var(--text-muted, #6b7a8d);
+    margin-left: auto;
+    white-space: nowrap;
+}
+
+/* Skill-match badge on cards */
+.job-skill-row { padding: 0 16px; margin: -2px 0 8px; }
+.job-skill-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 3px 9px;
+    border-radius: 20px;
+    background: rgba(57,255,136,0.12);
+    border: 1px solid rgba(57,255,136,0.4);
+    color: var(--green-primary, #39ff88);
+}
+
 /* Board-job card extras (Web3 Jobs / LinkedIn) */
 .job-source-badge {
     font-size: 0.66rem;
