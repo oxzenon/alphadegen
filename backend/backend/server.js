@@ -1256,9 +1256,17 @@ function tgFormatTrendingMessage({ item }) {
 
   const caBlock = ca ? `CA: <code>${tgEscapeHtml(ca)}</code>` : '';
 
+  // GMGN smart-money source gets a distinct header + a "who's buying" line.
+  const isGmgn = Number(item._gmgnBuyers) > 0;
+  const header = isGmgn ? `🐋 <b>SMART MONEY IS BUYING</b>` : `🚀 <b>FRESH LAUNCH ON PUMP.FUN</b>`;
+  const smartLine = isGmgn
+    ? `🧠 ${item._gmgnBuyers} smart-money wallets bought${item._gmgnUsd > 0 ? ` · ${tgFormatMc(item._gmgnUsd)} in` : ''} (GMGN-classified)`
+    : null;
+
   return [
-    `🚀 <b>FRESH LAUNCH ON PUMP.FUN</b>`,
+    header,
     `<b>$${sym}</b> — ${name}`,
+    smartLine,
     statsLine || null,
     metaLine,
     socialLine ? `Socials: ${socialLine}` : null,
@@ -1688,6 +1696,86 @@ async function scanConvictionAndPost() {
   console.log(`[tg-conviction] ${items.length} items → ${candidates.length} candidates → ${evaluated} AI-eval, ${posts} conviction private`);
 }
 
+// ── GMGN smart-money trending → PUBLIC channel ───────────────────────────────
+// Second source for the public feed alongside the pump.fun firehose. Tokens that
+// multiple GMGN-classified smart-money wallets are buying RIGHT NOW are trending
+// by definition. Shares the public daily cap + pacing clock (tgLastPublicPostAt)
+// so total public volume stays controlled. Gated on GMGN_API_KEY.
+const TG_GMGN_SCAN_INTERVAL_MS = 6 * 60 * 1000;
+const TG_GMGN_MIN_BUYERS = 2;   // require ≥2 distinct smart-money buyers on the CA
+async function scanGmgnTrendingAndPost() {
+  if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_PUBLIC_CHANNEL_ID) return;
+  if (!process.env.GMGN_API_KEY || gmgnBreakerOpen()) return;
+  if (tgPublicDailyRemaining() <= 0) return;
+  if (tgLastPublicPostAt > 0 && Date.now() - tgLastPublicPostAt < TG_PUBLIC_MIN_GAP_MS) return; // pace
+
+  let trades;
+  try { trades = await fetchSmartmoneyBuys({ chain: 'sol', side: 'buy', limit: 30 }); }
+  catch (err) { console.warn('[tg-gmgn] fetch failed:', err && err.message); return; }
+
+  // Aggregate by CA: distinct smart-money buyers + total USD bought.
+  const agg = new Map();
+  for (const t of (trades || [])) {
+    const ca = t && t.base_address;
+    if (!ca || GMGN_BLOCKLIST.has(ca) || tgScanSeen.has(ca) || callsByCA.has(ca)) continue;
+    const a = agg.get(ca) || { ca, symbol: (t.base_token && t.base_token.symbol) || '', buyers: new Set(), usd: 0 };
+    if (t.maker) a.buyers.add(t.maker);
+    a.usd += Number(t.amount_usd) || 0;
+    agg.set(ca, a);
+  }
+  const ranked = [...agg.values()]
+    .filter(a => a.buyers.size >= TG_GMGN_MIN_BUYERS)
+    .sort((x, y) => (y.buyers.size - x.buyers.size) || (y.usd - x.usd));
+  if (!ranked.length) return;
+
+  // Enrich the top candidates via one DexScreener batch; post the first with data.
+  const top = ranked.slice(0, 5);
+  let pair = null, chosen = null;
+  try {
+    const url = `https://api.dexscreener.com/latest/dex/tokens/${top.map(a => a.ca).join(',')}`;
+    const r = await fetch(url, { timeout: 12000, headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
+    noteDexResponse(r.status);
+    if (r.ok) {
+      const data = await r.json();
+      const byCa = new Map();
+      for (const p of (Array.isArray(data.pairs) ? data.pairs : [])) {
+        const ad = p && p.baseToken && p.baseToken.address;
+        if (!ad) continue;
+        const liq = Number(p.liquidity && p.liquidity.usd || 0);
+        const prev = byCa.get(ad);
+        if (!prev || liq > Number(prev.liquidity && prev.liquidity.usd || 0)) byCa.set(ad, p);
+      }
+      for (const a of top) { const p = byCa.get(a.ca); if (p) { pair = p; chosen = a; break; } }
+    }
+  } catch (err) { console.warn('[tg-gmgn] dex enrich failed:', err && err.message); }
+  if (!pair || !chosen) return;
+
+  const item = {
+    baseTokenAddress: chosen.ca,
+    symbol: (pair.baseToken && pair.baseToken.symbol) || chosen.symbol || '?',
+    name: (pair.baseToken && pair.baseToken.name) || chosen.symbol || 'Unknown',
+    chainId: pair.chainId || 'solana',
+    fdv: Number(pair.fdv || pair.marketCap || 0),
+    liquidityUsd: Number(pair.liquidity && pair.liquidity.usd || 0),
+    volume24h: Number(pair.volume && pair.volume.h24 || 0),
+    priceUsd: pair.priceUsd || null,
+    pairCreatedAt: pair.pairCreatedAt || null,
+    priceChange: pair.priceChange || null,
+    txns: pair.txns || null,
+    hasDexData: true,
+    _gmgnBuyers: chosen.buyers.size,
+    _gmgnUsd: Math.round(chosen.usd),
+  };
+  const ok = await tgPostToChannel({ item, kind: 'public', channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID });
+  if (ok) {
+    tgMarkScanSeen(chosen.ca);
+    tgLastPublicPostAt = Date.now();
+    tgLiveness.lastPublicPostAt = Date.now();
+    tgBumpPublicDay();
+    console.log(`[tg-gmgn] posted ${item.symbol} — ${chosen.buyers.size} smart-money buyers, $${Math.round(chosen.usd)}`);
+  }
+}
+
 function buildLeaderboardPayload() {
   const now = Date.now();
   const cutoff = now - LEADERBOARD_WINDOW_MS;
@@ -2097,7 +2185,7 @@ VERY BULLISH (95-100, Gate 6+/7) → 2-3% | BULLISH (85-94, Gate 5+/7) → 1-2% 
 OVERRIDE — cap LEVEL at NEUTRAL and size "AVOID / <0.5% lottery" if ANY: rug score ≥50, HONEYPOT_PATTERN, WASH_TRADING_HIGH_CONFIDENCE, MICRO_LIQUIDITY (<$500), MASS_SELL_DUMP (>80% sells), OR LP not locked AND age >30m. Apply OVERRIDE before sentiment mapping.
 
 ═ CONTRADICTION-FREE LOGIC (inviolable, in order):
-1. LP unlocked → rug risk ≥ MEDIUM, always. 2. LP unknown → treat as not locked. 3. Dev % unknown or >5% → rug ≥ MEDIUM. 4. Not renounced → flag "dev retains control". 5. Age <30m + no socials + BSR <1.0 → AVOID. 6. Score >75 but rug >50 → cap NEUTRAL. 7. BULLISH+ needs high conviction AND low rug — never bullish on a structurally rugged setup. 8. Jupiter UNLISTED + age >30m → legitimacy risk. 9. Jupiter STRICT partially offsets unknown LP but never removes rug risk. 10. Insiders >5 OR top holder >20% → concentration risk. 11. Age <1m → ALWAYS NEUTRAL. 12. Age 1-30m → Track B only (RUNNER/NEUTRAL/BEARISH/AVOID); BULLISH+ forbidden. 13. Age 30m-2h → Track A eligible. 14. Age 6-24h → BULLISH+ needs LORE showing a >5k-follower KOL pickup in the last 6h, else max NEUTRAL. 15. Age >24h → BULLISH+ needs a project tweet in the last 6h AND h1 >+20%, else max NEUTRAL.
+1. LP unlocked → rug risk ≥ MEDIUM, always. 2. LP unknown → treat as not locked. 3. Dev % unknown or >5% → rug ≥ MEDIUM. 4. Not renounced → flag "dev retains control". 5. Age <30m + no socials + BSR <1.0 → AVOID. 6. Score >75 but rug >50 → cap NEUTRAL. 7. BULLISH+ needs high conviction AND low rug — never bullish on a structurally rugged setup. 8. Jupiter UNLISTED + age >30m → legitimacy risk. 9. Jupiter STRICT partially offsets unknown LP but never removes rug risk. 10. Insiders >5 OR top holder >20% → concentration risk. 11. Age <1m → ALWAYS NEUTRAL. 12. Age 1-30m → Track B only (RUNNER/NEUTRAL/BEARISH/AVOID); BULLISH+ forbidden. 13. Age 30m-2h → Track A eligible. 14. Age 6-24h → BULLISH+ needs LORE showing a >5k-follower KOL pickup in the last 6h, else max NEUTRAL. 15. Age >24h → BULLISH+ needs a project tweet in the last 6h AND h1 >+20%, else max NEUTRAL. 16. DEV TRACK RECORD SERIAL_RUGGER → cap verdict at NEUTRAL and flag the dev's rug history in STRUCTURE, no exceptions. PROVEN dev (multiple graduated) → a genuine positive, cite it in NARRATIVE and it can support (not create) a BULLISH+ call. UNPROVEN/unavailable → neutral, don't penalize.
 
 ═ TRACK A SETUP GATE (required for BULLISH+, age >30m; count N/7, need ≥5 for BULLISH / ≥6 for VERY BULLISH; below 5 → max MODERATELY BULLISH regardless of score):
 1. BSR ≥1.5  2. Vol/Liq ≥2.0  3. Liq/MC ≥5%  4. LP locked OR age >24h still intact  5. Stage ∈ {GOLDEN_WINDOW, TREND_CONFIRMATION}  6. Rug score <40  7. LORE non-empty (real narrative/tweets/KOL) OR exceptional on-chain (BSR >2.5 AND vol/liq >4).
@@ -2184,6 +2272,48 @@ function buildLoreIntelBlock(t) {
   }
 
   return lines.join('\n');
+}
+
+// ── Dev-address track record (conviction signal) ─────────────────────────────
+// Given the creator wallet of a pump.fun token, pull the dev's PRIOR launches and
+// summarize their track record. A dev whose last 5 coins all rugged is a very
+// different bet from one who's graduated multiple runners — this feeds straight
+// into the conviction analysis. Cached 30m; fails soft (returns null).
+const devHistoryCache = new Map();
+const DEV_HISTORY_TTL_MS = 30 * 60 * 1000;
+async function fetchDevHistory(devAddress) {
+  if (!devAddress) return null;
+  const cached = cacheGet(devHistoryCache, devAddress);
+  if (cached) return cached.payload;
+  try {
+    const url = `https://frontend-api-v3.pump.fun/coins/user-created-coins/${encodeURIComponent(devAddress)}?offset=0&limit=50&includeNsfw=false`;
+    const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json', 'Cache-Control': 'no-cache' }, timeout: 10000 });
+    if (!r.ok) return null;
+    const arr = await r.json().catch(() => null);
+    const coins = Array.isArray(arr) ? arr : (arr && Array.isArray(arr.coins) ? arr.coins : []);
+    if (!coins.length) return null;
+    const total = coins.length;
+    const graduated = coins.filter(c => c.complete || c.raydium_pool).length;
+    // Dead/abandoned proxy: not graduated AND bonding-curve MC fizzled under $5k.
+    const dead = coins.filter(c => !(c.complete || c.raydium_pool) && Number(c.usd_market_cap || 0) < 5000).length;
+    const bestMc = coins.reduce((m, c) => Math.max(m, Number(c.usd_market_cap || 0)), 0);
+    const graduatedPct = Math.round((graduated / total) * 100);
+    let rating, reason;
+    if (total >= 3 && graduated >= 2)              { rating = 'PROVEN';        reason = `${graduated}/${total} graduated, best ${tgFormatMc(bestMc)}`; }
+    else if (total >= 3 && dead / total >= 0.7)    { rating = 'SERIAL_RUGGER'; reason = `${dead}/${total} prior launches dead/abandoned`; }
+    else if (graduated >= 1)                       { rating = 'MIXED';         reason = `${graduated}/${total} graduated, best ${tgFormatMc(bestMc)}`; }
+    else                                           { rating = 'UNPROVEN';      reason = `${total} prior launches, none graduated`; }
+    const payload = { total, graduated, graduatedPct, dead, bestMc, rating, reason };
+    cacheSet(devHistoryCache, devAddress, { payload }, DEV_HISTORY_TTL_MS);
+    return payload;
+  } catch (_) {
+    return null;
+  }
+}
+function buildDevHistoryBlock(t) {
+  const d = t.devHistory;
+  if (!d) return 'DEV TRACK RECORD: unavailable (creator wallet unresolved or no prior pump.fun launches).';
+  return `DEV TRACK RECORD (creator wallet's prior pump.fun launches — weight heavily): ${d.rating} — ${d.reason}. Launches: ${d.total}, graduated: ${d.graduated} (${d.graduatedPct}%), dead/abandoned: ${d.dead}, best MC: ${tgFormatMc(d.bestMc)}.`;
 }
 
 function buildAiPrompt(tokens, query) {
@@ -2379,7 +2509,9 @@ SOCIAL & LEGITIMACY
   Jupiter Tier: ${jupTier}
   ${t.description ? `Dex Description: "${t.description.slice(0, 280).replace(/\n/g, ' ')}${t.description.length > 280 ? '...' : ''}"` : ''}
 
-${buildLoreIntelBlock(t)}`;
+${buildLoreIntelBlock(t)}
+
+${buildDevHistoryBlock(t)}`;
   }).join('\n\n');
 
   return `QUERY: "${query}"
@@ -2751,6 +2883,16 @@ function detectAnalysisIssues(text, token) {
 }
 
 async function generateAiSummary(tokens, query) {
+  // Enrich with the dev's prior-launch track record (cheap + cached) so the AI
+  // can weight a serial rugger vs a proven dev. Only for tokens carrying a
+  // creator wallet (pump.fun); fails soft.
+  if (Array.isArray(tokens)) {
+    await Promise.all(tokens.map(async (t) => {
+      if (t && t.devAddress && !t.devHistory) {
+        try { t.devHistory = await fetchDevHistory(t.devAddress); } catch (_) {}
+      }
+    }));
+  }
   const userContent = buildAiPrompt(tokens, query);
   // Each token gets a full TL;DR + 6-section body capped at 250 words (~350-400
   // tokens of output), so 1000 is ample for a single token and saves ~400 tokens
@@ -3634,6 +3776,9 @@ async function _runFetchAndIngest(source, q, opts = {}) {
           // Pump.fun bonding-curve metadata the prompt + rug-risk read directly.
           replyCount: Number(pump.reply_count || 0),
           isGraduated: !!pump.complete,
+          // Dev wallet that created this pump.fun coin — used to pull the dev's
+          // prior-launch track record into the conviction analysis (fetchDevHistory).
+          devAddress: pump.creator || null,
           // Pre-grad tokens have no DEX data yet; this flag tells the prompt
           // builder + downstream filters whether they should believe $0 liq.
           hasDexData: !!p._hasDexData,
@@ -6978,6 +7123,13 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
     }, TG_CONVICTION_SCAN_INTERVAL_MS).unref();
   } else {
     console.log('[tg-conviction] conviction pass DISABLED (set TG_CONVICTION_ENABLED=true to arm)');
+  }
+  // GMGN smart-money trending → public feed (second source alongside pump.fun).
+  if (process.env.GMGN_API_KEY) {
+    console.log('[tg-gmgn] smart-money public source armed');
+    setInterval(() => {
+      scanGmgnTrendingAndPost().catch(err => console.warn('[tg-gmgn] sweep error:', err && err.message));
+    }, TG_GMGN_SCAN_INTERVAL_MS).unref();
   }
   // Liveness + win-rate heartbeat.
   setInterval(() => { tgHeartbeat().catch(() => {}); }, TG_HEARTBEAT_INTERVAL_MS).unref();
