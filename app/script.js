@@ -1723,7 +1723,7 @@ function fetchJobs(silent = false) {
             <div class="loading-container">
                 <div class="loading-spinner"></div>
                 <div>Scanning job sources…</div>
-                <div style="margin-top:8px;font-size:0.8rem;color:var(--text-muted)">${escapeJobHtml(sources.map(s => JOB_SOURCE_LABELS[s]).join(' · '))} — usually 20–40s</div>
+                <div style="margin-top:8px;font-size:0.8rem;color:var(--text-muted)">${escapeJobHtml(sources.map(s => JOB_SOURCE_LABELS[s]).join(' · '))} — usually 5–15s</div>
             </div>`;
     }
 

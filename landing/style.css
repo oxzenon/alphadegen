@@ -58,6 +58,13 @@ html{
   scroll-behavior: smooth;
 }
 
+/* Global horizontal-overflow guard. Previously only applied below 400px, so
+   between 400-768px any too-wide element (hero, terminal card, stat rows) forced
+   a horizontal scroll / clipped content at the right edge. Applying it at all
+   widths keeps the page locked to the viewport; the component fixes below make
+   the content actually fit rather than just hiding the overflow. */
+html, body { overflow-x: hidden; max-width: 100%; }
+
 /* Lightweight reveal-on-scroll animation (performant) */
 .reveal{
   opacity: 0;
@@ -184,16 +191,76 @@ html{
 }
 
 /* mobile view  */
-@media (max-width: 768px) {
-  .nav-links {
-    display: none;
-  }
+/* Hamburger button — hidden on desktop, shown on mobile. The mobile-only
+   "Launch App" link inside the nav dropdown is likewise desktop-hidden. */
+.nav-toggle {
+  display: none;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  width: 40px;
+  height: 40px;
+  padding: 8px;
+  background: transparent;
+  border: 1px solid var(--text-secondary);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.nav-toggle span {
+  display: block;
+  height: 2px;
+  width: 100%;
+  background: #fff;
+  border-radius: 2px;
+  transition: transform .2s ease, opacity .2s ease;
+}
+.navbar.nav-open .nav-toggle span:nth-child(1) { transform: translateY(7px) rotate(45deg); }
+.navbar.nav-open .nav-toggle span:nth-child(2) { opacity: 0; }
+.navbar.nav-open .nav-toggle span:nth-child(3) { transform: translateY(-7px) rotate(-45deg); }
+.nav-mobile-cta { display: none; }
 
-  /* With nav-links hidden, push logo to the left edge and CTA buttons to the right */
+@media (max-width: 768px) {
+  /* Logo left, hamburger right. CTA buttons collapse into the dropdown menu. */
   .navbar {
     justify-content: space-between;
     gap: 16px;
     padding: 6px 16px;
+    position: sticky;
+    top: 0;
+    z-index: 100;
+  }
+  .nav-toggle { display: flex; }
+  .cta-buttons { display: none; }
+
+  /* nav-links become a full-width dropdown revealed by the hamburger. */
+  .nav-links {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    flex-direction: column;
+    gap: 0;
+    background: var(--bg-navbar);
+    border-bottom: 1px solid var(--text-secondary);
+    box-shadow: 0 12px 24px rgba(0,0,0,0.4);
+  }
+  .navbar.nav-open .nav-links { display: flex; }
+  .nav-links a {
+    padding: 14px 20px;
+    border-top: 1px solid rgba(255,255,255,0.06);
+    font-size: 15px;
+  }
+  .nav-mobile-cta {
+    display: block;
+    margin: 12px 20px 16px;
+    padding: 12px 20px !important;
+    text-align: center;
+    background: var(--green-primary);
+    color: #04120a !important;
+    font-weight: 700;
+    border-radius: 10px;
+    border-top: none !important;
   }
 }
 
@@ -2967,4 +3034,42 @@ footer {
   .leaderboard-head h2 { font-size: 28px; }
   .lb-stat-value { font-size: 30px; }
   .lb-card { padding: 18px 16px; }
+}
+
+/* ── Mobile fit-to-viewport (hero + terminal overflow fix) ─────────────────── */
+@media (max-width: 768px) {
+  .hero-inner { padding-left: 16px; padding-right: 16px; box-sizing: border-box; overflow: hidden; }
+  .grid { display: grid !important; grid-template-columns: 1fr !important; gap: 24px; width: 100%; }
+  .left, .right, .left-content { max-width: 100%; min-width: 0; box-sizing: border-box; }
+  .glitch-text { font-size: clamp(30px, 8vw, 44px); line-height: 1.15; overflow-wrap: anywhere; }
+  .buttons { flex-direction: column; align-items: stretch; width: 100%; }
+  .buttons > * , .app-2-btn, .scanner-btn { width: 100%; box-sizing: border-box; }
+  /* Terminal / feed card: contain to viewport; inner metric rows scroll internally
+     instead of pushing the whole page wider than the screen. */
+  .right, .right > * { max-width: 100%; box-sizing: border-box; }
+  .right [class*="tab"], .right [class*="stat"], .right [class*="row"] { min-width: 0; }
+}
+
+/* ── Mobile overflow: stop terminal's wide rows from stretching the hero grid ── */
+@media (max-width: 768px) {
+  .hero-inner > .grid { grid-template-columns: 1fr !important; }
+  .grid > .left, .grid > .right { min-width: 0 !important; max-width: 100% !important; }
+  .left-content h1 { font-size: clamp(24px, 7vw, 30px) !important; overflow-wrap: anywhere; }
+  /* Terminal tab row + stat-card row scroll INSIDE the card, not the page */
+  .right-head-btn { overflow-x: auto; flex-wrap: nowrap; min-width: 0; -webkit-overflow-scrolling: touch; }
+  .token-card { overflow-x: auto; flex-wrap: nowrap; min-width: 0; max-width: 100%; box-sizing: border-box; }
+  .live-feed, .live-feed * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+}
+
+/* ── Mobile hero: id-scoped so it always wins the specificity battle ───────── */
+@media (max-width: 768px) {
+  #Home, #Home .hero-inner, #Home .grid, #Home .left, #Home .left-content {
+    max-width: 100% !important; min-width: 0 !important; box-sizing: border-box;
+  }
+  #Home .grid { grid-template-columns: 1fr !important; }
+  #Home h1 { font-size: clamp(22px, 6.5vw, 30px) !important; line-height: 1.15; overflow-wrap: anywhere; }
+  #Home .buttons { flex-direction: column; width: 100%; }
+  #Home .buttons > *, #Home .app-2-btn, #Home .scanner-btn {
+    width: 100% !important; max-width: 100% !important; box-sizing: border-box; text-align: center;
+  }
 }

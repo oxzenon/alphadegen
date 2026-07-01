@@ -934,3 +934,27 @@ setInterval(() => {
   load();
   setInterval(load, 60_000);
 })();
+
+// ── Mobile nav (hamburger) ───────────────────────────────────────────────────
+// nav-links are hidden on mobile; the hamburger toggles a dropdown. Closes on
+// link tap, on Escape, and on outside click so it never traps the user.
+(function mobileNav() {
+  const navbar = document.querySelector('.navbar');
+  const toggle = document.getElementById('navToggle');
+  const links = document.getElementById('navLinks');
+  if (!navbar || !toggle || !links) return;
+
+  const setOpen = (open) => {
+    navbar.classList.toggle('nav-open', open);
+    toggle.setAttribute('aria-expanded', String(open));
+  };
+  toggle.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setOpen(!navbar.classList.contains('nav-open'));
+  });
+  links.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setOpen(false)));
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setOpen(false); });
+  document.addEventListener('click', (e) => {
+    if (navbar.classList.contains('nav-open') && !navbar.contains(e.target)) setOpen(false);
+  });
+})();

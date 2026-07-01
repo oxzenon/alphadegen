@@ -123,6 +123,31 @@ const GROQ_MODELS = [
   'openai/gpt-oss-20b',       // Fallback — production, fast, lighter
 ];
 
+// ── OpenRouter (overflow provider) ───────────────────────────────────────────
+// OpenRouter is a SEPARATE quota pool from Groq, used as the fallback when Groq
+// hits its daily/minute cap — so the AI surface degrades to "a bit slower",
+// never to the non-AI summary. OpenAI-compatible API, so the call mirrors Groq.
+// Defaults to FREE models (:free suffix). Free tier = 50 req/day (1000 after a
+// one-time $10 credit purchase), 20 RPM. Swap to cheap PAID model IDs (drop the
+// :free suffix) via OPENROUTER_MODELS env for no platform rate limit.
+// Override the list with OPENROUTER_MODELS="modelA,modelB" (comma-separated).
+const OPENROUTER_MODELS = (process.env.OPENROUTER_MODELS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+// Validated against the live OpenRouter /models list. :free model IDs churn —
+// if these 400, update via the OPENROUTER_MODELS env (no redeploy of code needed).
+const OPENROUTER_MODELS_DEFAULT = [
+  'meta-llama/llama-3.3-70b-instruct:free',     // matches Groq primary's behaviour
+  'qwen/qwen3-next-80b-a3b-instruct:free',      // strong 80B instruct, good format adherence
+  'nousresearch/hermes-3-llama-3.1-405b:free',  // heavyweight final fallback
+];
+function getOpenRouterModels() {
+  return OPENROUTER_MODELS.length ? OPENROUTER_MODELS : OPENROUTER_MODELS_DEFAULT;
+}
+function getOpenRouterApiKey() {
+  const k = (process.env.OPENROUTER_API_KEY || '').trim();
+  return (k && !/^your_/i.test(k)) ? k : '';
+}
+
 // Primary + backup Groq API keys. We rotate to the backup on auth/quota
 // failures (401/403/429) so a single key getting throttled or revoked
 // doesn't take the whole AI surface down. Backup is OPTIONAL — if it's
@@ -153,43 +178,70 @@ function isGroqKeyRotateStatus(status) {
 }
 const REASONING_MODEL_RE = /deepseek|qwq|qwen3/i;
 
-// ── Groq TPM throttle ────────────────────────────────────────────────────────
-// Free-tier llama-3.3-70b is capped at 12,000 tokens/min. The scanner fires many
+// ── TPM throttle ─────────────────────────────────────────────────────────────
+// Free-tier llama-3.3-70b is capped at ~12,000 tokens/min. The scanner fires many
 // completions back-to-back, which bursts past the cap → 429 → key rotation
-// (useless when the backup shares the org quota) → full AI fallback. This spreads
-// calls so the rolling 60s token usage stays under a safe budget. GROQ_TPM_BUDGET
-// can be raised via env once you're on a paid tier (Dev tier is 100k+ TPM).
-const GROQ_TPM_BUDGET = Number(process.env.GROQ_TPM_BUDGET) || 10000; // headroom under the 12k hard cap
-const groqCallLog = [];            // rolling [{ at, tokens }] within the last 60s
-let groqThrottleChain = Promise.resolve();
-function groqRecentTokens(now) {
-  const cutoff = now - 60000;
-  while (groqCallLog.length && groqCallLog[0].at < cutoff) groqCallLog.shift();
-  let sum = 0;
-  for (const e of groqCallLog) sum += e.tokens;
-  return sum;
-}
-// Serialized gate: concurrent callers queue in order; each waits until adding its
-// estimated tokens keeps the rolling 60s usage under budget, then records them.
-async function groqThrottle(estTokens) {
-  const prior = groqThrottleChain;
-  let release;
-  groqThrottleChain = new Promise(r => { release = r; });
-  try {
-    await prior;
-    while (groqCallLog.length) {
-      const now = Date.now();
-      const used = groqRecentTokens(now);
-      if (used + estTokens <= GROQ_TPM_BUDGET) break;
-      const waitMs = Math.min(15000, Math.max(500, 60000 - (now - groqCallLog[0].at)));
-      console.log(`[groq] TPM throttle — ${used}/${GROQ_TPM_BUDGET} tok used, waiting ${Math.round(waitMs / 1000)}s`);
-      await new Promise(r => setTimeout(r, waitMs));
-    }
-    groqCallLog.push({ at: Date.now(), tokens: estTokens });
-  } finally {
-    release();
+// (useless when the backup shares the org quota) → full AI fallback. The throttle
+// spreads calls so the rolling 60s token usage stays under a safe budget.
+//
+// createThrottle() returns an independent throttle (own rolling log + serialized
+// admission queue). reserve(est) parks the caller until there's room, records an
+// estimate, and returns settle(actual): call it after the request with the REAL
+// usage.total_tokens on success, or 0 on failure. This corrects the reservation
+// to the actual cost and ROLLS BACK failed attempts — otherwise a 429/timeout
+// would permanently eat budget and starve the next caller (a compounding spiral).
+// Groq and OpenRouter get SEPARATE throttles: OpenRouter is a different quota
+// pool, so the fallback must not queue behind Groq's own backlog.
+const GROQ_TPM_BUDGET = Number(process.env.GROQ_TPM_BUDGET) || 10000;          // headroom under the 12k cap
+const OPENROUTER_TPM_BUDGET = Number(process.env.OPENROUTER_TPM_BUDGET) || 30000; // overflow pool, light pacing only
+function createThrottle(label, getBudget) {
+  const log = [];               // rolling [{ at, tokens }] within the last 60s
+  let chain = Promise.resolve();
+  function recent(now) {
+    const cutoff = now - 60000;
+    while (log.length && log[0].at < cutoff) log.shift();
+    let sum = 0;
+    for (const e of log) sum += e.tokens;
+    return sum;
   }
+  async function reserve(estTokens) {
+    const budget = getBudget();
+    const prior = chain;
+    let release;
+    chain = new Promise(r => { release = r; });
+    let entry = null;
+    try {
+      await prior;
+      while (log.length) {
+        const now = Date.now();
+        const used = recent(now);
+        if (used + estTokens <= budget) break;
+        const waitMs = Math.min(15000, Math.max(500, 60000 - (now - log[0].at)));
+        console.log(`[${label}] TPM throttle — ${used}/${budget} tok used, waiting ${Math.round(waitMs / 1000)}s`);
+        await new Promise(r => setTimeout(r, waitMs));
+      }
+      entry = { at: Date.now(), tokens: estTokens };
+      log.push(entry);
+    } finally {
+      release();
+    }
+    let settled = false;
+    return function settle(actualTokens) {
+      if (settled || !entry) return;
+      settled = true;
+      if (Number.isFinite(actualTokens) && actualTokens > 0) {
+        entry.tokens = actualTokens;        // correct the estimate to the real cost
+        entry.at = Date.now();
+      } else {
+        const i = log.indexOf(entry);       // failure → roll the reservation back
+        if (i >= 0) log.splice(i, 1);
+      }
+    };
+  }
+  return { reserve, used: () => recent(Date.now()) };
 }
+const groqThrottle = createThrottle('groq', () => GROQ_TPM_BUDGET);
+const openRouterThrottle = createThrottle('openrouter', () => OPENROUTER_TPM_BUDGET);
 
 // ── Jobber-mode caches (X Job Scanner) ───────────────────────────────────────
 const xScanCache = new Map();
@@ -2380,10 +2432,13 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
   const models = opts.modelOverride ? [opts.modelOverride] : GROQ_MODELS;
 
   // TPM throttle — spread calls so the rolling 60s token usage stays under the
-  // free-tier cap. Estimate = (prompt chars / 4) + reserved output tokens.
+  // free-tier cap. Estimate = (prompt chars / 4) + reserved output tokens. The
+  // estimate is reconciled to real usage (or rolled back) via settle() below.
   const estTokens = Math.ceil((systemPrompt.length + String(userContent).length) / 4) + maxTokens;
-  await groqThrottle(estTokens);
+  const settle = await groqThrottle.reserve(estTokens);
+  let actualTokens = 0;
 
+  try {
   for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
     const apiKey = keys[keyIdx];
     const keyLabel = keyIdx === 0 ? 'primary' : `backup#${keyIdx}`;
@@ -2445,6 +2500,7 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
           console.warn(`[groq] ${keyLabel} ${model} returned empty content`);
           continue;
         }
+        actualTokens = Number(data?.usage?.total_tokens) || estTokens; // real cost for the throttle
 
         // Reasoning trace comes back two ways depending on the model:
         //   • gpt-oss with reasoning_format=parsed → separate message.reasoning field
@@ -2479,6 +2535,96 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
   }
 
   throw new Error('All Groq keys and models failed');
+  } finally {
+    // Reconcile the reservation: real usage on success, 0 → rollback on failure.
+    settle(actualTokens);
+  }
+}
+
+// OpenRouter completion — OpenAI-compatible, used as the overflow provider when
+// Groq is quota-exhausted. Separate quota pool, so the AI surface keeps working.
+// Mirrors callGroqCompletion's interface ({ text, reasoning }) and honours the
+// same opts (temperature, maxTokens, modelOverride). Uses its OWN throttle
+// (openRouterThrottle) — a separate quota pool must not queue behind Groq.
+async function callOpenRouterCompletion(userContent, systemPromptOverride, opts = {}) {
+  const apiKey = getOpenRouterApiKey();
+  if (!apiKey) throw new Error('Missing OPENROUTER_API_KEY in backend environment');
+
+  const systemPrompt = systemPromptOverride || buildAiSystemPrompt();
+  const TIMEOUT_MS = 45000; // OpenRouter free pools can be slower than Groq
+  const temperature = Number.isFinite(opts.temperature) ? opts.temperature : 0.3;
+  const maxTokens = Number.isFinite(opts.maxTokens) ? opts.maxTokens : 1000;
+  const models = opts.modelOverride ? [opts.modelOverride] : getOpenRouterModels();
+
+  const estTokens = Math.ceil((systemPrompt.length + String(userContent).length) / 4) + maxTokens;
+  const settle = await openRouterThrottle.reserve(estTokens); // independent of Groq's queue
+  let actualTokens = 0;
+
+  try {
+  for (const model of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          // Optional attribution headers OpenRouter uses for app rankings.
+          'HTTP-Referer': process.env.OPENROUTER_REFERER || 'https://alphadegen.app',
+          'X-Title': 'AlphaDegen',
+        },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user',   content: userContent },
+          ],
+          temperature,
+          max_tokens: maxTokens,
+        }),
+      });
+      clearTimeout(timer);
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '');
+        console.warn(`[openrouter] ${model} → HTTP ${response.status}: ${errText.slice(0, 300)}`);
+        continue; // try the next model in the list
+      }
+
+      const data = await response.json();
+      const msg = data?.choices?.[0]?.message;
+      const rawContent = msg?.content;
+      if (typeof rawContent !== 'string' || !rawContent.trim()) {
+        console.warn(`[openrouter] ${model} returned empty content`);
+        continue;
+      }
+      actualTokens = Number(data?.usage?.total_tokens) || estTokens; // real cost for the throttle
+
+      // Some OpenRouter models surface reasoning in a separate field or inline.
+      let reasoning = (typeof msg.reasoning === 'string' && msg.reasoning.trim()) ? msg.reasoning.trim() : null;
+      let text = rawContent;
+      const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/i);
+      if (thinkMatch) {
+        if (!reasoning) reasoning = thinkMatch[1].trim();
+        text = rawContent.replace(/<think>[\s\S]*?<\/think>/i, '').trim();
+      }
+
+      console.log(`[openrouter] ${model} ok (${text.length} chars${reasoning ? ', +think' : ''})`);
+      return { text, reasoning };
+    } catch (err) {
+      clearTimeout(timer);
+      if (err.name === 'AbortError') console.warn(`[openrouter] ${model} timed out after ${TIMEOUT_MS}ms`);
+      else console.warn(`[openrouter] ${model} failed: ${err.message}`);
+      continue;
+    }
+  }
+
+  throw new Error('All OpenRouter models failed');
+  } finally {
+    settle(actualTokens); // real usage on success, 0 → rollback on failure
+  }
 }
 
 async function callQwenCompletion(prompt, opts = {}) {
@@ -2536,27 +2682,39 @@ async function callQwenCompletion(prompt, opts = {}) {
 async function callAiCompletion(userContent, opts = {}) {
   const provider = (process.env.AI_PROVIDER || 'groq').toLowerCase();
   const hasQwenKey = !!process.env.QWEN_API_KEY;
+  const hasOpenRouter = !!getOpenRouterApiKey();
 
-  if (provider === 'qwen' && hasQwenKey) {
+  // Ordered provider chain. Each is tried until one returns; a provider with no
+  // key configured is skipped. Groq is primary (fast + free); OpenRouter is the
+  // overflow pool that keeps the AI surface alive when Groq's daily/minute quota
+  // is exhausted — without it, an exhausted Groq drops to the non-AI summary.
+  const chain = [];
+  if (provider === 'openrouter' && hasOpenRouter) {
+    chain.push(['OpenRouter', () => callOpenRouterCompletion(userContent, undefined, opts)]);
+    chain.push(['Groq', () => callGroqCompletion(userContent, undefined, opts)]);
+  } else if (provider === 'qwen' && hasQwenKey) {
+    chain.push(['Qwen', () => callQwenCompletion(userContent, opts)]);
+    chain.push(['Groq', () => callGroqCompletion(userContent, undefined, opts)]);
+  } else {
+    chain.push(['Groq', () => callGroqCompletion(userContent, undefined, opts)]);
+    if (hasOpenRouter) chain.push(['OpenRouter', () => callOpenRouterCompletion(userContent, undefined, opts)]);
+  }
+  if (hasQwenKey && !chain.some(([n]) => n === 'Qwen')) {
+    chain.push(['Qwen', () => callQwenCompletion(userContent, opts)]);
+  }
+
+  let lastErr;
+  for (let i = 0; i < chain.length; i++) {
+    const [name, fn] = chain[i];
     try {
-      return await callQwenCompletion(userContent, opts);
+      return await fn();
     } catch (err) {
-      console.warn('[ai] Qwen failed, falling back to Groq:', err.message);
-      return await callGroqCompletion(userContent, undefined, opts);
+      lastErr = err;
+      const next = chain[i + 1];
+      console.warn(`[ai] ${name} failed: ${err.message}${next ? ` — falling back to ${next[0]}` : ''}`);
     }
   }
-
-  // Default: Groq. Only fall back to Qwen if the key exists.
-  try {
-    return await callGroqCompletion(userContent, undefined, opts);
-  } catch (err) {
-    console.warn('[ai] Groq exhausted all models:', err.message);
-    if (hasQwenKey) {
-      console.warn('[ai] falling back to Qwen');
-      return await callQwenCompletion(userContent, opts);
-    }
-    throw err;
-  }
+  throw lastErr || new Error('No AI provider configured');
 }
 
 // Canonical example phrases that live in the system prompt as format
@@ -2717,13 +2875,22 @@ async function runAdversarialRefute(item, summary, votes = TG_PRIVATE_REFUTE_VOT
       // Higher temperature than the analysis path: deterministic 0.3 voters on an
       // identical prompt are near-perfectly correlated, so extra votes bought no
       // independence. maxTokens is small — the refuter output is two short lines.
-      const { text } = await callGroqCompletion(userContent, sys, {
-        temperature: 0.85,
-        maxTokens: 256,
-        // Optional: route refute to a separate model = a separate Groq TPM bucket,
-        // so the second call per candidate doesn't compete with the analysis pool.
-        modelOverride: process.env.GROQ_REFUTE_MODEL || undefined,
-      });
+      let text;
+      try {
+        ({ text } = await callGroqCompletion(userContent, sys, {
+          temperature: 0.85,
+          maxTokens: 256,
+          // Optional: route refute to a separate model = a separate Groq TPM bucket,
+          // so the second call per candidate doesn't compete with the analysis pool.
+          modelOverride: process.env.GROQ_REFUTE_MODEL || undefined,
+        }));
+      } catch (gErr) {
+        // Groq exhausted — fall over to OpenRouter so the conviction gate keeps
+        // running instead of fail-closing every candidate during a quota outage.
+        if (!getOpenRouterApiKey()) throw gErr;
+        console.warn('[refute] groq failed, trying openrouter:', gErr.message);
+        ({ text } = await callOpenRouterCompletion(userContent, sys, { temperature: 0.85, maxTokens: 256 }));
+      }
       const r = parseRefuteVerdict(text);
       if (r.stands) standsVotes++;
       else { refutedVotes++; if (r.reason) reasons.push(r.reason); }
@@ -3692,7 +3859,10 @@ const X_SCAN_TTL_MS = 5 * 60 * 1000;
 // no Python child process. The old x_scraper.py and requirements.txt are
 // no longer used and can be deleted from the repo.
 const RAPIDAPI_HOST = 'twitter-api45.p.rapidapi.com';
-const RAPIDAPI_INTER_QUERY_MS = 1000;
+const RAPIDAPI_INTER_QUERY_MS = 1000; // (legacy) retained for any sequential callers
+// How many term searches run concurrently. 3 is a safe balance: ~3-4x faster
+// than sequential while staying well under twitter-api45's per-second limit.
+const RAPIDAPI_CONCURRENCY = Number(process.env.RAPIDAPI_CONCURRENCY) || 3;
 
 // twitter-api45 returns tweets under `data.timeline`. Field names are
 // mostly flat snake_case (tweet_id, text, created_at, screen_name, ...).
@@ -3772,9 +3942,15 @@ function normalizeRapidTweet(t) {
   };
 }
 
-// Sequentially fan out search terms to RapidAPI twitter-api45 and return
-// deduped, sorted, normalized tweet items. Throws if RAPIDAPI_KEY is
-// missing; per-term fetch errors are logged and skipped, never thrown.
+// Fan out search terms to RapidAPI twitter-api45 and return deduped, sorted,
+// normalized tweet items. Throws if RAPIDAPI_KEY is missing; per-term fetch
+// errors are logged and skipped, never thrown.
+//
+// PERF: terms run in CAPPED-CONCURRENCY batches (was strictly sequential with a
+// 1s gap between each → a 9-term scan took 20-40s of mostly-idle waiting). A
+// concurrency of RAPIDAPI_CONCURRENCY cuts that ~3-4x while staying gentle on
+// RapidAPI's rate limit. Dedup/normalize happens serially as each batch lands,
+// so there's no shared-state race on `seen`/`out`.
 async function rapidApiSearch(terms) {
   const key = process.env.RAPIDAPI_KEY;
   if (!key) {
@@ -3783,9 +3959,7 @@ async function rapidApiSearch(terms) {
   const seen = new Set();
   const out = [];
 
-  for (let i = 0; i < terms.length; i++) {
-    if (i > 0) await new Promise(r => setTimeout(r, RAPIDAPI_INTER_QUERY_MS));
-    const term = terms[i];
+  async function searchTerm(term) {
     const url = `https://${RAPIDAPI_HOST}/search.php?query=${encodeURIComponent(term)}&search_type=Latest`;
     try {
       const r = await fetch(url, {
@@ -3793,17 +3967,28 @@ async function rapidApiSearch(terms) {
           'X-RapidAPI-Key': key,
           'X-RapidAPI-Host': RAPIDAPI_HOST,
         },
-        timeout: 15000,
+        timeout: 12000,
       });
       if (!r.ok) {
         console.warn(`[x-scan] rapidapi ${r.status} for ${term}`);
-        continue;
+        return { term, tweets: [] };
       }
       const data = await r.json();
       const tweets = Array.isArray(data.timeline) ? data.timeline
         : Array.isArray(data.tweets) ? data.tweets
         : Array.isArray(data) ? data
         : [];
+      return { term, tweets };
+    } catch (err) {
+      console.warn(`[x-scan] fetch failed for '${term}':`, err.message);
+      return { term, tweets: [] };
+    }
+  }
+
+  for (let i = 0; i < terms.length; i += RAPIDAPI_CONCURRENCY) {
+    const batch = terms.slice(i, i + RAPIDAPI_CONCURRENCY);
+    const results = await Promise.all(batch.map(searchTerm));
+    for (const { term, tweets } of results) {
       let added = 0;
       for (const t of tweets) {
         const n = normalizeRapidTweet(t);
@@ -3813,8 +3998,6 @@ async function rapidApiSearch(terms) {
         added += 1;
       }
       console.log(`[x-scan] '${term}': raw=${tweets.length} added=${added}`);
-    } catch (err) {
-      console.warn(`[x-scan] fetch failed for '${term}':`, err.message);
     }
   }
 
@@ -4533,38 +4716,109 @@ async function callGroqJson(systemPrompt, userPrompt) {
     if (!rotateKey || keyIdx + 1 >= keys.length) break;
     console.warn(`[jobber-pitch] groq ${keyLabel} exhausted (auth/quota) → rotating to next key`);
   }
-  throw new Error('All Groq keys and models failed for pitch JSON');
+  // Groq exhausted — try OpenRouter (separate quota pool) before giving up.
+  if (getOpenRouterApiKey()) {
+    try {
+      const { text } = await callOpenRouterCompletion(userPrompt, systemPrompt, { temperature: 0.4, maxTokens: 900 });
+      const cleaned = String(text || '').replace(/<think>[\s\S]*?<\/think>/i, '').trim();
+      const match = cleaned.match(/\{[\s\S]*\}/);
+      if (match) { try { return JSON.parse(match[0]); } catch (_) { /* fall through */ } }
+      console.warn('[jobber-pitch] openrouter returned no parseable JSON');
+    } catch (err) {
+      console.warn('[jobber-pitch] openrouter fallback failed:', err.message);
+    }
+  }
+  throw new Error('All providers failed for pitch JSON');
+}
+
+// ── Job-post classification ──────────────────────────────────────────────────
+// The pitch is only as good as how it reads the post. A post can be (a) a HIRING
+// post — someone hiring for a named role, often with pay — or (b) OUTREACH — a
+// token dev who just launched, with no explicit role. These need OPPOSITE pitches:
+// hiring → "I'm the right person for this role"; outreach → "let me fix this gap".
+// The old pipeline treated everything as outreach and fabricated "no TG community"
+// gaps even on explicit hiring posts, which read as nonsense.
+const PITCH_ROLE_PATTERNS = [
+  { key: 'community manager',    re: /community manager|community lead|community mod|\bcm\b/i },
+  { key: 'moderator',            re: /moderator|telegram mod|discord mod|\bmods?\b/i },
+  { key: 'content writer',       re: /content writer|copywriter|content creator|content lead|\bwriter\b/i },
+  { key: 'frontend developer',   re: /front[- ]?end|react|next\.?js|\bui dev/i },
+  { key: 'backend developer',    re: /back[- ]?end|node\.?js|\bapi dev/i },
+  { key: 'solidity developer',   re: /solidity|smart contract|rust dev|blockchain dev|web3 dev|\bdevops/i },
+  { key: 'developer',            re: /developer|engineer|\bdev\b(?!ote)/i },
+  { key: 'designer',             re: /designer|graphic design|ui\/?ux|motion design/i },
+  { key: 'marketing lead',       re: /marketing|growth lead|\bcmo\b|growth hacker/i },
+  { key: 'social media manager', re: /social media|twitter manager|community growth/i },
+  { key: 'shiller / ambassador', re: /shill|raid|ambassador|\bkol\b|influencer/i },
+  { key: 'video editor',         re: /video editor|video edit|videographer/i },
+  { key: 'meme creator',         re: /meme(?:r|s| creator| maker| artist)/i },
+  { key: 'business development',  re: /business development|\bbd\b|partnerships/i },
+];
+// Classify a post and pull out the named roles + any pay it mentions.
+function detectJobPost(postText, hashtags = []) {
+  const hay = `${postText || ''} ${(Array.isArray(hashtags) ? hashtags.join(' ') : '')}`.toLowerCase();
+  const roles = [...new Set(PITCH_ROLE_PATTERNS.filter(r => r.re.test(hay)).map(r => r.key))];
+  const hireSignal = /\bhiring\b|we['’]?re hiring|now hiring|looking for|join (?:our|the) team|open (?:role|position|spot)|\brole[:\s]|seeking (?:a|an|someone)|recruit|apply (?:here|now|below|via)|paid (?:gig|role|position)/i.test(hay);
+  const compMatch = String(postText || '').match(/\$\s?\d[\d,.]*\s?[-–]?\s?\$?\d*[\d,.]*\s?\/?\s?(?:k\b|mo\b|month|hr\b|hour|yr\b|year|wk\b|week)/i);
+  const comp = compMatch ? compMatch[0].replace(/\s+/g, ' ').trim() : null;
+  // Hiring if explicit hire language OR a concrete role is named alongside pay.
+  const mode = (hireSignal || (roles.length > 0 && comp)) ? 'hiring' : 'outreach';
+  return { mode, roles, comp };
 }
 
 // ── Jobber pitch quality: system prompt + validation/cleanup helpers ─────────
 function buildJobberPitchSystemPrompt() {
   return [
-    'You are Alpha Jobber AI — you write personalized pitches that help web3 jobbers',
-    '(community managers, shillers, meme creators, moderators) land paid gigs from',
-    'memecoin devs hiring on X.',
+    'You are Alpha Jobber AI. You write short, sharp, PERSONAL pitches that help a web3',
+    'jobber land paid work — the kind of DM a sharp human operator actually sends, not a',
+    'template and not a LinkedIn cover letter.',
     '',
-    'VOICE:',
-    '  - Degen-native and human. Talk like a competent operator in the trenches, not a',
-    '    LinkedIn recruiter. Lowercase-casual is fine.',
-    '  - Zero corporate filler. BANNED phrases: "I am reaching out", "I would love the',
-    '    opportunity", "synergy", "leverage my skills", "passionate about", "circle back",',
-    '    "to whom it may concern", "I hope this message finds you".',
-    '  - No emoji spam. At most ONE emoji, only if it actually lands. Usually zero.',
-    '  - Confident, not desperate. You offer to fix a problem — you do not beg.',
+    'FIRST, READ THE POST AND PICK THE FRAME (the input tells you which):',
+    '  • HIRING POST — they are hiring for a NAMED role (community manager, mod, writer,',
+    '    dev, designer, marketer, editor, etc.), often with pay. → Pitch the jobber as the',
+    '    CANDIDATE for the specific role that matches their skills. Reference the actual role',
+    '    and a real detail from the post. Do NOT invent "missing community/website/launch"',
+    '    problems — they are hiring; the need is already stated. Inventing gaps here reads as',
+    '    nonsense and kills the pitch.',
+    '  • OUTREACH POST — a token dev who just launched or is building, no explicit role. →',
+    '    Offer a service: name a concrete gap you can close and the skill that closes it.',
+    '  If the post names a role or pay, treat it as a HIRING POST.',
     '',
-    'GROUNDING (the rule that separates a real pitch from spam):',
-    '  - Every pitch MUST reference something concrete from the input: the dev\'s @handle,',
-    '    a NAMED prior launch (by symbol/name), or a specific phrase from their post.',
-    '  - A pitch that could be copy-pasted to any other dev is a FAILURE. Be specific.',
-    '  - Tie that concrete detail to a SPECIFIC gap, and to the ONE jobber skill that fixes it.',
-    '  - NEVER invent launches, metrics, partnerships, or details not in the input. If data',
-    '    is thin, lead with a concrete observation from their post text instead.',
+    'MATCH ROLE → SKILL (do this honestly):',
+    '  - Use ONLY the jobber\'s listed skills. Pick the single best fit for the role on offer.',
+    '  - Tailor the content to the role: a dev/frontend role talks shipping and code, NOT',
+    '    "shilling" or "raids"; a CM/mod role talks engagement, moderation, growth; a writer',
+    '    role talks threads/docs/narrative. Never pitch raids for an engineering job.',
+    '  - If NO listed skill fits the role, say so: opportunity = COLD, and only write a pitch',
+    '    if there is a real adjacent angle. NEVER claim a skill the jobber does not have.',
+    '',
+    'HUMAN TONE (this is what makes it land):',
+    '  - Write like a real person who actually read the post. Vary your openers — do NOT',
+    '    start every pitch with "gm @handle". Use contractions and plain words.',
+    '  - Give ONE genuine, specific reason they\'re a fit. Show, don\'t boast. If the jobber',
+    '    gave a concrete proof point (a skill, a past result), use it; otherwise stay honest.',
+    '  - Mirror the poster\'s energy and vocabulary a little. Confident, not desperate —',
+    '    you\'re offering to solve their problem, not begging for a chance.',
+    '  - BANNED: "I am reaching out", "I would love the opportunity", "passionate about",',
+    '    "synergy", "leverage my skills", "circle back", "to whom it may concern",',
+    '    "I hope this message finds you". At most ONE emoji, usually zero. No hashtag spam.',
+    '',
+    'GROUNDING (separates a real pitch from spam):',
+    '  - Every pitch MUST reference something concrete from the POST: the role, the @handle,',
+    '    the pay, the company/token name, or a real phrase from the text.',
+    '  - A pitch that could be copy-pasted to any other post is a FAILURE.',
+    '  - NEVER invent roles, launches, metrics, partnerships, or details not in the input.',
     '',
     'PITCH CRAFT:',
-    '  - dmPitch: <= 80 words. Open with the concrete hook, name the gap, name the fix,',
-    '    end with a low-friction ask. One tight paragraph.',
-    '  - replyPitch: <= 40 words. Public — no neediness. Hook + value in one line, end with',
-    '    a SOFT CTA (a question or a light "dms?" nudge). Do not reveal the full offer.',
+    '  - dmPitch: <= 80 words. Hook (the specific role/detail) → why you fit (the matched',
+    '    skill) → low-friction ask. One tight paragraph that reads like a human wrote it.',
+    '  - replyPitch: <= 40 words. Public, no neediness. Hook + value in one line, soft CTA',
+    '    (a question or light "dms?"). Do not dump the whole offer in public.',
+    '  - Do NOT fabricate proof points (follower counts, "grew X to 10k", past clients) the',
+    '    jobber did not give you. Sell the skill and the fit, not invented results.',
+    '  - NEVER return an empty pitch. If it is a COLD no-fit, write ONE honest line in both',
+    '    fields instead, e.g. "not your lane — they want a solidity dev; skip this one unless',
+    '    you can team up with a dev". Useful honesty beats a fake pitch.',
     '',
     'OUTPUT: STRICT JSON only — no prose, no markdown fences, no comments.',
   ].join('\n');
@@ -4666,11 +4920,17 @@ app.post('/api/jobber-pitch', requireAuth, async (req, res) => {
     const postText = String(post.text || '').slice(0, 600);
     if (!postText) return res.status(400).json({ ok: false, error: 'post.text required' });
 
+    const detected = detectJobPost(postText, post.hashtags);
     const launches = (dev && Array.isArray(dev.launches)) ? dev.launches : [];
+
+    // Service-gap analysis (no TG / no website / no launch history) ONLY makes
+    // sense when cold-pitching a token dev who just launched. On an explicit
+    // hiring post the post IS the need — fabricating those gaps reads as nonsense.
     const gaps = [];
-    if (!launches.some(l => l.telegram)) gaps.push('No Telegram community detected on prior launches');
-    if (!launches.some(l => l.website)) gaps.push('No website detected on prior launches');
-    if (launches.length === 0) gaps.push('No verifiable launch history on DexScreener');
+    if (detected.mode === 'outreach' && launches.length) {
+      if (!launches.some(l => l.telegram)) gaps.push('No Telegram community on prior launches');
+      if (!launches.some(l => l.website)) gaps.push('No website on prior launches');
+    }
 
     const launchSummary = launches.length
       ? launches.slice(0, 5).map(l => `- ${l.name} (${l.symbol}) | ${l.status} | MC~$${Math.round(l.currentMarketCap || 0).toLocaleString()} | liq $${Math.round(l.liquidityUsd || 0).toLocaleString()}`).join('\n')
@@ -4678,36 +4938,48 @@ app.post('/api/jobber-pitch', requireAuth, async (req, res) => {
 
     const systemPrompt = buildJobberPitchSystemPrompt();
 
-    const userPrompt = `JOB POST:
+    // Launch history is only context for an OUTREACH (service) pitch. On a hiring
+    // post it's irrelevant — the jobber is applying for a role, not auditing a dev.
+    const launchContext = detected.mode === 'outreach'
+      ? `DEV LAUNCH HISTORY (context for a service pitch):
+Rating: ${(dev && dev.score && dev.score.rating) || 'Unknown'} - ${(dev && dev.score && dev.score.reason) || 'no data'}
+Launches:
+${launchSummary}${gaps.length ? `\nPossible service gaps you could close:\n${gaps.map(g => `- ${g}`).join('\n')}` : ''}`
+      : '(Hiring post — dev launch history is not relevant. Pitch the jobber for the role.)';
+
+    const taskLine = detected.mode === 'hiring'
+      ? 'This is a HIRING POST. Pitch the jobber as the candidate for the named role that best fits their skills. Reference the actual role + a real detail from the post. Do NOT invent missing community/website/launch problems. If no listed skill fits the role, set opportunity COLD and say so plainly.'
+      : 'This is OUTREACH (a token dev / builder, no explicit role). Offer a concrete service tied to a real gap and the skill that closes it. If nothing fits, set opportunity COLD.';
+
+    const userPrompt = `POST:
 Handle: @${post.handle || 'unknown'}
-DM Status: ${dmOpen ? 'OPEN (DM allowed)' : 'LOCKED (must reply publicly)'}
+Post type: ${detected.mode === 'hiring' ? 'HIRING POST' : 'OUTREACH (token dev / builder)'}
+Roles named in post: ${detected.roles.length ? detected.roles.join(', ') : '(none explicitly named)'}
+Pay mentioned: ${detected.comp || 'not stated'}
+DM status: ${dmOpen ? 'OPEN (DM allowed)' : 'LOCKED (must reply publicly)'}
 Hashtags: ${(Array.isArray(post.hashtags) ? post.hashtags : []).join(', ') || 'none'}
 Post text: "${postText}"
 
-DEV LAUNCH HISTORY:
-Rating: ${(dev && dev.score && dev.score.rating) || 'Unknown'} - ${(dev && dev.score && dev.score.reason) || 'no data'}
-Launches:
-${launchSummary}
+JOBBER SKILLS (use ONLY these — pick the best fit for the role; never claim a skill not listed):
+${skills.length ? skills.map(s => `- ${s}`).join('\n') : '- (none set — write a still post-specific pitch and keep claims modest)'}
 
-DETECTED GAPS:
-${gaps.length ? gaps.map(g => `- ${g}`).join('\n') : '- none detected; lead with general value-add'}
+${launchContext}
 
-JOBBER SKILLS:
-${skills.length ? skills.map(s => `- ${s}`).join('\n') : '- (generalist community helper)'}
+TASK: ${taskLine}
 
 Output STRICT JSON in this exact shape (no other keys, no comments, no fences):
 {
   "opportunity": "HOT" | "WARM" | "COLD",
-  "opportunityReason": "one short sentence",
-  "gaps": ["short gap 1", "short gap 2"],
-  "dmPitch": "personalized DM pitch <= 80 words, casual degen voice, references their post AND a specific gap AND which skill fixes it",
-  "replyPitch": "public reply pitch <= 40 words, hooks attention without spam, ends with soft CTA to DM"
+  "opportunityReason": "one short sentence — name the role + the matched skill, or why it's a poor fit",
+  "gaps": ["the specific role need or gap this pitch addresses"],
+  "dmPitch": "<= 80 words, human voice, references the role/post detail AND the matched skill, ends with a low-friction ask",
+  "replyPitch": "<= 40 words, public hook + value + soft CTA"
 }
 
 Scoring:
-- HOT: dev Reliable AND a clear gap matches a skill the jobber has.
-- WARM: Unknown rating but post is an explicit recent hire.
-- COLD: Risky rating OR no skill match.
+- HOT: a named role clearly matches a skill the jobber has (stronger if pay is stated).
+- WARM: relevant post but the match is partial, or the role/rating is unclear.
+- COLD: no listed skill fits the role, or the post is low-signal / risky.
 
 Output ONLY the JSON object.`;
 
@@ -4741,16 +5013,32 @@ Output ONLY the JSON object.`;
     }
 
     if (!parsed || typeof parsed !== 'object') {
-      const rating = (dev && dev.score && dev.score.rating) || 'Unknown';
-      const opp = rating === 'Reliable' ? 'WARM' : rating === 'Risky' ? 'COLD' : 'WARM';
-      const skill = skills[0] || 'community management';
-      const gap = gaps[0] || 'community engagement';
+      const skill = skills[0] || null;
+      const role = detected.roles[0] || null;
+      let opp, dmPitch, replyPitch, fbGaps;
+      if (detected.mode === 'hiring' && role) {
+        // Hiring post — apply for the role, don't invent dev gaps.
+        opp = skill ? 'WARM' : 'COLD';
+        fbGaps = [`${role} role`];
+        dmPitch = skill
+          ? `saw you're hiring a ${role} — that's my lane. ${skill} is what I do${detected.comp ? `, and the ${detected.comp} range works for me` : ''}. happy to share a couple things I've done that fit. open to a quick chat?`
+          : `saw the ${role} role. I think I can help — set your skills in the app and I'll tailor the pitch. dms?`;
+        replyPitch = `interested in the ${role} role${skill ? ` — ${skill} is my lane` : ''}, can show relevant work. dms open?`;
+      } else {
+        // Outreach — service angle.
+        const rating = (dev && dev.score && dev.score.rating) || 'Unknown';
+        opp = rating === 'Risky' ? 'COLD' : 'WARM';
+        const gap = gaps[0] || 'community + content';
+        fbGaps = gaps;
+        dmPitch = `saw your post. I can help with ${skill || 'community + content'} — looks like ${gap.toLowerCase()} is worth tightening. want me to run through how I'd approach it?`;
+        replyPitch = `I can help tighten ${gap.toLowerCase()}.${skill ? ` ${skill} is my lane.` : ''} dms?`;
+      }
       parsed = {
         opportunity: opp,
         opportunityReason: 'Fallback — AI offline. Manual review recommended.',
-        gaps,
-        dmPitch: `gm @${post.handle || 'there'} — saw your post. Spotted: ${gap}. I run ${skill} for memecoin launches and can plug that gap fast. Worth a quick chat?`,
-        replyPitch: `gm @${post.handle || 'there'} — I can fix the ${gap.toLowerCase()}. dms open?`,
+        gaps: fbGaps,
+        dmPitch,
+        replyPitch,
       };
     }
 
