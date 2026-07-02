@@ -9,7 +9,7 @@
   (async function authGate() {
     async function checkCookie() {
       try {
-        const r = await fetch('/api/auth/verify', { credentials: 'same-origin' });
+        const r = await fetch('/api/auth/verify', { credentials: 'include' });
         if (!r.ok) return null;
         const j = await r.json();
         return (j && j.authenticated) ? { email: j.email } : null;
@@ -27,7 +27,7 @@
       btn.addEventListener('click', async () => {
         btn.disabled = true;
         try {
-          await fetch('/api/auth/signout', { method: 'POST', credentials: 'same-origin' });
+          await fetch('/api/auth/signout', { method: 'POST', credentials: 'include' });
         } catch (_) { /* ignore — we'll redirect either way */ }
         try { localStorage.removeItem('google:user'); } catch (_) {}
         if (window.AlphaAuth && typeof window.AlphaAuth.logout === 'function') {

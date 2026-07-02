@@ -39,7 +39,7 @@ authTriggers.forEach((button) => {
 
 (async function verifySession() {
   try {
-    const res = await fetch('/api/auth/verify', { credentials: 'same-origin' });
+    const res = await fetch('/api/auth/verify', { credentials: 'include' });
     if (res.ok) {
       const data = await res.json();
       if (data && data.authenticated) {
@@ -100,7 +100,7 @@ async function handleAuthSubmit(event) {
       const response = await fetch('/api/auth/request-reset', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
+        credentials: 'include',
         body: JSON.stringify({ email })
       });
       const data = await response.json();

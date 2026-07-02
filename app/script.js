@@ -41,7 +41,7 @@ const GOOGLE_USER_KEY = 'google:user';
 (async function authGate() {
     async function checkCookieSession() {
         try {
-            const r = await fetch('/api/auth/verify', { credentials: 'same-origin' });
+            const r = await fetch('/api/auth/verify', { credentials: 'include' });
             if (!r.ok) return null;
             const j = await r.json();
             if (!j || !j.authenticated) return null;
@@ -62,7 +62,7 @@ const GOOGLE_USER_KEY = 'google:user';
 
 document.getElementById('logoutBtn')?.addEventListener('click', async () => {
     try {
-        await fetch('/api/auth/signout', { method: 'POST', credentials: 'same-origin' });
+        await fetch('/api/auth/signout', { method: 'POST', credentials: 'include' });
     } catch (_) {}
     try { localStorage.removeItem(GOOGLE_USER_KEY); } catch (_) {}
     window.location.href = '/';

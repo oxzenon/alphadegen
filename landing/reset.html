@@ -168,7 +168,7 @@
           const res = await fetch('/api/auth/reset', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
+            credentials: 'include',
             body: JSON.stringify({ email, code, password })
           });
           const data = await res.json();
@@ -201,7 +201,7 @@
           const res = await fetch('/api/auth/request-reset', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
+            credentials: 'include',
             body: JSON.stringify({ email })
           });
           const data = await res.json();

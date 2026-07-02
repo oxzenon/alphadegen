@@ -1,6 +1,5 @@
 const express = require('express');
 const bodyParser = require('body-parser');
-const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -82,7 +81,28 @@ function lazyUpload(field) {
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(cors({ origin: true, credentials: true }));
+const PROD_ORIGIN = 'https://alphadegen.pxxl.run';
+const PXXL_PREVIEW_PATTERN = /^https:\/\/[a-zA-Z0-9-]+\.pxxl\.app$/;
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (origin === PROD_ORIGIN) return true;
+  if (PXXL_PREVIEW_PATTERN.test(origin)) return true;
+  return false;
+}
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+  res.setHeader('Vary', 'Origin');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
 app.use(bodyParser.json({ limit: '5mb' }));
 app.use(bodyParser.urlencoded({ extended: true }));
 
@@ -5700,7 +5720,9 @@ app.post('/api/train', (req, res) => {
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
-const SESSION_OPTS = `HttpOnly; SameSite=Lax; Max-Age=604800; Path=/${process.env.NODE_ENV === 'production' ? '; Secure' : ''}`;
+const SESSION_OPTS = process.env.NODE_ENV === 'production'
+  ? 'HttpOnly; SameSite=None; Secure; Max-Age=604800; Path=/'
+  : 'HttpOnly; SameSite=Lax; Max-Age=604800; Path=/';
 
 // ── Subscription / Credits constants ────────────────────────────────────────
 

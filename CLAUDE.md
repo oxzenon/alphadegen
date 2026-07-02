@@ -1,0 +1,127 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+AlphaDegen is a Solana memecoin (pump.fun) intelligence product. It scores tokens for trade conviction with an AI analysis pipeline, runs an autonomous Telegram "caller" bot that posts picks to public/private channels, and tracks the resulting calls on a public win-rate leaderboard. A secondary "Jobber" feature layers web3 job scanning, dev-research, and pitch generation onto the same backend and auth.
+
+Nearly all server logic lives in **one ~7,000-line file**: `backend/backend/server.js`. Treat it as the spine — routes, the AI provider chain, all background schedulers, and most business logic are there. The smaller sibling modules (`conviction-engine.js`, `rug-risk-engine.js`) are the exceptions worth knowing.
+
+### Product split — two very different Telegram surfaces
+
+- **Telegram public** — raw trending pump.fun tokens, 0-60 second timeframe (`pump.fire`-style feed). **No AI grading.** This is just "what's moving right now."
+- **Telegram premium** — AI-graded conviction calls only. Each post includes the conviction score, a narrative explaining *why* the token could 2x/3x/5x, social/wallet tracker mentions, and an insider-wallet/holdings breakdown (who holds how much, concentration risk). This is the paid differentiator — don't conflate it with the public feed's logic when working on either.
+- Website dashboard surfaces the same AI grading (conviction + rug-risk) for any token a user looks up, independent of the Telegram bot.
+
+## Founder context — read before suggesting "best practice" rewrites
+
+- Solo builder, **frontend background only** — comfortable with UI, learning backend (env vars, Express/Node fundamentals) *through* building this project. When explaining backend changes, don't assume prior Express/Node fluency; spell out *why*, not just *what*.
+- **Bootstrapped on free tiers** — no budget yet for Groq's paid Dev tier, no Resend.com (a Railway-hosted Resend integration was returning a 404/not-found, so transactional email goes through Gmail OAuth2 (`mailer.js`) instead as a workaround). Don't suggest paid-tier-only fixes (e.g. "just upgrade Groq") as the primary solution — frame them as the eventual fix once there's revenue, with a free-tier mitigation first.
+- **Currently in private beta** — testing with ~5 users across the website and both Telegram channels before public launch. Production stability for this small group matters more right now than scaling for load.
+- Building since late May 2026; launch has slipped roughly a week past target, primarily due to the AI offline-mode issue below. Be mindful that performance/reliability fixes are the current priority over new features.
+- **Preserve deliberate, hard-won decisions.** Several things in this codebase look "non-standard" but exist for specific reasons discovered in production (the no-keepalive fetch wrapper, the `hasDexData` gating in the rug-risk engine, the `mcAtPost`-not-`entryMc` grading logic). Don't genericize or "clean up" this logic without first surfacing the reasoning comment to the founder — these choices are part of what differentiates this product, not technical debt.
+
+## Commands
+
+Run from the **repo root**:
+
+```bash
+npm run dev          # start-dev.js: spawns backend on a random port + a frontend
+                     # static server that proxies /api and /auth to it; opens a browser
+npm start            # production mode (NODE_ENV=production): single process, PORT env
+npm run backend:dev  # nodemon directly on backend/backend/server.js (backend only)
+```
+
+There is **no test runner and no linter**. "Tests" are standalone scripts you run by hand from `backend/backend/`:
+
+```bash
+node test-engines.js       # exercises conviction-engine + rug-risk-engine
+node test-openrouter.js    # checks the OpenRouter fallback path
+node test-mail.js          # verifies Gmail OAuth2 transport
+node analyze-demo.js       # runs the AI analysis path on sample tokens
+```
+
+Database setup / maintenance (root):
+
+```bash
+psql "$DATABASE_URL" -f backend/backend/schema.sql   # init/upgrade tables (idempotent)
+node migrate-db.js                                   # one-shot copy between two Postgres URLs (prompts interactively)
+```
+
+`server.js` also exports `module.exports._test = { generateAiSummary, buildAiPrompt, ... }` so harnesses can drive the AI path without booting the HTTP server or schedulers.
+
+## Architecture
+
+### Two entry points — know which is which
+
+- `backend/backend/server.js` is the **real** application: Express app, all `/api` + `/auth` routes, schedulers, and `module.exports = app`.
+- Root `start-dev.js` is the launcher. In dev it runs the backend as a child process and a thin static/proxy server in front of it. In production (`NODE_ENV=production`) it `require()`s the backend app, appends static-file middleware *after* the API routes, and listens on a single `PORT` — this is what `railpack.json` deploys.
+- Root `server.js` is a minimal legacy static server and is **not** the production entry — don't confuse it with the backend one.
+
+Static frontend is plain HTML/CSS/JS (no build step): `landing/` is marketing pages, `app/` is the authenticated dashboard. `app/script.js` (~115 KB) is the entire dashboard client in one file.
+
+### AI provider chain (the core of the product)
+
+`callAiCompletion()` is the single entry; everything routes through it. Order is set by `AI_PROVIDER` (default `groq`):
+
+- **Groq** is primary, with a model fallback chain (`GROQ_MODELS`: `llama-3.3-70b-versatile` → `openai/gpt-oss-120b` → `openai/gpt-oss-20b`), primary→backup API-key rotation on 401/403/429, and a rolling per-minute **TPM throttle** (`GROQ_TPM_BUDGET`, default 10,000) that sleeps before calls to stay under the hard cap. Groq rate limits are **per-org**, so a backup key from the same account won't help on 429.
+- **OpenRouter** is the real overflow pool (separate quota). When Groq is exhausted the chain falls over to it so the AI surface keeps working instead of degrading to a non-AI summary.
+- **Confirmed root cause of the "offline mode" fallback seen in production**: all 3 configured Groq API keys belong to the same Groq organization. Since Groq rate limits are per-org (not per-key), rotating between them does nothing once the org-wide TPM/RPM budget is hit — the chain falls all the way through to a non-AI offline summary instead of getting real headroom. A genuinely separate Groq account/org (or the OpenRouter overflow actually engaging correctly) is the real fix, not adding more same-org keys.
+
+The analysis pipeline includes an **adversarial refute pass** — a second AI call tries to break the bullish thesis before a call is published. Scoring comes from `conviction-engine.js` (9-factor conviction) and `rug-risk-engine.js`, which are pure, synchronous, no-network-call modules (hence directly unit-testable via `test-engines.js`, and effectively free in latency terms — see Known Issues, these are NOT the bottleneck).
+
+### Calls, grading, and the leaderboard
+
+`callsIndex` (an in-memory `Map`, id → mutable call record) is the live source of truth, with a secondary `callsByCA` index (CA → Set<id>) for O(1) lookups (used by the GMGN whale poller). The deploy host's `storage/` is **ephemeral and wiped on every redeploy**, so the durable mirror is the Postgres `calls` table (full record as JSONB in `data`, plus indexed columns). Every new call and every grade update upserts via `persistCall()`; on boot the server **hydrates `callsIndex` from Postgres** (falling back to the local JSONL only when the DB is empty). A background grader sweep (every 5 min) re-checks open calls; a loss requires `LOSS_CONFIRM_STRIKES` (2) consecutive sweeps below the invalidation MC before it's locked, so a recoverable wick isn't graded as a permanent loss.
+
+The public landing-page leaderboard mirrors the `tg-private` stream (`LEADERBOARD_SOURCE`), not the public trending firehose — it showcases the paid product's graded win rate. Calls are graded against `mcAtPost` (the real, observable MC when posted), not the AI's aspirational `entryMc` trigger price, since a never-filled entry shouldn't count as a win/loss.
+
+### Background schedulers
+
+At the bottom of `server.js`, several `setInterval`/`setTimeout` loops start at module load. **Every one is gated on an env var and disables gracefully when its key is missing** (no crash):
+
+- **TG scanner** (`scanAndPost`) — feeds the **public** trending channel (no AI grading). Needs `TELEGRAM_BOT_TOKEN`.
+- **Conviction pass** (`scanConvictionAndPost`, armed only with `TG_CONVICTION_ENABLED=true`) — feeds the **premium** AI-graded channel. **Fires continuously and competes for the same global Groq TPM budget as user-facing website requests — see Known Issues.**
+- **Grader sweep** — re-grades open calls every 5 min.
+- **GMGN whale poller** — smart-money buy confirmations (`GMGN_API_KEY`).
+- **Weekly PnL report** + **liveness/win-rate heartbeat** — the heartbeat pushes a Telegram alert when the scan loop stalls or measured win rate drifts below target.
+
+All loops are `.unref()`'d. There are deliberate process-level crash guards: `unhandledRejection` is logged and **kept alive** (a stalled scanner on a sleep-prone host might never restart), while `uncaughtException` exits non-zero for a clean restart.
+
+### Data layer & auth
+
+- `db.js` exports a single `pg` Pool and **auto-detects SSL** from the `DATABASE_URL` (managed hosts need it; some internal hosts reject it). Override with `DATABASE_SSL=true|false`. Schema lives in `schema.sql` with idempotent `ALTER TABLE ... IF NOT EXISTS` migrations appended at the bottom — add new columns there, never assume a fresh DB.
+- Session auth: a `session_token` stored on the `users` row, checked by the `requireAuth` middleware. Google sign-in goes through `middleware/googleAuth.js`. Internal ingestion is gated by `requireInternalSecret` (`INTERNAL_INGEST_SECRET`).
+- Email (password reset, etc.) goes through Gmail OAuth2 via `mailer.js`, **not** a transactional email service — this is a deliberate budget/Railway-routing workaround, not an oversight.
+
+### External network calls — the custom `fetch`
+
+`server.js` defines its own `fetch` wrapper (top of file) over installed `undici`, not global fetch. It exists to fight "premature close" errors against Cloudflare-fronted hosts (DexScreener, pump.fun) on the deploy host: **no keep-alive pooling** (`keepAliveTimeout: 1` — effectively a fresh TCP+TLS handshake per external call), forced `Accept-Encoding: identity`, IPv4 auto-select, and v2-style `timeout` → `AbortSignal` translation. **Use this `fetch` for external calls** rather than reaching for global fetch or node-fetch directly, and preserve its options shape. This is a deliberate reliability/latency tradeoff — see Known Issues.
+
+There's also a DexScreener ingest layer with single-flight caching (`ingestCache`/`ingestInflight`, 20s fresh / 5min stale-fallback window) and a circuit breaker that opens for 30s after 2 consecutive 429s, so concurrent dashboard polls collapse into one upstream call.
+
+## Known issues — AI latency (confirmed from reading `callAiCompletion()` directly)
+
+These are code-verified, not hypotheses. In rough priority order of impact:
+
+1. **`groqThrottle()` burns its token-budget estimate before the HTTP call happens, and never corrects it on failure.** In `groqThrottle(estTokens)`, the estimated tokens are pushed into `groqCallLog` immediately after the wait loop clears — before `callGroqCompletion`/`callOpenRouterCompletion` even attempt the request. A 429, an all-models-exhausted failure, a timeout — none of these roll back that reservation. Under load (scanner + conviction pass + user requests + the adversarial refute pass, all sharing one queue), failed attempts eat real budget, which starves the next caller, which times out, which eats more budget. This is a compounding spiral, not flat contention — fix by only recording actual token usage on success, or rolling back the estimate on failure.
+2. **The system prompt itself is ~1,200-1,500+ tokens, sent fresh on every call.** `buildAiSystemPrompt()` carries the full dual-track scoring rules, the 15-item contradiction logic, both gate checklists, and the position-sizing table. Combined with the reserved `maxTokens` (1,000 default, up to 6,000 for multi-token queries) counted regardless of actual output length, a single call's estimate can be 2,500-4,000+ tokens against a `GROQ_TPM_BUDGET` of 10,000/60s — meaning only 2-4 calls fit per minute before throttling kicks in, before any real user load. A trimmed/cached system prompt or a more accurate per-model token count would meaningfully raise effective throughput on the free tier.
+3. **OpenRouter shares Groq's exact throttle queue, despite being a separate quota pool.** `callOpenRouterCompletion()` also calls `groqThrottle()`. So when Groq is exhausted and the chain falls over to OpenRouter — the fallback meant to provide relief — it queues behind Groq's own backlog first instead of running independently. OpenRouter should have its own throttle (or none, given its separate RPM limit).
+4. **Per-attempt timeouts are generous, and there are several attempts per call.** Groq: 28s timeout × up to 3 models × up to 2 keys. OpenRouter: 45s × up to 3 models. Worst case before falling to the non-AI `buildAiSummary()` offline fallback is genuinely minutes. Confirmed root cause of the website AI surface intermittently degrading to offline mode in production, compounded by finding #5 (all 3 Groq keys share one org, so key rotation buys nothing on a 429).
+5. **The quality-retry in `generateAiSummary()` can trigger a full second chain attempt.** If `detectAnalysisIssues()` flags a parroted template phrase or a missing KOL link, it retries the *entire* `callAiCompletion()` chain once more for single-token analyses — doubling worst-case latency on exactly the calls already most likely to be slow.
+6. **In `/api/ai`'s contract-address lookup path, `enrichToken()` and `enrichTokenNarrative()` run sequentially despite no data dependency between them** (`enrichTokenNarrative` only reads fields from the original DexScreener payload, not Rugcheck/Jupiter's output). Wrapping both in `Promise.all` would cut this portion of the latency roughly in half — a low-risk, high-value fix.
+7. **All 3 Groq keys share one org** (confirmed by founder) — rate limits are per-org, so rotation does nothing on a 429; only the TPM throttle (issue #1/#2 above) or a key from a genuinely separate Groq account actually helps.
+
+Suggested fix order: #1 and #2 are the cheapest, highest-leverage changes (stop burning budget on failures; shrink/cache the system prompt) and would likely fix most of the perceived slowness on their own. #3 and #6 are small, safe wins. #4/#5/#7 matter more once #1-#2 are addressed.
+
+## Other known issues
+
+- The custom fetch wrapper's `keepAliveTimeout: 1` means zero connection reuse for any external call (DexScreener, pump.fun, Rugcheck) — each pays a fresh handshake. This was a deliberate fix for "premature close" errors, so don't revert it without addressing the underlying Cloudflare/pxxl egress issue it works around; just be aware it's a latency cost, not a bug.
+- Live URL (https://alphadgen.pxxl.run) intermittently 404s — confirm current status and check deploy/routing config on Railway/pxxl before assuming it's a code issue.
+
+## Conventions
+
+- Env config is extensively documented in `backend/backend/.env.example` — read it before adding a new key; copy it to `backend/backend/.env`. Many features (Telegram, GMGN, OpenRouter, mailer, jobs APIs) are optional and self-disable when their keys are absent.
+- Long block comments in `server.js` capture hard-won production lessons (TPM math, SSL detection, fetch quirks, ephemeral-storage rationale). When changing that code, keep the reasoning comments accurate rather than deleting them.
+- `CHANGES.md` and `backend/backend/WIN_RATE_GUIDE.md` document the AI quality-gate tuning (score floors, win-rate targets) — consult them before changing scoring thresholds.

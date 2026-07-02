@@ -116,7 +116,7 @@
       const r = await originalFetch('/api/auth/google/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
+        credentials: 'include',
         body: JSON.stringify({ credential: idToken }),
       });
       const data = await r.json();
@@ -160,7 +160,7 @@
     // No fragment → see if we already have a cookie session.
     if (!state.user) {
       try {
-        const r = await originalFetch('/api/auth/verify', { credentials: 'same-origin' });
+        const r = await originalFetch('/api/auth/verify', { credentials: 'include' });
         if (r.ok) {
           const data = await r.json();
           if (data && data.authenticated) setUser({ email: data.email || '' });
