@@ -2636,11 +2636,21 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
         if (!response.ok) {
           const errText = await response.text().catch(() => '');
           console.warn(`[groq] ${keyLabel} ${model} → HTTP ${response.status}: ${errText.slice(0, 300)}`);
-          // 401/403/429 means the *key* is the problem (revoked, blocked, or
-          // quota-exhausted). Skip remaining models on this key and rotate.
-          if (isGroqKeyRotateStatus(response.status)) {
+          // 401/403 = the KEY is bad (revoked/blocked) → skip remaining models,
+          // rotate to the next key.
+          if (response.status === 401 || response.status === 403) {
             rotateKey = true;
             break;
+          }
+          // 429 = rate limit. On Groq each MODEL has its own TPM/TPD bucket, so a
+          // 429 on llama-3.3-70b does NOT mean gpt-oss is limited too. Try the
+          // next model on this key first; only rotate the key once every model
+          // here is rate-limited. (Old code broke immediately and never reached
+          // the fallback models — the root cause of "All Groq keys and models
+          // failed" while gpt-oss still had headroom.)
+          if (response.status === 429) {
+            keyRateLimited = true;
+            continue;
           }
           continue;
         }
@@ -2680,8 +2690,8 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
       }
     }
 
-    if (rotateKey && keyIdx + 1 < keys.length) {
-      console.warn(`[groq] ${keyLabel} exhausted (auth/quota) → rotating to next key`);
+    if ((rotateKey || keyRateLimited) && keyIdx + 1 < keys.length) {
+      console.warn(`[groq] ${keyLabel} exhausted (${rotateKey ? 'auth' : 'all models rate-limited'}) → rotating to next key`);
       continue;
     }
   }
@@ -4427,6 +4437,7 @@ async function groqClassifyJob(tweetId, text) {
   outer: for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
     const apiKey = keys[keyIdx];
     let rotateKey = false;
+    let keyRateLimited = false;
     for (const model of GROQ_MODELS) {
       try {
         const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -4444,7 +4455,8 @@ async function groqClassifyJob(tweetId, text) {
           timeout: 15000,
         });
         if (!r.ok) {
-          if (isGroqKeyRotateStatus(r.status)) { rotateKey = true; break; }
+          if (r.status === 401 || r.status === 403) { rotateKey = true; break; }
+          if (r.status === 429) { keyRateLimited = true; continue; } // try next model's bucket
           continue;
         }
         const data = await r.json();
@@ -4458,7 +4470,7 @@ async function groqClassifyJob(tweetId, text) {
         // try next model
       }
     }
-    if (!rotateKey || keyIdx + 1 >= keys.length) break;
+    if (!(rotateKey || keyRateLimited) || keyIdx + 1 >= keys.length) break;
   }
   void decided;
 
@@ -4846,6 +4858,7 @@ async function callGroqJson(systemPrompt, userPrompt) {
     const apiKey = keys[keyIdx];
     const keyLabel = keyIdx === 0 ? 'primary' : `backup#${keyIdx}`;
     let rotateKey = false;
+    let keyRateLimited = false;
     for (const model of GROQ_MODELS) {
       try {
         const isReasoning = REASONING_MODEL_RE.test(model);
@@ -4865,7 +4878,8 @@ async function callGroqJson(systemPrompt, userPrompt) {
         });
         if (!r.ok) {
           console.warn(`[jobber-pitch] groq ${keyLabel} ${model} ${r.status}`);
-          if (isGroqKeyRotateStatus(r.status)) { rotateKey = true; break; }
+          if (r.status === 401 || r.status === 403) { rotateKey = true; break; }
+          if (r.status === 429) { keyRateLimited = true; continue; } // try next model's bucket
           continue;
         }
         const data = await r.json();
@@ -4878,8 +4892,8 @@ async function callGroqJson(systemPrompt, userPrompt) {
         console.warn(`[jobber-pitch] groq ${keyLabel} ${model} request failed: ${err.message}`);
       }
     }
-    if (!rotateKey || keyIdx + 1 >= keys.length) break;
-    console.warn(`[jobber-pitch] groq ${keyLabel} exhausted (auth/quota) → rotating to next key`);
+    if (!(rotateKey || keyRateLimited) || keyIdx + 1 >= keys.length) break;
+    console.warn(`[jobber-pitch] groq ${keyLabel} exhausted (${rotateKey ? 'auth' : 'rate-limited'}) → rotating to next key`);
   }
   // Groq exhausted — try OpenRouter (separate quota pool) before giving up.
   if (getOpenRouterApiKey()) {
