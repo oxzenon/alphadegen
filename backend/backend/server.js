@@ -62,6 +62,15 @@ const { analyzeRugRisk } = require('./rug-risk-engine');
 const { sendResetCode, verifyTransport: verifyMailer } = require('./mailer');
 const { requireGoogleAuth, verifyGoogleToken } = require('./middleware/googleAuth');
 const pool = require('./db');
+const { encrypt: encryptSecret, decrypt: decryptSecret } = require('./crypto-utils');
+
+// @solana/web3.js is only needed by the auto-trade bot. Lazy-require so the rest
+// of the server boots even if the dependency isn't installed / the feature is off.
+let _solanaWeb3;
+function getSolanaWeb3() {
+  if (!_solanaWeb3) _solanaWeb3 = require('@solana/web3.js');
+  return _solanaWeb3;
+}
 
 let _multer;
 function getMulter() {
@@ -583,6 +592,62 @@ async function ensureCallsSchema() {
     value       TEXT,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
+
+  // --- Auto-trade bot (GMGN smart-money copy-trading) ---
+  // Custodial Solana wallets + per-user bot settings + positions ledger. These
+  // mirror the definitions in schema.sql; created here too so a boot against a
+  // fresh DB (no psql -f run) still has them. Idempotent, same as the calls table.
+  await pool.query(`CREATE TABLE IF NOT EXISTS user_wallets (
+    id                 SERIAL PRIMARY KEY,
+    user_id            INT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    encrypted_privkey  TEXT NOT NULL,
+    public_key         TEXT NOT NULL,
+    sol_balance_cached NUMERIC(20,9) NOT NULL DEFAULT 0,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS user_wallets_pubkey_idx ON user_wallets (public_key)`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS bot_settings (
+    id                 SERIAL PRIMARY KEY,
+    user_id            INT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    buy_amount_sol     NUMERIC(20,9) NOT NULL DEFAULT 0.05,
+    tp_levels          JSONB NOT NULL DEFAULT '[40, 50, 100]',
+    sl_percent         INT NOT NULL DEFAULT 20,
+    auto_trade_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    paper_mode         BOOLEAN NOT NULL DEFAULT TRUE,
+    min_conviction     INT NOT NULL DEFAULT 65,
+    max_rug_risk       INT NOT NULL DEFAULT 35,
+    telegram_chat_id   TEXT,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS positions (
+    id              SERIAL PRIMARY KEY,
+    user_id         INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_address   TEXT NOT NULL,
+    token_symbol    TEXT,
+    entry_price_usd NUMERIC(30,15),
+    entry_mc        BIGINT,
+    amount_sol      NUMERIC(20,9) NOT NULL,
+    amount_tokens   NUMERIC(30,9),
+    status          TEXT NOT NULL DEFAULT 'open',
+    paper           BOOLEAN NOT NULL DEFAULT TRUE,
+    tp_levels_hit   JSONB NOT NULL DEFAULT '[]',
+    exit_reason     TEXT,
+    exit_price_usd  NUMERIC(30,15),
+    pnl_sol         NUMERIC(20,9),
+    signal_source   TEXT,
+    signal_data     JSONB,
+    tx_hash_buy     TEXT,
+    tx_hash_sell    TEXT,
+    opened_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    closed_at       TIMESTAMPTZ
+  )`);
+  // One OPEN position per (user, token). Closed rows are unconstrained so a user
+  // can re-enter a token later without colliding with historical positions.
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS positions_one_open_idx ON positions (user_id, token_address) WHERE status = 'open'`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS positions_user_status_idx ON positions (user_id, status)`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS positions_status_idx ON positions (status)`);
+
   callsDbReady = true;
   return true;
 }
@@ -658,6 +723,61 @@ async function loadCallsFromDb() {
     }
   }
   return n;
+}
+
+// --- Auto-trade bot: custodial wallet generation ---
+// bs58 v6 exports the API under `.default` when required from CJS; normalize here.
+let _bs58;
+function getBs58() {
+  if (!_bs58) {
+    const mod = require('bs58');
+    _bs58 = mod && mod.default ? mod.default : mod;
+  }
+  return _bs58;
+}
+
+// Generate a fresh custodial Solana keypair for a user, encrypt the secret key
+// at rest (AES-256-GCM via crypto-utils), and persist to user_wallets. The
+// secret key is stored bs58-encoded (Phantom/Solana standard) so it can be
+// re-imported if ever needed. Returns { publicKey } only — the private key and
+// its ciphertext NEVER leave this function or appear in any API response/log.
+//
+// Idempotent: one wallet per user (UNIQUE user_id). If a wallet already exists
+// we return the existing public key rather than overwriting it — regenerating
+// would strand any SOL already deposited to the old address.
+async function generateUserWallet(userId) {
+  if (!callsDbReady) throw new Error('generateUserWallet: DB not ready');
+  if (!userId) throw new Error('generateUserWallet: userId required');
+  if (!process.env.WALLET_ENCRYPTION_KEY) {
+    throw new Error('generateUserWallet: WALLET_ENCRYPTION_KEY not set — refusing to create a wallet with no encryption');
+  }
+
+  const existing = await pool.query('SELECT public_key FROM user_wallets WHERE user_id = $1', [userId]);
+  if (existing.rows.length) {
+    return { publicKey: existing.rows[0].public_key, created: false };
+  }
+
+  const { Keypair } = getSolanaWeb3();
+  const bs58 = getBs58();
+  const kp = Keypair.generate();
+  const publicKey = kp.publicKey.toBase58();
+  const secretB58 = bs58.encode(kp.secretKey);
+  const encryptedPrivkey = encryptSecret(secretB58, process.env.WALLET_ENCRYPTION_KEY);
+
+  // ON CONFLICT guards against a race where two requests generate concurrently;
+  // the loser keeps the winner's wallet instead of erroring or double-inserting.
+  const { rows } = await pool.query(
+    `INSERT INTO user_wallets (user_id, encrypted_privkey, public_key)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (user_id) DO NOTHING
+     RETURNING public_key`,
+    [userId, encryptedPrivkey, publicKey]
+  );
+  if (rows.length) return { publicKey, created: true };
+
+  // Lost the race — return whatever landed.
+  const winner = await pool.query('SELECT public_key FROM user_wallets WHERE user_id = $1', [userId]);
+  return { publicKey: winner.rows[0].public_key, created: false };
 }
 
 function writeOutcomeEvent(ev) {

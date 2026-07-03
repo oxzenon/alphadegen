@@ -125,3 +125,59 @@ Suggested fix order: #1 and #2 are the cheapest, highest-leverage changes (stop 
 - Env config is extensively documented in `backend/backend/.env.example` — read it before adding a new key; copy it to `backend/backend/.env`. Many features (Telegram, GMGN, OpenRouter, mailer, jobs APIs) are optional and self-disable when their keys are absent.
 - Long block comments in `server.js` capture hard-won production lessons (TPM math, SSL detection, fetch quirks, ephemeral-storage rationale). When changing that code, keep the reasoning comments accurate rather than deleting them.
 - `CHANGES.md` and `backend/backend/WIN_RATE_GUIDE.md` document the AI quality-gate tuning (score floors, win-rate targets) — consult them before changing scoring thresholds.
+
+## Feature in progress: GMGN Smart-Money Auto-Trade Bot
+
+### What this is
+
+A copy-trading layer on top of the existing GMGN whale poller (see "Background schedulers" above). Currently GMGN buy confirmations only feed the whale-mention data used in AI grading/leaderboard. This feature adds: per-user custodial Solana wallets, user-configured buy size / TP levels / SL threshold, automatic trade execution via Jupiter when a qualifying smart-wallet signal fires, and automatic exit at TP/SL. This is **not** part of the public or premium Telegram channels — those remain human-readable calls with conviction score + narrative. This is a third, separate surface: opt-in automated execution.
+
+### Founder priority for this feature
+
+Fast working prototype first, minimal safeguards beyond the non-negotiable ones listed below. This is pre-revenue, pre-launch, solo-builder — don't over-engineer custody infra before the core loop (signal → buy → monitor → sell) is proven to work end-to-end.
+
+### Custody model — custodial (deliberate, not a placeholder)
+
+Each user gets a bot-generated Solana keypair on signup/opt-in. Private key encrypted at rest (never plaintext in DB or logs). Users deposit SOL into this address; the bot trades directly from it. This is the same model as BonkBot/Trojan-style Telegram trading bots — accepted industry pattern, but the encryption-at-rest and hard balance-cap safeguards below are not optional even in "fast prototype" mode, because this handles real user funds from day one.
+
+### Testing strategy — devnet will NOT work for this, use paper mode instead
+
+Solana devnet has no real Jupiter/Raydium liquidity for memecoins — there is nothing to actually swap into, so devnet "trades" won't validate real execution behavior. Correct testing order:
+
+1. **Paper-trading mode** (`bot_settings.paper_mode = true`): full pipeline runs on real GMGN signals + real Jupiter price quotes, but no transaction is ever signed or sent. Log simulated fills, TP/SL triggers, and P&L as if real. This validates signal → decision → exit logic without touching funds.
+2. **Mainnet, tiny real amounts** (0.01–0.05 SOL per trade) once paper mode looks correct — the only way to test real slippage and Jupiter routing behavior.
+
+Do not attempt devnet swap testing for this feature — it will produce false negatives (nothing to buy) or false confidence (test-only pools that don't reflect mainnet liquidity/slippage).
+
+### New schema (append to `schema.sql`, idempotent `ALTER TABLE ... IF NOT EXISTS` per existing convention)
+
+- `user_wallets` — `user_id`, `encrypted_privkey`, `public_key`, `sol_balance_cached`, `created_at`
+- `bot_settings` — `user_id`, `buy_amount_sol`, `tp_levels` (jsonb array, e.g. `[40, 50, 100]` = percent gain targets), `sl_percent` (e.g. `20` = percent loss trigger), `auto_trade_enabled`, `paper_mode`
+- `positions` — `user_id`, `token_address`, `entry_price`, `entry_mc`, `amount_bought_sol`, `status` (`open`/`closed`), `tp_levels_hit` (jsonb array tracking partial exits if TP is tiered), `exit_reason` (`tp`/`sl`/`manual`), `opened_at`, `closed_at`
+
+### Execution flow
+
+1. GMGN whale poller (existing) detects a smart-wallet buy → existing pipeline already has this signal.
+2. New: **Signal Evaluator** checks it against a minimum bar (reuse existing conviction/rug-risk engine scoring where sensible — don't build a second scoring system from scratch) before it's eligible for auto-trade, separate from whether it gets posted to the premium channel.
+3. For each user with `auto_trade_enabled = true` and sufficient `sol_balance_cached`: **Trade Executor** buys via Jupiter swap API using `buy_amount_sol`. One open position per user per token — reject duplicate buys on repeat signals for a token already in an open position.
+4. **Position Monitor** — polling loop (reuse the custom `fetch` wrapper and existing DexScreener ingest/cache layer, not a second polling system) checks each open position's price against its `tp_levels` and `sl_percent`.
+5. On TP or SL hit: **Sell Executor** exits via Jupiter, updates `positions`, notifies user (new Telegram DM path, separate from the public/premium channel posting logic).
+
+### Non-negotiable safeguards even in fast-prototype mode
+
+- Private keys encrypted at rest, never logged, never returned in any API response.
+- Hard cap: a trade can never attempt to spend more than `sol_balance_cached` allows — check balance immediately before signing, not just at settings-save time.
+- One open position per token per user — no duplicate buys on repeat GMGN signals for the same token.
+- Kill switch: `auto_trade_enabled` can be flipped off per-user (and there should be a global env-gated kill switch, following the existing pattern where all schedulers self-disable gracefully when their key is absent — same idea here) in case the execution loop misfires.
+
+### Telegram commands (new bot surface, not the existing public/premium posting bot)
+
+`/wallet` (show deposit address + balance), `/settings` (set buy amount, TP levels, SL), `/positions` (list open/closed), `/pause` and `/resume` (toggle `auto_trade_enabled`), `/paper on|off` (toggle paper mode).
+
+### Build order
+
+1. Schema + encrypted wallet generation/storage
+2. Paper-trading mode end-to-end (signal → simulated buy → position monitor → simulated sell → Telegram notify)
+3. Telegram command surface for settings/wallet/positions
+4. Real Jupiter integration gated behind `paper_mode = false`, tested with tiny mainnet amounts only
+5. Safeguards audit pass before enabling for any real user beyond the founder's own test account
