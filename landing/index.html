@@ -36,6 +36,34 @@
             <span></span><span></span><span></span>
         </button>
     </nav>
+    <!-- Mobile nav (hamburger). Wired inline + immediately so it never depends
+         on landing/script.js (one big file) executing without error. Closes on
+         link tap, Escape, and outside click so it can't trap the user. -->
+    <script>
+      (function mobileNav() {
+        var navbar = document.querySelector('.navbar');
+        var toggle = document.getElementById('navToggle');
+        var links = document.getElementById('navLinks');
+        if (!navbar || !toggle || !links) return;
+        function setOpen(open) {
+          navbar.classList.toggle('nav-open', open);
+          toggle.setAttribute('aria-expanded', String(open));
+        }
+        toggle.addEventListener('click', function (e) {
+          e.stopPropagation();
+          setOpen(!navbar.classList.contains('nav-open'));
+        });
+        links.querySelectorAll('a').forEach(function (a) {
+          a.addEventListener('click', function () { setOpen(false); });
+        });
+        document.addEventListener('keydown', function (e) {
+          if (e.key === 'Escape') setOpen(false);
+        });
+        document.addEventListener('click', function (e) {
+          if (navbar.classList.contains('nav-open') && !navbar.contains(e.target)) setOpen(false);
+        });
+      })();
+    </script>
     <div class="ticker-wrapper">
         <span class="live-badge"><span class="live-dot" aria-hidden="true"></span>LIVE</span>
         <div class="ticker-track" id="ticker-track">

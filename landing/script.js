@@ -936,25 +936,8 @@ setInterval(() => {
 })();
 
 // ── Mobile nav (hamburger) ───────────────────────────────────────────────────
-// nav-links are hidden on mobile; the hamburger toggles a dropdown. Closes on
-// link tap, on Escape, and on outside click so it never traps the user.
-(function mobileNav() {
-  const navbar = document.querySelector('.navbar');
-  const toggle = document.getElementById('navToggle');
-  const links = document.getElementById('navLinks');
-  if (!navbar || !toggle || !links) return;
-
-  const setOpen = (open) => {
-    navbar.classList.toggle('nav-open', open);
-    toggle.setAttribute('aria-expanded', String(open));
-  };
-  toggle.addEventListener('click', (e) => {
-    e.stopPropagation();
-    setOpen(!navbar.classList.contains('nav-open'));
-  });
-  links.querySelectorAll('a').forEach((a) => a.addEventListener('click', () => setOpen(false)));
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') setOpen(false); });
-  document.addEventListener('click', (e) => {
-    if (navbar.classList.contains('nav-open') && !navbar.contains(e.target)) setOpen(false);
-  });
-})();
+// NOTE: the hamburger wiring lives in a small inline <script> in index.html
+// (right after </nav>) instead of here. This file is one ~960-line script, and
+// a runtime throw in any feature above (ticker/feed/leaderboard) would halt
+// execution before this tail ran — silently killing the nav. Keeping the nav
+// wiring inline and independent guarantees it always attaches.

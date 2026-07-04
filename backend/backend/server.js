@@ -5919,9 +5919,19 @@ function hashPassword(pw) {
   return salt + ':' + crypto.scryptSync(pw, salt, 64).toString('hex');
 }
 function verifyPassword(pw, stored) {
+  // stored is null/empty for accounts created via Google sign-in (no password
+  // was ever set) and could be malformed for legacy rows. Return false instead
+  // of letting `.split`/`timingSafeEqual` throw — a bad/absent password is an
+  // auth failure (401), not a server error (500).
+  if (!stored || typeof stored !== 'string' || stored.indexOf(':') === -1) return false;
   const [salt, hash] = stored.split(':');
+  if (!salt || !hash) return false;
   const attempt = crypto.scryptSync(pw, salt, 64).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(attempt), Buffer.from(hash));
+  const attemptBuf = Buffer.from(attempt, 'hex');
+  const hashBuf = Buffer.from(hash, 'hex');
+  // timingSafeEqual throws on length mismatch — guard it explicitly.
+  if (attemptBuf.length !== hashBuf.length) return false;
+  return crypto.timingSafeEqual(attemptBuf, hashBuf);
 }
 
 // Maps a DB row (from the USER_SELECT join) to the user shape the rest of the
@@ -6058,6 +6068,10 @@ app.post('/api/auth/signin', async (req, res) => {
   const key = email.toLowerCase().trim();
   try {
     const { rows } = await pool.query('SELECT id, password_hash FROM users WHERE email = $1', [key]);
+    // Account exists but was created via Google (no password set) — point the
+    // user at the right flow instead of a confusing "incorrect password".
+    if (rows.length > 0 && !rows[0].password_hash)
+      return res.status(401).json({ message: 'This account uses Google sign-in. Please continue with Google.' });
     if (rows.length === 0 || !verifyPassword(password, rows[0].password_hash))
       return res.status(401).json({ message: 'Incorrect email or password.' });
 
