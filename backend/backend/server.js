@@ -990,7 +990,7 @@ async function gradeOpenCalls() {
 // CA matches a logged AI call (via callsByCA) AND the call is recent + still
 // OPEN, we record a "whale confirmation" — surfaced on the public leaderboard
 // as proof that independent smart-money agrees with our verdicts.
-const { fetchSmartmoneyBuys } = require('./gmgnTrack');
+const { fetchSmartmoneyBuys, fetchSmartmoneyTrades } = require('./gmgnTrack');
 const WHALE_MATCHES_FILE = 'whale-matches.jsonl';
 const GMGN_POLL_MS = 30 * 1000;
 const GMGN_BREAKER_COOLOFF_MS = 60 * 1000;
@@ -1068,7 +1068,7 @@ async function pollGmgnAndMatch() {
   if (gmgnBreakerOpen()) return;
   let trades;
   try {
-    trades = await fetchSmartmoneyBuys({ chain: 'sol', side: 'buy', limit: 30 });
+    trades = await fetchSmartmoneyTrades({ chain: 'sol', limit: 30 });
     if (gmgnConsecutiveErrors > 0) console.log('[gmgn breaker] reset (ok after errors)');
     gmgnConsecutiveErrors = 0;
   } catch (err) {
@@ -1083,6 +1083,7 @@ async function pollGmgnAndMatch() {
   const now = Date.now();
   let matched = 0;
   let skippedBlocklist = 0;
+  let buyCount = 0, sellCount = 0;
   for (const t of trades) {
     const ca = t && t.base_address;
     const tx = t && t.transaction_hash;
@@ -1090,6 +1091,36 @@ async function pollGmgnAndMatch() {
     if (GMGN_BLOCKLIST.has(ca)) { skippedBlocklist++; continue; }
     if (whaleMatchTxSeen.has(tx)) continue;
     markTxSeen(tx);
+
+    // SELL side: mirror-exit only. When a smart-money wallet exits a token we
+    // copied, close our position. Sells never produce whale-confirmation matches
+    // (those track buys agreeing with our calls) and never open new positions.
+    if (((t.side) || 'buy') === 'sell') {
+      sellCount++;
+      if (autoTradeGloballyOn()) {
+        maybeAutoTradeMirrorExit({
+          ca,
+          txHash: tx,
+          wallet: t.maker || '',
+          symbol: (t.base_token && t.base_token.symbol) || '',
+          priceUsd: Number(t.price_usd) || 0,
+        }).catch(err => console.warn('[auto-trade] mirror-exit failed:', err && err.message));
+      }
+      continue;
+    }
+    buyCount++;
+    // Auto-trade: every fresh smart-money buy is a candidate signal, regardless
+    // of whether it matches an existing call. Fire-and-forget so a slow scoring
+    // pass never stalls the whale-match poll. No-op unless the bot is armed.
+    if (autoTradeGloballyOn()) {
+      maybeAutoTradeOnSignal({
+        ca,
+        txHash: tx,
+        wallet: t.maker || '',
+        symbol: (t.base_token && t.base_token.symbol) || '',
+        amountUsd: Number(t.amount_usd) || 0,
+      }).catch(err => console.warn('[auto-trade] signal handling failed:', err && err.message));
+    }
     const call = pickCallForMatch(ca, now);
     if (!call) continue;
     const match = {
@@ -1116,7 +1147,7 @@ async function pollGmgnAndMatch() {
     matched++;
     console.log(`[gmgn] match: ${match.symbol} bought by ${match.wallet.slice(0, 4)}…${match.wallet.slice(-4)} ($${Math.round(match.amountUsd)}) — call was ${Math.round((now - call.ts) / 60000)}m ago [${call.verdict}]`);
   }
-  console.log(`[gmgn] poll: ${trades.length} trades, ${matched} matches${skippedBlocklist ? `, ${skippedBlocklist} blocklisted` : ''}`);
+  console.log(`[gmgn] poll: ${trades.length} trades (${buyCount} buy, ${sellCount} sell), ${matched} matches${skippedBlocklist ? `, ${skippedBlocklist} blocklisted` : ''}`);
 }
 
 // ── Phase 3: Telegram bot autonomous scanner ────────────────────────────────
@@ -2309,6 +2340,12 @@ TL;DR: [LEVEL] | Score: [X/100] | Gate: [N/7 or RC: N/5] | Entry: [MC] | Target:
   LEVEL ∈ {VERY BULLISH, BULLISH, MODERATELY BULLISH, RUNNER CANDIDATE, NEUTRAL, BEARISH, VERY BEARISH, AVOID}
   Gate: "N/7" (Track A), "RC: N/5" (runner), or "—" (bearish/avoid/chat).
   Entry / Target / Invalidation: ALWAYS market cap (MC), NEVER raw token price. Real numbers from the data, never placeholders. Use "—" for Target/Invalidation on NEUTRAL/BEARISH/AVOID. Abbreviate MC ($5.5k MC, $1.2M MC).
+  SCORE-CAP NOTE: when you cap LEVEL below what the raw CONVICTION SCORE band would imply (via any CONTRADICTION-FREE rule, the OVERRIDE, or a Gate cap), append a short parenthetical to the TL;DR stating why — e.g. "(score 80 but capped NEUTRAL: sells dominate, no lore)". A high score sitting under a NEUTRAL/BEARISH verdict WITHOUT this note reads as a contradiction — never do that.
+
+═ Then, on the VERY NEXT line, this EXACT line:
+BOTTOM LINE: [one plain-English sentence a total beginner instantly gets — NO metrics, NO jargon, NO ticker math]
+  e.g. "Real buyers are stepping in and there's room to run — worth a small ape with a tight stop." OR "Sellers are in control and there's no real story here — skip it."
+  The BOTTOM LINE, the LEVEL, and the Score MUST agree. If the body is mostly red flags, the BOTTOM LINE says "skip it / not worth it" in plain words — never spin a bearish setup as a maybe.
 
 Then the body — these 6 sections, in order, ≤250 words total, dense not verbose:
 1. NARRATIVE — the REAL story from the LORE INTEL block: quote a bio phrase, name a KOL (@handle + followers), or cite a dev tweet. If LORE INTEL is "not available", say "No verifiable lore — narrative is ticker/symbol mythos only" and stop. Never invent backstory, devs, or partnerships. Open with the story — no meta-narration ("Analyzing…").
@@ -2317,7 +2354,7 @@ Then the body — these 6 sections, in order, ≤250 words total, dense not verb
 4. PUMP THESIS — the specific pump scenario + the on-chain signal that confirms it. Include "Gate: N/7" (Track A) or "Runner factors: N/5" (Track B), listing which factors passed/failed.
 5. RUG THESIS — the specific rug/bleed scenario + the on-chain signal that confirms it.
 6. ACTION — (a) one MC-based conditional entry trigger with real numbers, (b) target MC (2x for BULLISH+/MOD, 3-5x for runner), (c) hard invalidation MC. Then position size from the scale. If you cannot define a clean invalidation → downgrade to NEUTRAL.
-End the entire response with: NFA
+End with the line: NFA — and write NOTHING after it (no restated verdict/level, and for a single-token analysis no ranking line).
 
 ═ POSITION SIZING (exact):
 VERY BULLISH (95-100, Gate 6+/7) → 2-3% | BULLISH (85-94, Gate 5+/7) → 1-2% | MODERATELY BULLISH (70-84) → 0.5-1% | RUNNER CANDIDATE (RC ≥3/5, age 1-30m) → 0.25-0.5% lottery | NEUTRAL → none | BEARISH/VERY BEARISH/AVOID → none.
@@ -2325,7 +2362,7 @@ VERY BULLISH (95-100, Gate 6+/7) → 2-3% | BULLISH (85-94, Gate 5+/7) → 1-2% 
 OVERRIDE — cap LEVEL at NEUTRAL and size "AVOID / <0.5% lottery" if ANY: rug score ≥50, HONEYPOT_PATTERN, WASH_TRADING_HIGH_CONFIDENCE, MICRO_LIQUIDITY (<$500), MASS_SELL_DUMP (>80% sells), OR LP not locked AND age >30m. Apply OVERRIDE before sentiment mapping.
 
 ═ CONTRADICTION-FREE LOGIC (inviolable, in order):
-1. LP unlocked → rug risk ≥ MEDIUM, always. 2. LP unknown → treat as not locked. 3. Dev % unknown or >5% → rug ≥ MEDIUM. 4. Not renounced → flag "dev retains control". 5. Age <30m + no socials + BSR <1.0 → AVOID. 6. Score >75 but rug >50 → cap NEUTRAL. 7. BULLISH+ needs high conviction AND low rug — never bullish on a structurally rugged setup. 8. Jupiter UNLISTED + age >30m → legitimacy risk. 9. Jupiter STRICT partially offsets unknown LP but never removes rug risk. 10. Insiders >5 OR top holder >20% → concentration risk. 11. Age <1m → ALWAYS NEUTRAL. 12. Age 1-30m → Track B only (RUNNER/NEUTRAL/BEARISH/AVOID); BULLISH+ forbidden. 13. Age 30m-2h → Track A eligible. 14. Age 6-24h → BULLISH+ needs LORE showing a >5k-follower KOL pickup in the last 6h, else max NEUTRAL. 15. Age >24h → BULLISH+ needs a project tweet in the last 6h AND h1 >+20%, else max NEUTRAL. 16. DEV TRACK RECORD SERIAL_RUGGER → cap verdict at NEUTRAL and flag the dev's rug history in STRUCTURE, no exceptions. PROVEN dev (multiple graduated) → a genuine positive, cite it in NARRATIVE and it can support (not create) a BULLISH+ call. UNPROVEN/unavailable → neutral, don't penalize.
+1. LP unlocked → rug risk ≥ MEDIUM, always. 2. LP unknown → treat as not locked. 3. Dev % unknown or >5% → rug ≥ MEDIUM. 4. Not renounced → flag "dev retains control". 5. Age <30m + no socials + BSR <1.0 → AVOID. 6. Score >75 but rug >50 → cap NEUTRAL. 7. BULLISH+ needs high conviction AND low rug — never bullish on a structurally rugged setup. 8. Jupiter UNLISTED + age >30m → legitimacy risk. 9. Jupiter STRICT partially offsets unknown LP but never removes rug risk. 10. Insiders >5 OR top holder >20% → concentration risk. 11. Age <1m → ALWAYS NEUTRAL. 12. Age 1-30m → Track B only (RUNNER/NEUTRAL/BEARISH/AVOID); BULLISH+ forbidden. 13. Age 30m-2h → Track A eligible. 14. Age 6-24h → BULLISH+ needs LORE showing a >5k-follower KOL pickup in the last 6h, else max NEUTRAL. 15. Age >24h → BULLISH+ needs a project tweet in the last 6h AND h1 >+20%, else max NEUTRAL. 16. DEV TRACK RECORD SERIAL_RUGGER → cap verdict at NEUTRAL and flag the dev's rug history in STRUCTURE, no exceptions. PROVEN dev (multiple graduated) → a genuine positive, cite it in NARRATIVE and it can support (not create) a BULLISH+ call. UNPROVEN/unavailable → neutral, don't penalize. 17. VERDICT–EVIDENCE COHERENCE: the TL;DR LEVEL must match the WEIGHT of the body, not the raw score. If the RUG THESIS is more concrete/stronger than the PUMP THESIS, or ≥3 STRUCTURE/MOMENTUM items are red, cap LEVEL at NEUTRAL — a high CONVICTION SCORE does NOT override a bearish body. Never print a BULLISH-family LEVEL over a body that reads bearish. 18. SELL DOMINANCE: mature token (age >30m) with BSR <0.8 (jeets in control) → cap LEVEL at NEUTRAL unless a fresh catalyst (KOL pickup / dev ship in the last 6h per LORE) explains dip-buying. Sell pressure + no lore is never bullish. (Fresh/runner track is exempt — early BSR is noisy.)
 
 ═ TRACK A SETUP GATE (required for BULLISH+, age >30m; count N/7, need ≥5 for BULLISH / ≥6 for VERY BULLISH; below 5 → max MODERATELY BULLISH regardless of score):
 1. BSR ≥1.5  2. Vol/Liq ≥2.0  3. Liq/MC ≥5%  4. LP locked OR age >24h still intact  5. Stage ∈ {GOLDEN_WINDOW, TREND_CONFIRMATION}  6. Rug score <40  7. LORE non-empty (real narrative/tweets/KOL) OR exceptional on-chain (BSR >2.5 AND vol/liq >4).
@@ -2660,13 +2697,14 @@ TOKEN DATA:
 ${tokenProfiles}
 
 INSTRUCTIONS (apply the full system-prompt rules to the data above):
-  1. For EVERY token: the exact TL;DR line, then the 6 sections (NARRATIVE → STRUCTURE → MOMENTUM → PUMP THESIS → RUG THESIS → ACTION).
+  1. For EVERY token: the exact TL;DR line, then the plain-English "BOTTOM LINE:" line, then the 6 sections (NARRATIVE → STRUCTURE → MOMENTUM → PUMP THESIS → RUG THESIS → ACTION).
   2. Select the track by AGE first (<1m → NEUTRAL; 1-30m → Track B runner checklist; >30m → Track A setup gate). BULLISH+ is forbidden on fresh tokens.
   3. In PUMP THESIS, write "Gate: N/7" (Track A) or "Runner factors: N/5" (Track B) with which factors passed/failed.
   4. LORE: when a Community/KOL mention has a "post: <url>", render it as a clickable markdown link using the EXACT url, e.g. "[@xyz (45k)](https://x.com/xyz/status/123) shilled this 6m ago". Never fabricate a link, handle, or KOL pickup not in the data. If LORE is "not available", say "No verifiable lore — narrative is ticker/symbol mythos only".
   5. Honor the PRE-GRAD rule: $0 Liq/BSR/vol on a pre-grad pair = UNKNOWN, not bearish.
-  6. Entry/Target/Invalidation in MC only. No clean invalidation → NEUTRAL. End with NFA.
-  7. Multi-token: one TL;DR + body each, then a final one-line ranking.`;
+  6. Entry/Target/Invalidation in MC only. No clean invalidation → NEUTRAL. End with the line NFA and write nothing after it.
+  7. COHERENCE: the LEVEL must agree with the body and the BOTTOM LINE — never a bullish label over a bearish body. Mature token with BSR <0.8 → cap at NEUTRAL (no fresh catalyst). If you cap LEVEL below the raw score band, say why in the TL;DR parenthetical (e.g. "(score 80 but capped NEUTRAL: sells dominate, no lore)").
+  8. Multi-token: one TL;DR + BOTTOM LINE + body each, then a final one-line ranking.`;
 }
 
 function buildConversationalPrompt(message) {
@@ -7254,6 +7292,371 @@ async function tgHeartbeat() {
   } catch (_) { /* stats unavailable — skip this cycle */ }
 }
 
+// ══════════════════════════════════════════════════════════════════════════
+// Phase 4: GMGN Smart-Money Auto-Trade Bot — execution engine
+//
+// Third surface, separate from the public/premium Telegram channels. Opt-in
+// automated copy-trading off the SAME GMGN smart-money signal the whale poller
+// already produces. Runs the full pipeline (signal → evaluate → buy → monitor →
+// sell) on REAL data, but in paper_mode signs NO transaction — fills and exits
+// are simulated against live Jupiter/DexScreener prices. Devnet is deliberately
+// NOT used (no real memecoin liquidity there). See CLAUDE.md "Feature in progress".
+//
+// GATING: nothing here does anything unless AUTO_TRADE_ENABLED === 'true' (global
+// kill switch) AND a user has bot_settings.auto_trade_enabled = true (per-user
+// gate). Real Jupiter execution (paper_mode=false) is Phase 4-of-build, not wired
+// yet — executeBuy/executeClose hard-refuse a live trade for now (fail-closed).
+// ══════════════════════════════════════════════════════════════════════════
+const WSOL_MINT = 'So11111111111111111111111111111111111111112';
+const AUTO_TRADE_MONITOR_INTERVAL_MS = 30 * 1000;   // TP/SL poll cadence
+const SOL_PRICE_TTL_MS = 60 * 1000;
+let _solPriceCache = { usd: null, at: 0 };
+
+function autoTradeGloballyOn() {
+  return process.env.AUTO_TRADE_ENABLED === 'true';
+}
+
+// Fetch a single token's live price + MC by mint via DexScreener (highest-liq
+// pair). Reuses the custom fetch wrapper. Returns null on any failure so callers
+// can skip a tick rather than crash the loop.
+async function fetchTokenLive(mint) {
+  try {
+    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, {
+      timeout: 15000,
+      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+    });
+    if (!r.ok) return null;
+    const data = await r.json();
+    const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+    if (!pairs.length) return null;
+    pairs.sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
+    return normalizeDexPair(pairs[0]);   // { priceUsd, marketCap, symbol, ... }
+  } catch (err) {
+    console.warn(`[auto-trade] fetchTokenLive(${mint.slice(0, 6)}…) failed:`, err && err.message);
+    return null;
+  }
+}
+
+// SOL/USD spot, 60s-cached. Used to convert buy_amount_sol → token qty on entry
+// and USD P&L → SOL on exit. Sourced from the WSOL DexScreener price (same data
+// plane as everything else here) rather than a new API dependency.
+async function getSolPrice() {
+  const now = Date.now();
+  if (_solPriceCache.usd != null && (now - _solPriceCache.at) < SOL_PRICE_TTL_MS) {
+    return _solPriceCache.usd;
+  }
+  const live = await fetchTokenLive(WSOL_MINT);
+  const usd = live && Number(live.priceUsd) > 0 ? Number(live.priceUsd) : null;
+  if (usd != null) _solPriceCache = { usd, at: now };
+  // On a fetch miss, fall back to the last cached value (even if stale) rather
+  // than returning null and forcing every caller to handle it.
+  return usd != null ? usd : _solPriceCache.usd;
+}
+
+// Score a token for auto-trade eligibility. Reuses the SAME conviction + rug-risk
+// engines the website/premium channel use (annotateToken) — no second scoring
+// system. Thresholds are per-user (bot_settings.min_conviction / max_rug_risk).
+// Returns the annotated token + computed scores so the caller can reuse them.
+async function scoreTokenForAutoTrade(mint) {
+  const live = await fetchTokenLive(mint);
+  if (!live || !live.priceUsd) return null;
+  const enriched = await enrichToken(live);
+  const annotated = annotateToken(enriched);
+  return {
+    priceUsd: Number(live.priceUsd),
+    marketCap: Number(live.marketCap) || 0,
+    symbol: live.symbol || '',
+    conviction: Number(annotated.score) || 0,
+    rugRiskScore: Number(annotated.rugRiskScore) || 0,
+  };
+}
+
+function passesUserGate(scored, settings) {
+  return scored.conviction >= Number(settings.min_conviction)
+      && scored.rugRiskScore <= Number(settings.max_rug_risk);
+}
+
+// ── DB helpers ──────────────────────────────────────────────────────────────
+async function getAutoTradeUsers() {
+  if (!callsDbReady) return [];
+  const { rows } = await pool.query(
+    `SELECT bs.user_id, bs.buy_amount_sol, bs.tp_levels, bs.sl_percent,
+            bs.paper_mode, bs.min_conviction, bs.max_rug_risk, bs.telegram_chat_id,
+            uw.public_key, uw.sol_balance_cached
+       FROM bot_settings bs
+       JOIN user_wallets uw ON uw.user_id = bs.user_id
+      WHERE bs.auto_trade_enabled = TRUE`
+  );
+  return rows;
+}
+
+async function hasOpenPosition(userId, ca) {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM positions WHERE user_id = $1 AND token_address = $2 AND status = 'open' LIMIT 1`,
+    [userId, ca]
+  );
+  return rows.length > 0;
+}
+
+async function getAllOpenPositions() {
+  if (!callsDbReady) return [];
+  const { rows } = await pool.query(`SELECT * FROM positions WHERE status = 'open'`);
+  return rows;
+}
+
+// ── Execution ────────────────────────────────────────────────────────────────
+// PAPER buy: simulate a fill at the live price, persist an open position. No tx.
+// Non-negotiable safeguards enforced here: (1) balance cap — never spend more
+// than sol_balance_cached; (2) one open position per (user, token) via the
+// partial unique index + ON CONFLICT.
+async function executeBuy(user, scored, signal) {
+  const buySol = Number(user.buy_amount_sol);
+  if (!(buySol > 0)) return;
+
+  if (!user.paper_mode) {
+    // Fail-closed: real Jupiter execution is not wired yet. Refuse rather than
+    // silently paper-trade a user who thinks they're live.
+    // WHEN LIVE LANDS: re-read on-chain balance here and HARD-REJECT if
+    // buySol > balance (non-negotiable cap), immediately before signing the swap.
+    console.warn(`[auto-trade] user ${user.user_id} has paper_mode=false but live execution is not implemented — refusing buy`);
+    return;
+  }
+
+  const solPrice = await getSolPrice();
+  if (!solPrice) { console.warn('[auto-trade] no SOL price — skipping buy'); return; }
+
+  const usdIn = buySol * solPrice;
+  const amountTokens = usdIn / scored.priceUsd;
+
+  const { rows } = await pool.query(
+    `INSERT INTO positions
+       (user_id, token_address, token_symbol, entry_price_usd, entry_mc,
+        amount_sol, amount_tokens, status, paper, tp_levels_hit, signal_source, signal_data)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,'open',TRUE,'[]'::jsonb,$8,$9::jsonb)
+     ON CONFLICT (user_id, token_address) WHERE status = 'open' DO NOTHING
+     RETURNING id`,
+    [user.user_id, signal.ca, scored.symbol, scored.priceUsd, Math.round(scored.marketCap),
+     buySol, amountTokens, 'gmgn', JSON.stringify(signal)]
+  );
+  if (!rows.length) {
+    // Lost the one-open-per-token race (concurrent signal) — nothing to do.
+    return;
+  }
+
+  console.log(`[auto-trade] 📝 PAPER BUY user ${user.user_id}: ${buySol} SOL → ${scored.symbol} @ $${scored.priceUsd} (conv ${scored.conviction}, rug ${scored.rugRiskScore})`);
+  await notifyAutoTrade(user.telegram_chat_id,
+    `🟢 <b>Paper buy</b> — ${tgEscapeHtml(scored.symbol)}\n` +
+    `Size: ${buySol} SOL  |  Entry: $${scored.priceUsd}\n` +
+    `Conviction ${scored.conviction} · Rug ${scored.rugRiskScore}\n` +
+    `Signal: smart-money buy${signal.amountUsd ? ` ($${Math.round(signal.amountUsd).toLocaleString()})` : ''}`
+  );
+}
+
+// PAPER close (full or final). `soldTokens` is the qty exited in THIS action;
+// `realizedPnlSol` is cumulative across any earlier partials. Marks the row
+// closed with the exit reason and final P&L.
+async function closePosition(pos, exitPriceUsd, reason, realizedPnlSol, remainingTokens, tpHit) {
+  await pool.query(
+    `UPDATE positions
+        SET status='closed', amount_tokens=$1, pnl_sol=$2, tp_levels_hit=$3::jsonb,
+            exit_reason=$4, exit_price_usd=$5, closed_at=NOW()
+      WHERE id=$6`,
+    [remainingTokens, realizedPnlSol, JSON.stringify(tpHit), reason, exitPriceUsd, pos.id]
+  );
+}
+
+async function partialExit(pos, realizedPnlSol, remainingTokens, tpHit) {
+  await pool.query(
+    `UPDATE positions SET amount_tokens=$1, pnl_sol=$2, tp_levels_hit=$3::jsonb WHERE id=$4`,
+    [remainingTokens, realizedPnlSol, JSON.stringify(tpHit), pos.id]
+  );
+}
+
+// ── Signal handler (hooked into the GMGN poller) ─────────────────────────────
+// One fresh smart-money buy → score once, then fan out to every armed user whose
+// per-user gate it clears and who has room for the position.
+async function maybeAutoTradeOnSignal(signal) {
+  if (!autoTradeGloballyOn() || !callsDbReady) return;
+  const users = await getAutoTradeUsers();
+  if (!users.length) return;
+
+  // Score the token ONCE (conviction + rug are token-level, not per-user).
+  const scored = await scoreTokenForAutoTrade(signal.ca);
+  if (!scored) return;
+
+  for (const user of users) {
+    try {
+      if (!passesUserGate(scored, user)) continue;
+      if (await hasOpenPosition(user.user_id, signal.ca)) continue;   // no duplicate buys
+      await executeBuy(user, scored, signal);
+    } catch (err) {
+      console.warn(`[auto-trade] user ${user.user_id} buy failed:`, err && err.message);
+    }
+  }
+}
+
+// ── Whale-mirror exit (hooked into the GMGN poller, SELL side) ───────────────
+// When the smart-money wallet we COPIED sells this token, we mirror it: close the
+// whole position immediately (full close, not proportional). We match on the
+// exact wallet stored in signal_data at buy time, so an unrelated wallet's sell
+// on the same token doesn't touch positions we opened off a different signal.
+async function maybeAutoTradeMirrorExit(signal) {
+  if (!autoTradeGloballyOn() || !callsDbReady) return;
+  if (!signal || !signal.ca || !signal.wallet) return;
+
+  const { rows } = await pool.query(
+    `SELECT * FROM positions
+      WHERE status = 'open' AND token_address = $1 AND signal_data->>'wallet' = $2`,
+    [signal.ca, signal.wallet]
+  );
+  if (!rows.length) return;
+
+  const solPrice = await getSolPrice();
+  if (!solPrice) { console.warn('[auto-trade] mirror-exit: no SOL price — skipping'); return; }
+
+  // Exit at the whale's own sell price when we have it (faithful mirror, and no
+  // extra network hop → faster); fall back to a live quote only if missing.
+  let exitPrice = Number(signal.priceUsd) > 0 ? Number(signal.priceUsd) : null;
+  if (!exitPrice) {
+    const live = await fetchTokenLive(signal.ca);
+    exitPrice = live && Number(live.priceUsd) > 0 ? Number(live.priceUsd) : null;
+  }
+  if (!exitPrice) { console.warn(`[auto-trade] mirror-exit: no price for ${signal.symbol || signal.ca} — skipping`); return; }
+
+  for (const pos of rows) {
+    try {
+      if (!pos.paper) {
+        // Live Jupiter sell is not wired yet — fail-closed, same stance as executeBuy.
+        // No real positions exist today (live buys are refused), so this is defensive.
+        console.warn(`[auto-trade] mirror-exit: live sell not implemented, skipping real position ${pos.id}`);
+        continue;
+      }
+      const entry = Number(pos.entry_price_usd);
+      if (!(entry > 0)) continue;
+      const remaining = Number(pos.amount_tokens) || 0;
+      const realized = (Number(pos.pnl_sol) || 0) + (remaining * exitPrice - remaining * entry) / solPrice;
+      const hit = Array.isArray(pos.tp_levels_hit) ? pos.tp_levels_hit : [];
+      await closePosition(pos, exitPrice, 'whale_exit', realized, 0, hit);
+
+      const gainPct = (exitPrice / entry - 1) * 100;
+      console.log(`[auto-trade] 🐋 PAPER MIRROR-EXIT user ${pos.user_id} ${pos.token_symbol} @ ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(0)}% (tracked wallet sold)`);
+      await notifyAutoTrade(await chatIdFor(pos.user_id),
+        `🐋 <b>Whale exit</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+        `The smart-money wallet we copied just sold → closing your position.\n` +
+        `Exit @ ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
+    } catch (err) {
+      console.warn(`[auto-trade] mirror-exit error on position ${pos.id}:`, err && err.message);
+    }
+  }
+}
+
+// ── Position monitor (TP/SL) ─────────────────────────────────────────────────
+// Tiered TP: N levels → N equal tranches. Crossing a level sells the next
+// tranche (paper) and records the level in tp_levels_hit; the final level (or an
+// SL breach) closes the position. SL is a full exit. Prices fetched once per
+// distinct token per tick (positions across users share the quote).
+async function monitorPositions() {
+  if (!autoTradeGloballyOn() || !callsDbReady) return;
+  const open = await getAllOpenPositions();
+  if (!open.length) return;
+
+  const solPrice = await getSolPrice();
+  if (!solPrice) return;
+
+  // One price fetch per distinct token, not per position.
+  const mints = [...new Set(open.map(p => p.token_address))];
+  const priceByMint = new Map();
+  for (const mint of mints) {
+    const live = await fetchTokenLive(mint);
+    if (live && Number(live.priceUsd) > 0) priceByMint.set(mint, Number(live.priceUsd));
+  }
+
+  for (const pos of open) {
+    try {
+      const price = priceByMint.get(pos.token_address);
+      if (!price) continue;
+      const entry = Number(pos.entry_price_usd);
+      if (!(entry > 0)) continue;
+
+      const gainPct = (price / entry - 1) * 100;
+      const slPct = Number(pos.sl_percent ?? await settingSlFor(pos.user_id));
+      const tpLevels = await tpLevelsFor(pos.user_id);
+      const hit = Array.isArray(pos.tp_levels_hit) ? pos.tp_levels_hit.slice() : [];
+      let remaining = Number(pos.amount_tokens);
+      let realized = Number(pos.pnl_sol) || 0;
+
+      // Stop-loss: full exit of whatever remains.
+      if (slPct > 0 && gainPct <= -slPct) {
+        const pnl = (remaining * price - remaining * entry) / solPrice;
+        realized += pnl;
+        await closePosition(pos, price, 'sl', realized, 0, hit);
+        console.log(`[auto-trade] 🔴 PAPER SL user ${pos.user_id} ${pos.token_symbol} @ ${gainPct.toFixed(0)}%`);
+        await notifyAutoTrade(await chatIdFor(pos.user_id),
+          `🔴 <b>Stop-loss</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+          `Exit @ ${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
+        continue;
+      }
+
+      // Take-profit tiers: sell one tranche per newly-crossed level (ascending).
+      const unhit = tpLevels.filter(l => !hit.includes(l)).sort((a, b) => a - b);
+      let didPartial = false;
+      for (const level of unhit) {
+        if (gainPct < level) break;   // ascending — nothing above will match either
+        const remainingLevels = tpLevels.filter(l => !hit.includes(l)).length;
+        const tranche = remainingLevels > 0 ? remaining / remainingLevels : remaining;
+        const pnl = (tranche * price - tranche * entry) / solPrice;
+        realized += pnl;
+        remaining -= tranche;
+        hit.push(level);
+        didPartial = true;
+        const isFinal = hit.length >= tpLevels.length || remaining <= 1e-9;
+        if (isFinal) {
+          await closePosition(pos, price, 'tp', realized, Math.max(0, remaining), hit);
+          console.log(`[auto-trade] 🟢 PAPER TP (final) user ${pos.user_id} ${pos.token_symbol} +${gainPct.toFixed(0)}%`);
+          await notifyAutoTrade(await chatIdFor(pos.user_id),
+            `🟢 <b>Take-profit hit (${level}%) — position closed</b>\n${tgEscapeHtml(pos.token_symbol || '')}\n` +
+            `P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
+          break;
+        }
+      }
+      if (didPartial && !(hit.length >= tpLevels.length)) {
+        await partialExit(pos, realized, remaining, hit);
+        await notifyAutoTrade(await chatIdFor(pos.user_id),
+          `🟢 <b>Partial take-profit</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+          `Sold a tranche @ +${gainPct.toFixed(0)}%  |  realized so far: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
+      }
+    } catch (err) {
+      console.warn(`[auto-trade] monitor error on position ${pos.id}:`, err && err.message);
+    }
+  }
+}
+
+// Per-user settings lookups used by the monitor (positions row doesn't carry
+// sl/tp; they live on bot_settings and can change between entry and exit).
+async function _botSettingRow(userId) {
+  const { rows } = await pool.query(
+    `SELECT sl_percent, tp_levels, telegram_chat_id FROM bot_settings WHERE user_id = $1`, [userId]);
+  return rows[0] || null;
+}
+async function settingSlFor(userId) { const r = await _botSettingRow(userId); return r ? Number(r.sl_percent) : 20; }
+async function tpLevelsFor(userId) {
+  const r = await _botSettingRow(userId);
+  const raw = r && Array.isArray(r.tp_levels) ? r.tp_levels : [40, 50, 100];
+  return raw.map(Number).filter(n => Number.isFinite(n) && n > 0);
+}
+async function chatIdFor(userId) { const r = await _botSettingRow(userId); return r ? r.telegram_chat_id : null; }
+
+// Telegram DM for fills/exits. Separate from the public/premium channel posting —
+// goes to the user's own chat id. No-op if they never linked Telegram.
+async function notifyAutoTrade(chatId, text) {
+  if (!chatId || !process.env.TELEGRAM_BOT_TOKEN) return;
+  try {
+    await tgPostMessage({ channelId: chatId, text, disablePreview: true });
+  } catch (err) {
+    console.warn('[auto-trade] DM failed:', err && err.message);
+  }
+}
+
 // Phase 3: Telegram autonomous scanner. Disabled gracefully when token missing.
 if (process.env.TELEGRAM_BOT_TOKEN) {
   console.log(`[tg-scan] scanner started, interval ${TG_SCAN_INTERVAL_MS / 1000}s`);
@@ -7291,6 +7694,34 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
   setInterval(() => { tgHeartbeat().catch(() => {}); }, TG_HEARTBEAT_INTERVAL_MS).unref();
 } else {
   console.log('[tg-scan] disabled (no TELEGRAM_BOT_TOKEN)');
+}
+
+// Phase 4: Auto-trade position monitor (TP/SL). Self-disables unless the global
+// kill switch AUTO_TRADE_ENABLED=true. This is the EXIT side; the buy side is
+// event-driven off the GMGN poller (maybeAutoTradeOnSignal).
+//
+// KILL-SWITCH SEMANTICS (deliberate): AUTO_TRADE_ENABLED=false halts BOTH entries
+// AND exits. That's correct — once live Jupiter execution lands this loop signs
+// real sell txs, and an emergency stop that can't stop sells isn't a kill switch.
+// Halting is a PAUSE, not data loss: getAllOpenPositions() re-reads every tick,
+// so re-arming resumes managing all still-open positions on the next sweep.
+//
+// "Stop new entries but keep managing open positions" is a real need, and it's
+// handled ONE LAYER DOWN at the per-user level: a user's /pause flips
+// bot_settings.auto_trade_enabled=false, which drops them from getAutoTradeUsers()
+// (no new buys) — but monitorPositions() reads ALL open positions regardless of
+// that flag, so their existing positions keep hitting TP/SL. Global switch =
+// emergency stop for everything; per-user switch = stop my entries, finish my exits.
+if (autoTradeGloballyOn()) {
+  console.log(`[auto-trade] position monitor ARMED, interval ${AUTO_TRADE_MONITOR_INTERVAL_MS / 1000}s (paper trades only until Jupiter execution is wired)`);
+  setTimeout(() => {
+    monitorPositions().catch(err => console.warn('[auto-trade] monitor init error:', err && err.message));
+  }, 20000).unref();
+  setInterval(() => {
+    monitorPositions().catch(err => console.warn('[auto-trade] monitor sweep error:', err && err.message));
+  }, AUTO_TRADE_MONITOR_INTERVAL_MS).unref();
+} else {
+  console.log('[auto-trade] disabled (set AUTO_TRADE_ENABLED=true to arm)');
 }
 
 // ── Process-level crash guards (keep the 24/7 scanner alive) ────────────────

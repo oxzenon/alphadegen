@@ -121,7 +121,7 @@ html, body { overflow-x: hidden; max-width: 100%; }
 
 .logo{  
     align-items: center;
-    padding: .3em;
+    padding: 0;
     margin: 0;
     align-items: center;
     align-content: center;
@@ -1795,6 +1795,18 @@ footer {
   }
   .modals .num-2 { font-size: 17px; }
 
+  @media (max-width: 420px) {
+    .scan {
+      flex-direction: column;
+      gap: 16px;
+      padding: 0.8em 0.6em;
+    }
+    .scan .modals {
+      flex: 1 1 100%;
+      width: 100%;
+    }
+  }
+
   /* Features grid → single column */
   #feature,
   #Features { padding: 36px 12px; }
@@ -3059,6 +3071,52 @@ footer {
   .right-head-btn { overflow-x: auto; flex-wrap: nowrap; min-width: 0; -webkit-overflow-scrolling: touch; }
   .token-card { overflow-x: auto; flex-wrap: nowrap; min-width: 0; max-width: 100%; box-sizing: border-box; }
   .live-feed, .live-feed * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+}
+
+/* Fix tiny phones: wrap the terminal tabs and stats instead of forcing a horizontal slider. */
+@media (max-width: 500px) {
+  .right {
+    padding: 1em 0.8em;
+    margin-top: 1em;
+  }
+  .right-head-btn {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    justify-content: stretch;
+    gap: 6px;
+  }
+  .right-head-btn button {
+    flex: 1 1 min(120px, calc(50% - 6px));
+    min-width: 0;
+    width: auto;
+  }
+  .token-card {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    gap: 6px;
+  }
+  .cards {
+    flex: 1 1 min(50%, 160px);
+    min-width: 0;
+    width: auto;
+  }
+}
+
+@media (max-width: 360px) {
+  .right {
+    padding: 0.9em 0.75em;
+  }
+  .right-head-btn {
+    gap: 4px;
+  }
+  .right-head-btn button {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .cards {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
 }
 
 /* ── Mobile hero: id-scoped so it always wins the specificity battle ───────── */

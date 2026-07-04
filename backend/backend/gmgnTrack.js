@@ -89,14 +89,19 @@ function extractJsonObject(text) {
   return null;
 }
 
-async function fetchSmartmoneyBuys(opts = {}) {
+// Fetch the smart-money feed ONCE and return every trade regardless of side.
+// The CLI's `--side` is a client-side filter (it fetches all, then filters), so
+// asking for buys and sells separately is two identical network calls. We omit
+// it and split on each record's `side` field in the caller instead — one fetch,
+// both directions, which also means whale SELLS arrive on the same poll as buys
+// (matters for fast whale-mirror exits).
+async function fetchSmartmoneyTrades(opts = {}) {
   if (!process.env.GMGN_API_KEY) {
     throw new Error('GMGN_API_KEY not set');
   }
   const chain = opts.chain || 'sol';
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : 30;
-  const side = opts.side || 'buy';
-  const raw = await runCli(['track', 'smartmoney', '--chain', chain, '--side', side, '--limit', String(limit), '--raw']);
+  const raw = await runCli(['track', 'smartmoney', '--chain', chain, '--limit', String(limit), '--raw']);
   const json = extractJsonObject(raw);
   if (!json) throw new Error('gmgn-cli returned non-JSON output');
   let parsed;
@@ -105,4 +110,10 @@ async function fetchSmartmoneyBuys(opts = {}) {
   return Array.isArray(parsed && parsed.list) ? parsed.list : [];
 }
 
-module.exports = { fetchSmartmoneyBuys };
+// Back-compat wrapper — buy-only view over the single fetch above.
+async function fetchSmartmoneyBuys(opts = {}) {
+  const list = await fetchSmartmoneyTrades(opts);
+  return list.filter(t => ((t && t.side) || 'buy') === 'buy');
+}
+
+module.exports = { fetchSmartmoneyBuys, fetchSmartmoneyTrades };
