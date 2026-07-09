@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Direction 01 — Command Line | AlphaDegen Hero Concepts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,400;0,500;0,700;0,800;1,400&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg: #071018;
+    --bg-deep: #04090e;
+    --panel: #0B1622;
+    --border: #163040;
+    --ink: #E8F4EC;
+    --ink-dim: #8A99A8;
+    --ink-mute: #4a5a66;
+    --green: #39FF88;
+    --green-soft: #4ADE80;
+    --green-dark: #123D27;
+    --red: #FF5C5C;
+    --amber: #FFC24B;
+    --cyan: #00D1FF;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    background: var(--bg-deep);
+    color: var(--ink);
+    font-family: 'JetBrains Mono', Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    overflow-x: hidden;
+  }
+
+  /* ── concept badge ── */
+  .concept-badge{
+    position: fixed; bottom: 16px; right: 16px; z-index: 99;
+    font-size: 11px; letter-spacing: .12em; color: var(--ink-mute);
+    background: rgba(7,16,24,.85); border: 1px solid var(--border);
+    padding: 8px 12px; border-radius: 6px; text-decoration: none;
+  }
+  .concept-badge:hover{ color: var(--green); border-color: var(--green-dark); }
+
+  /* ── nav (minimal, real) ── */
+  nav{
+    display:flex; align-items:center; justify-content:space-between;
+    padding: 18px 32px;
+    border-bottom: 1px solid rgba(22,48,64,.6);
+    background: rgba(4,9,14,.7); backdrop-filter: blur(8px);
+    position: relative; z-index: 10;
+  }
+  .logo{ font-weight: 800; font-size: 15px; letter-spacing: .06em; }
+  .logo b{ color: var(--green); }
+  .nav-right{ display:flex; align-items:center; gap: 24px; }
+  .nav-right a{ color: var(--ink-dim); text-decoration:none; font-size: 12px; letter-spacing:.08em; }
+  .nav-right a:hover{ color: var(--ink); }
+  .nav-launch{
+    color: var(--bg-deep) !important; background: var(--green);
+    padding: 8px 16px; border-radius: 4px; font-weight: 700;
+  }
+
+  /* ── hero = the terminal ── */
+  .hero{
+    position: relative;
+    min-height: calc(100vh - 61px);
+    display: flex; flex-direction: column;
+    background:
+      radial-gradient(1200px 600px at 70% -10%, rgba(57,255,136,.05), transparent 60%),
+      var(--bg-deep);
+  }
+  /* scanlines + vignette — very restrained */
+  .hero::before{
+    content:""; position:absolute; inset:0; pointer-events:none; z-index:1;
+    background: repeating-linear-gradient(0deg, rgba(255,255,255,.014) 0 1px, transparent 1px 3px);
+  }
+  .hero::after{
+    content:""; position:absolute; inset:0; pointer-events:none; z-index:1;
+    background: radial-gradient(120% 90% at 50% 40%, transparent 55%, rgba(0,0,0,.5));
+  }
+
+  /* terminal chrome strip */
+  .chrome{
+    display:flex; align-items:center; gap: 18px;
+    padding: 10px 32px;
+    font-size: 11px; color: var(--ink-mute); letter-spacing: .06em;
+    border-bottom: 1px solid rgba(22,48,64,.45);
+    position: relative; z-index: 2;
+  }
+  .chrome .dots{ display:flex; gap:6px; }
+  .chrome .dots span{ width:9px;height:9px;border-radius:50%;background:#15242f; border:1px solid #1e3543; }
+  .chrome .sess{ color: var(--ink-dim); }
+  .chrome .spacer{ flex:1; }
+  .chrome .stat b{ color: var(--green-soft); font-weight: 500; }
+  .chrome .live{ color: var(--green); display:flex; align-items:center; gap:6px; }
+  .live-dot{ width:6px;height:6px;border-radius:50%;background:var(--green); animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse{ 0%,100%{opacity:1; box-shadow:0 0 0 0 rgba(57,255,136,.5)} 50%{opacity:.55; box-shadow:0 0 0 5px rgba(57,255,136,0)} }
+
+  .term{
+    flex: 1; display:flex; flex-direction:column;
+    padding: 34px 32px 0;
+    max-width: 1240px; width: 100%;
+    margin: 0 auto;
+    position: relative; z-index: 2;
+  }
+
+  /* boot log */
+  .boot{ font-size: 13px; line-height: 1.9; color: var(--ink-mute); min-height: 118px; }
+  .boot .cmd{ color: var(--ink); }
+  .boot .cmd::before{ content:"$ "; color: var(--green); }
+  .boot .ok{ color: var(--green-soft); }
+  .boot .val{ color: var(--cyan); }
+
+  /* headline typed as terminal output */
+  .headline{
+    margin: 28px 0 18px;
+    font-weight: 800;
+    font-size: clamp(38px, 6.6vw, 92px);
+    line-height: 1.04;
+    letter-spacing: -0.035em;
+    color: var(--ink);
+    min-height: 3.15em;
+  }
+  .headline .alpha{
+    color: var(--green);
+    text-shadow: 0 0 28px rgba(57,255,136,.4), 0 0 90px rgba(57,255,136,.18);
+  }
+  .cursor{
+    display:inline-block; width: .55em; height: 1em;
+    background: var(--green); vertical-align: -0.12em;
+    margin-left: .06em;
+    animation: blink 1.05s steps(1) infinite;
+  }
+  @keyframes blink{ 50%{ opacity: 0 } }
+
+  .subline{
+    font-size: 14px; line-height: 1.75; color: var(--ink-dim);
+    max-width: 640px;
+    opacity: 0; transform: translateY(6px);
+    transition: opacity .6s ease, transform .6s ease;
+  }
+  .subline::before{ content:"# "; color: var(--ink-mute); }
+  .revealed .subline{ opacity: 1; transform: none; }
+
+  /* prompt-style CTAs */
+  .cta-row{
+    display:flex; gap: 14px; margin: 26px 0 8px; flex-wrap: wrap;
+    opacity: 0; transform: translateY(6px);
+    transition: opacity .6s ease .15s, transform .6s ease .15s;
+  }
+  .revealed .cta-row{ opacity: 1; transform: none; }
+  .cta{
+    font-family: inherit; font-size: 14px; font-weight: 700;
+    letter-spacing: .02em; cursor: pointer;
+    padding: 14px 22px; border-radius: 6px;
+    transition: all .18s ease;
+  }
+  .cta-primary{
+    background: var(--green); color: #05130b; border: 1px solid var(--green);
+    box-shadow: 0 0 24px rgba(57,255,136,.22);
+  }
+  .cta-primary:hover{ background:#5cffa0; box-shadow: 0 0 40px rgba(57,255,136,.4); transform: translateY(-1px); }
+  .cta-ghost{
+    background: transparent; color: var(--green-soft);
+    border: 1px solid var(--border);
+  }
+  .cta-ghost:hover{ border-color: var(--green-dark); background: rgba(57,255,136,.05); }
+  .cta .dollar{ opacity:.65; margin-right: 8px; font-weight: 400; }
+
+  /* live stream region — headline and data are one flow */
+  .stream-wrap{
+    margin-top: auto;
+    border-top: 1px solid rgba(22,48,64,.55);
+    padding-top: 14px;
+    padding-bottom: 26px;
+    opacity: 0;
+    transition: opacity .8s ease .3s;
+  }
+  .revealed .stream-wrap{ opacity: 1; }
+  .stream-label{
+    font-size: 10px; letter-spacing: .22em; color: var(--ink-mute);
+    display:flex; align-items:center; gap: 10px; margin-bottom: 10px;
+  }
+  .stream-label .live-dot{ width:5px;height:5px; }
+  .stream{
+    height: 148px; overflow: hidden;
+    font-size: 12.5px; line-height: 2.14;
+    mask-image: linear-gradient(to bottom, transparent, black 18%, black 100%);
+    -webkit-mask-image: linear-gradient(to bottom, transparent, black 18%, black 100%);
+  }
+  .row{ display:flex; gap: 14px; white-space: nowrap; color: var(--ink-dim); }
+  .row .ts{ color: var(--ink-mute); }
+  .row .sig{ width: 1.2em; text-align:center; }
+  .row.buy .sig{ color: var(--green); }
+  .row.buy .amt{ color: var(--green-soft); }
+  .row.win .sig, .row.win .amt{ color: var(--green); }
+  .row.pair .sig{ color: var(--cyan); }
+  .row.risk .sig, .row.risk .amt{ color: var(--amber); }
+  .row.sell .sig, .row.sell .amt{ color: var(--red); }
+  .row .tok{ color: var(--ink); font-weight: 500; }
+  .row .meta{ color: var(--ink-mute); }
+  .row.fresh{ animation: rowIn .35s ease; }
+  @keyframes rowIn{ from{ opacity:0; transform: translateY(6px);} }
+
+  @media (max-width: 720px){
+    nav{ padding: 14px 18px; }
+    .nav-right a:not(.nav-launch){ display:none; }
+    .chrome{ padding: 10px 18px; } .chrome .stat{ display:none; }
+    .term{ padding: 24px 18px 0; }
+    .boot{ font-size: 11.5px; min-height: 104px; }
+    .headline{ font-size: clamp(34px, 10.5vw, 48px); }
+    .cta-row{ flex-direction: column; } .cta{ width: 100%; text-align:center; }
+    .stream{ height: 120px; font-size: 11px; }
+    .row .meta{ display:none; }
+  }
+  @media (prefers-reduced-motion: reduce){
+    *{ animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<a class="concept-badge" href="index.html">← DIRECTION 01 / COMMAND LINE</a>
+
+<nav>
+  <div class="logo">ALPHA<b>DEGEN</b></div>
+  <div class="nav-right">
+    <a href="#">FEATURES</a><a href="#">SCANNER</a><a href="#">LEADERBOARD</a><a href="#">DOCS</a>
+    <a href="#" class="nav-launch">LAUNCH APP</a>
+  </div>
+</nav>
+
+<section class="hero" id="hero">
+  <div class="chrome">
+    <div class="dots"><span></span><span></span><span></span></div>
+    <span class="sess">alphadegen&nbsp;—&nbsp;scanner&nbsp;·&nbsp;solana-mainnet</span>
+    <span class="spacer"></span>
+    <span class="stat">rpc&nbsp;<b id="latency">41ms</b></span>
+    <span class="stat">wallets&nbsp;<b>5,721</b></span>
+    <span class="live"><span class="live-dot"></span>LIVE</span>
+  </div>
+
+  <div class="term" id="term">
+    <div class="boot" id="boot"></div>
+
+    <h1 class="headline" id="headline" aria-label="Find memecoin alpha before everyone else"></h1>
+
+    <p class="subline">Track smart wallets, catch pump.fun launches at second zero, and get AI-graded conviction before the crowd sees the chart. Free to start.</p>
+
+    <div class="cta-row">
+      <button class="cta cta-primary"><span class="dollar">$</span>launch_terminal</button>
+      <button class="cta cta-ghost"><span class="dollar">$</span>view_scanner --public</button>
+    </div>
+
+    <div class="stream-wrap">
+      <div class="stream-label"><span class="live-dot"></span>LIVE ALPHA FEED — SMART MONEY &amp; NEW PAIRS</div>
+      <div class="stream" id="stream" aria-hidden="true"></div>
+    </div>
+  </div>
+</section>
+
+<script>
+(function(){
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const term = document.getElementById('term');
+  const bootEl = document.getElementById('boot');
+  const headEl = document.getElementById('headline');
+  const streamEl = document.getElementById('stream');
+
+  // ── boot log ──────────────────────────────────────────────
+  const BOOT = [
+    {html:'<span class="cmd">alphadegen --scan solana --mode insider</span>', d: 240},
+    {html:'&gt; connecting rpc .............. <span class="ok">ok</span> <span class="val">41ms</span>', d: 340},
+    {html:'&gt; loading <span class="val">5,721</span> smart wallets ... <span class="ok">ok</span>', d: 300},
+    {html:'&gt; pump.fun firehose ............ <span class="ok">LIVE</span>', d: 380},
+  ];
+
+  // headline typed as terminal output
+  const H_LINES = [
+    [{t:'FIND MEMECOIN '}],
+    [{t:'ALPHA', cls:'alpha'},{t:' BEFORE'}],
+    [{t:'EVERYONE ELSE'}],
+  ];
+
+  function renderHeadlineFull(){
+    headEl.innerHTML = H_LINES.map(seg =>
+      seg.map(p => p.cls ? `<span class="${p.cls}">${p.t}</span>` : p.t).join('')
+    ).join('<br>') + '<span class="cursor"></span>';
+  }
+
+  let skipped = false;
+  function finishInstant(){
+    if (skipped) return; skipped = true;
+    bootEl.innerHTML = BOOT.map(b => `<div>${b.html}</div>`).join('');
+    renderHeadlineFull();
+    term.classList.add('revealed');
+    startStream();
+  }
+
+  if (reduced) { finishInstant(); }
+  else {
+    // click anywhere to skip the boot
+    document.addEventListener('click', finishInstant, { once: false });
+
+    (async function run(){
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      for (const line of BOOT){
+        if (skipped) return;
+        const div = document.createElement('div');
+        div.innerHTML = line.html;
+        bootEl.appendChild(div);
+        await sleep(line.d);
+      }
+      // type headline char-by-char
+      let done = [];
+      for (let li = 0; li < H_LINES.length; li++){
+        const flat = H_LINES[li];
+        let typed = '';
+        const plain = flat.map(p=>p.t).join('');
+        for (let c = 1; c <= plain.length; c++){
+          if (skipped) return;
+          typed = plain.slice(0, c);
+          // rebuild with span for the alpha segment
+          let html = '', idx = 0;
+          for (const p of flat){
+            const part = typed.slice(idx, idx + p.t.length);
+            idx += p.t.length;
+            if (!part) break;
+            html += p.cls ? `<span class="${p.cls}">${part}</span>` : part;
+          }
+          headEl.innerHTML = done.join('<br>') + (done.length? '<br>':'') + html + '<span class="cursor"></span>';
+          await sleep(26);
+        }
+        done.push(headEl.innerHTML.replace('<span class="cursor"></span>','').split('<br>').pop());
+        done = headEl.innerHTML.replace('<span class="cursor"></span>','').split('<br>');
+        await sleep(120);
+      }
+      if (skipped) return;
+      skipped = true;
+      renderHeadlineFull();
+      term.classList.add('revealed');
+      startStream();
+    })();
+  }
+
+  // ── live stream ───────────────────────────────────────────
+  const TOKENS = ['$FROG','$MOCHI','$PONKE','$FWOG','$GIGA','$MOODENG','$PEPEAI','$DOGRUG','$WIF','$SNEK','$CHONK','$RATIO'];
+  const WALLETS = ['7xC…b9e','3xA…9f2','Bq4…e71','9dF…c03','Hs2…77a','Kp9…41d'];
+  const rnd = a => a[Math.floor(Math.random()*a.length)];
+  const money = () => '$' + (Math.random() < .5 ? (8+Math.random()*90).toFixed(0)+'K' : (100+Math.random()*220).toFixed(0)+'K');
+
+  function ts(){
+    const d = new Date();
+    const p = n => String(n).padStart(2,'0');
+    return p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+  }
+
+  function makeRow(){
+    const kind = rnd(['buy','buy','buy','pair','win','risk','sell']);
+    const tok = rnd(TOKENS);
+    const row = document.createElement('div');
+    row.className = 'row fresh ' + kind;
+    let body = '';
+    if (kind === 'buy')  body = `<span class="sig">▲</span><span>whale ${rnd(WALLETS)} bought <span class="amt">${money()}</span> <span class="tok">${tok}</span></span><span class="meta">· conviction ${(62+Math.random()*33)|0}/100</span>`;
+    if (kind === 'sell') body = `<span class="sig">▼</span><span>whale ${rnd(WALLETS)} sold <span class="amt">${money()}</span> <span class="tok">${tok}</span></span><span class="meta">· watching exit flow</span>`;
+    if (kind === 'pair') body = `<span class="sig">+</span><span>new pair <span class="tok">${tok}</span> · liq <span class="amt">$${(20+Math.random()*70)|0}K</span></span><span class="meta">· scanning holders…</span>`;
+    if (kind === 'win')  body = `<span class="sig">✓</span><span><span class="tok">${tok}</span> graded <span class="amt">WIN +${(80+Math.random()*260)|0}%</span></span><span class="meta">· called ${(12+Math.random()*50)|0}m before trend</span>`;
+    if (kind === 'risk') body = `<span class="sig">⚠</span><span><span class="tok">${tok}</span> failed rug-check</span><span class="meta">· insider concentration 41% — skipped</span>`;
+    row.innerHTML = `<span class="ts">${ts()}</span>${body}`;
+    return row;
+  }
+
+  let streaming = false;
+  function startStream(){
+    if (streaming) return; streaming = true;
+    for (let i=0;i<6;i++){ const r = makeRow(); r.classList.remove('fresh'); streamEl.appendChild(r); }
+    if (reduced) return;
+    (function tick(){
+      streamEl.appendChild(makeRow());
+      while (streamEl.children.length > 10) streamEl.removeChild(streamEl.firstChild);
+      setTimeout(tick, 900 + Math.random()*1600);
+    })();
+  }
+
+  // rpc latency flicker
+  if (!reduced){
+    const lat = document.getElementById('latency');
+    setInterval(()=>{ lat.textContent = (28 + Math.random()*26 | 0) + 'ms'; }, 2200);
+  }
+})();
+</script>
+</body>
+</html>

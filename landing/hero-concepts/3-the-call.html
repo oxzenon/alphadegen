@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Direction 03 — The Call | AlphaDegen Hero Concepts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg-deep: #04090e;
+    --border: #163040;
+    --ink: #EDF5EF;
+    --ink-dim: #8A99A8;
+    --ink-mute: #46545f;
+    --green: #39FF88;
+    --green-soft: #4ADE80;
+    --green-dark: #123D27;
+    --red: #FF5C5C;
+    --cyan: #00D1FF;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{
+    background: var(--bg-deep);
+    color: var(--ink);
+    font-family: 'Space Grotesk', system-ui, sans-serif;
+    overflow-x: hidden;
+  }
+  .mono{ font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+
+  .concept-badge{
+    position: fixed; bottom: 16px; right: 16px; z-index: 99;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px; letter-spacing: .12em; color: var(--ink-mute);
+    background: rgba(7,16,24,.85); border: 1px solid var(--border);
+    padding: 8px 12px; border-radius: 6px; text-decoration: none;
+  }
+  .concept-badge:hover{ color: var(--green); border-color: var(--green-dark); }
+
+  nav{
+    display:flex; align-items:center; justify-content:space-between;
+    padding: 18px 32px;
+    position: absolute; top:0; left:0; right:0; z-index: 20;
+  }
+  .logo{ font-weight: 700; font-size: 16px; letter-spacing: .04em; }
+  .logo b{ color: var(--green); }
+  .nav-right{ display:flex; align-items:center; gap: 24px; }
+  .nav-right a{ color: var(--ink-dim); text-decoration:none; font-size: 13px; }
+  .nav-right a:hover{ color: var(--ink); }
+  .nav-launch{
+    color: var(--bg-deep) !important; background: var(--green);
+    padding: 8px 18px; border-radius: 6px; font-weight: 700;
+  }
+
+  .hero{
+    position: relative;
+    min-height: 100vh;
+    overflow: hidden;
+    background:
+      radial-gradient(900px 500px at 20% 0%, rgba(57,255,136,.045), transparent 60%),
+      var(--bg-deep);
+  }
+
+  /* ── the chart scene (full bleed, lower 2/3) ── */
+  .scene{ position:absolute; inset:0; z-index:1; }
+  canvas{ position:absolute; inset:0; width:100%; height:100%; display:block; }
+
+  /* chart annotations — these carry the story */
+  .marker{
+    position:absolute; z-index:3;
+    transform: translate(-50%, -50%);
+    opacity: 0; transition: opacity .5s ease;
+    pointer-events: none;
+  }
+  .marker.on{ opacity: 1; }
+  .marker .dot{
+    width: 12px; height: 12px; border-radius: 50%;
+    margin: 0 auto;
+    background: var(--green); border: 2px solid #05130b;
+    box-shadow: 0 0 0 4px rgba(57,255,136,.25), 0 0 24px rgba(57,255,136,.6);
+  }
+  .marker.crowd .dot{
+    background: var(--ink-dim);
+    box-shadow: 0 0 0 4px rgba(138,153,168,.18);
+  }
+  .marker .dot.pulse{ animation: ripple 2s ease-out infinite; }
+  @keyframes ripple{
+    0%{ box-shadow: 0 0 0 4px rgba(57,255,136,.3), 0 0 24px rgba(57,255,136,.6); }
+    70%{ box-shadow: 0 0 0 16px rgba(57,255,136,0), 0 0 24px rgba(57,255,136,.4); }
+    100%{ box-shadow: 0 0 0 4px rgba(57,255,136,0), 0 0 24px rgba(57,255,136,.4); }
+  }
+  .tag{
+    position:absolute; left: 50%; bottom: calc(100% + 14px);
+    transform: translateX(-50%);
+    white-space: nowrap;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px; line-height: 1.6;
+    background: rgba(6,14,20,.92);
+    border: 1px solid var(--green-dark);
+    border-left: 2px solid var(--green);
+    padding: 10px 14px; border-radius: 6px;
+    text-align: left;
+  }
+  .tag .t1{ color: var(--green); font-weight: 700; letter-spacing:.04em; }
+  .tag .t2{ color: var(--ink-dim); font-size: 11px; }
+  .tag .t2 b{ color: var(--ink); font-weight: 500; }
+  .marker.crowd .tag{ border-color: var(--border); border-left-color: var(--ink-mute); }
+  .marker.crowd .tag .t1{ color: var(--ink-dim); }
+  /* crowd tag hangs below-left so it never clips the right edge */
+  .marker.crowd .tag{ left: auto; right: 0; transform: none; top: calc(100% + 14px); bottom: auto; }
+
+  /* connector line from tag to dot */
+  .marker .stem{
+    position:absolute; left:50%; bottom: calc(100% + 2px);
+    width: 1px; height: 12px; background: var(--green-dark);
+  }
+  .marker.crowd .stem{ top: calc(100% + 2px); bottom: auto; background: var(--border); }
+
+  /* ── copy block ── */
+  .content{
+    position: relative; z-index: 4;
+    padding: 130px 32px 0;
+    max-width: 1240px; margin: 0 auto;
+    pointer-events: none;
+  }
+  .content .inner{ max-width: 620px; pointer-events: auto; }
+  .eyebrow{
+    font-family:'JetBrains Mono', monospace;
+    font-size: 11px; letter-spacing: .3em; color: var(--green-soft);
+    margin-bottom: 20px;
+  }
+  h1{
+    font-size: clamp(40px, 5.6vw, 72px);
+    font-weight: 700; line-height: 1.05; letter-spacing: -0.03em;
+    margin-bottom: 20px;
+  }
+  h1 em{
+    font-style: normal; color: var(--green);
+    text-shadow: 0 0 40px rgba(57,255,136,.3);
+  }
+  .sub{
+    font-size: 16px; line-height: 1.7; color: var(--ink-dim);
+    max-width: 480px; margin-bottom: 30px;
+  }
+  .sub b{ color: var(--ink); font-weight: 500; }
+  .cta-row{ display:flex; gap: 14px; flex-wrap: wrap; }
+  .cta{
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 15px; font-weight: 700;
+    padding: 15px 28px; border-radius: 8px; cursor: pointer;
+    transition: all .18s ease;
+  }
+  .cta-primary{
+    background: var(--green); color: #05130b; border: 1px solid var(--green);
+    box-shadow: 0 0 30px rgba(57,255,136,.25);
+  }
+  .cta-primary:hover{ background:#5cffa0; transform: translateY(-1px); box-shadow: 0 0 46px rgba(57,255,136,.42); }
+  .cta-ghost{
+    background: rgba(7,16,24,.55); color: var(--ink); border: 1px solid var(--border);
+  }
+  .cta-ghost:hover{ border-color: var(--green-dark); color: var(--green-soft); }
+
+  /* live readout, top right — replaces the old stat card with one quiet line */
+  .readout{
+    position:absolute; top: 92px; right: 32px; z-index: 4;
+    font-family:'JetBrains Mono', monospace;
+    font-size: 11px; letter-spacing: .1em; color: var(--ink-mute);
+    text-align: right; line-height: 2.1;
+  }
+  .readout b{ color: var(--ink-dim); font-weight: 500; }
+  .readout .g{ color: var(--green-soft); }
+  .readout .live{ color: var(--green); }
+  .live-dot{
+    display:inline-block; width:6px;height:6px;border-radius:50%;
+    background:var(--green); margin-right: 6px; vertical-align: 1px;
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse{ 0%,100%{opacity:1} 50%{opacity:.4} }
+
+  /* replay chip bottom-left */
+  .replay{
+    position:absolute; left: 32px; bottom: 22px; z-index: 4;
+    font-family:'JetBrains Mono', monospace;
+    font-size: 11px; letter-spacing: .14em; color: var(--ink-mute);
+  }
+  .replay b{ color: var(--ink-dim); font-weight: 500; }
+
+  @media (max-width: 720px){
+    nav{ padding: 14px 18px; }
+    .nav-right a:not(.nav-launch){ display:none; }
+    .content{ padding: 96px 18px 0; }
+    .readout{ display: none; }
+    h1{ font-size: clamp(34px, 9.5vw, 46px); }
+    .cta-row{ flex-direction: column; } .cta{ width: 100%; }
+    .tag{ font-size: 10px; padding: 8px 10px; }
+    .replay{ left: 18px; }
+  }
+  @media (prefers-reduced-motion: reduce){
+    *{ animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<a class="concept-badge" href="index.html">← DIRECTION 03 / THE CALL</a>
+
+<nav>
+  <div class="logo">Alpha<b>Degen</b></div>
+  <div class="nav-right">
+    <a href="#">Features</a><a href="#">Scanner</a><a href="#">Leaderboard</a><a href="#">Docs</a>
+    <a href="#" class="nav-launch">Launch App</a>
+  </div>
+</nav>
+
+<section class="hero" id="hero">
+  <div class="scene">
+    <canvas id="chart"></canvas>
+    <div class="marker" id="mCall">
+      <div class="stem"></div>
+      <div class="tag">
+        <div class="t1">⚡ ALPHA CALL — <span id="callTok">$MOODENG</span></div>
+        <div class="t2">MC <b id="callMc">$412K</b> · conviction <b id="callConv">87/100</b> · you enter here</div>
+      </div>
+      <div class="dot pulse"></div>
+    </div>
+    <div class="marker crowd" id="mCrowd">
+      <div class="dot"></div>
+      <div class="stem"></div>
+      <div class="tag">
+        <div class="t1">CT CATCHES ON — <span id="crowdLate">+41 min</span> later</div>
+        <div class="t2">MC <b id="crowdMc">$8.1M</b> · everyone else enters here</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="content">
+    <div class="inner">
+      <div class="eyebrow">REAL-TIME MEMECOIN INTELLIGENCE — SOLANA</div>
+      <h1>Find memecoin alpha <em>before everyone else.</em></h1>
+      <p class="sub">This chart is what the edge looks like. AlphaDegen tracks <b>smart-money wallets</b> and grades every launch with <b>AI conviction scoring</b> — then posts the call and grades it in public.</p>
+      <div class="cta-row">
+        <button class="cta cta-primary">Launch Terminal — Free</button>
+        <button class="cta cta-ghost">See Every Graded Call</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="readout mono">
+    <div><span class="live"><span class="live-dot"></span>LIVE</span></div>
+    <div>TOKENS SCANNED 24H <b id="roScanned">24,382</b></div>
+    <div>SMART WALLETS <b>5,721</b></div>
+    <div>CALLS AUTO-GRADED <b class="g">ON-CHAIN</b></div>
+  </div>
+
+  <div class="replay">REPLAY · <b id="replayTok">$MOODENG</b> · REAL CALL SHAPE, ILLUSTRATIVE DATA</div>
+</section>
+
+<script>
+(function(){
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const hero = document.getElementById('hero');
+  const canvas = document.getElementById('chart');
+  const ctx = canvas.getContext('2d');
+  const mCall = document.getElementById('mCall');
+  const mCrowd = document.getElementById('mCrowd');
+
+  const GREEN = '#39FF88';
+
+  const EPISODES = [
+    { tok:'$MOODENG', mc0: 412e3, mult: 19.6, conv: 87, late: 41 },
+    { tok:'$FWOG',    mc0: 268e3, mult: 12.2, conv: 82, late: 33 },
+    { tok:'$PONKE',   mc0: 590e3, mult:  8.4, conv: 79, late: 52 },
+    { tok:'$GIGA',    mc0: 350e3, mult: 24.1, conv: 91, late: 27 },
+  ];
+  let ep = 0;
+
+  // ── layout ────────────────────────────────────────────────
+  let W = 0, H = 0, dpr = 1;
+  function resize(){
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = hero.clientWidth; H = hero.clientHeight;
+    canvas.width = W * dpr; canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    layoutSeries();
+  }
+
+  // ── series generation ─────────────────────────────────────
+  const N = 420, CALL_I = Math.floor(N * 0.3);
+  let series = [], px = [], callPt = null, crowdI = Math.floor(N * 0.84), crowdPt = null;
+
+  function genSeries(){
+    const pts = [];
+    let v = 1;
+    for (let i = 0; i < N; i++){
+      if (i < CALL_I){
+        v *= 1 + (Math.random() - 0.5) * 0.012;            // pre-call chop
+      } else {
+        v *= 1 + 0.009 + (Math.random() - 0.5) * 0.028;    // run-up with vol
+        if (Math.random() < 0.02) v *= 0.94;               // sharp pullbacks
+      }
+      pts.push(v);
+    }
+    // normalize so the end lands on the episode multiple
+    const target = EPISODES[ep].mult;
+    const ratio = pts[N-1] / pts[CALL_I];
+    const k = Math.log(target) / Math.log(Math.max(ratio, 1.01));
+    for (let i = CALL_I; i < N; i++){
+      pts[i] = pts[CALL_I] * Math.pow(pts[i] / pts[CALL_I], k);
+    }
+    series = pts;
+    layoutSeries();
+  }
+
+  function layoutSeries(){
+    if (!series.length || !W) return;
+    const min = Math.min(...series), max = Math.max(...series);
+    const padTop = H * 0.34, padBot = H * 0.06;
+    const plotH = H - padTop - padBot;
+    px = series.map((v, i) => ({
+      x: (i / (N - 1)) * W,
+      y: padTop + (1 - (v - min) / (max - min)) * plotH,
+    }));
+    callPt = px[CALL_I];
+    crowdPt = px[crowdI];
+    positionMarkers();
+  }
+
+  function positionMarkers(){
+    if (!callPt) return;
+    mCall.style.left = callPt.x + 'px';
+    mCall.style.top = callPt.y + 'px';
+    mCrowd.style.left = Math.min(crowdPt.x, W - 30) + 'px';
+    mCrowd.style.top = crowdPt.y + 'px';
+  }
+
+  // ── drawing ───────────────────────────────────────────────
+  function fmtMc(v){
+    return v >= 1e6 ? '$' + (v/1e6).toFixed(1) + 'M' : '$' + Math.round(v/1e3) + 'K';
+  }
+
+  function draw(revealN){
+    ctx.clearRect(0, 0, W, H);
+
+    // recessive grid: 3 horizontal lines + muted MC labels on the right
+    const e = EPISODES[ep];
+    const min = Math.min(...series), max = Math.max(...series);
+    ctx.font = '10px JetBrains Mono, monospace';
+    ctx.textAlign = 'right';
+    for (let g = 1; g <= 3; g++){
+      const gy = H * 0.34 + (H * 0.6) * (g / 4);
+      ctx.strokeStyle = 'rgba(22,48,64,.4)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke();
+      const frac = 1 - ((gy - H * 0.34) / (H - H * 0.34 - H * 0.06));
+      const val = (min + (max - min) * frac) * e.mc0 / series[CALL_I];
+      ctx.fillStyle = 'rgba(70,84,95,.8)';
+      ctx.fillText('MC ' + fmtMc(val), W - 12, gy - 6);
+    }
+
+    if (revealN < 2) return;
+    const pts = px.slice(0, revealN);
+
+    // area fill
+    const grad = ctx.createLinearGradient(0, H * 0.3, 0, H);
+    grad.addColorStop(0, 'rgba(57,255,136,.14)');
+    grad.addColorStop(1, 'rgba(57,255,136,0)');
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, H);
+    pts.forEach(p => ctx.lineTo(p.x, p.y));
+    ctx.lineTo(pts[pts.length-1].x, H);
+    ctx.closePath();
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // price line — 2px, dim before the call, full green after
+    ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    const split = Math.min(revealN, CALL_I);
+    ctx.strokeStyle = 'rgba(138,153,168,.5)';
+    ctx.beginPath();
+    for (let i = 0; i < split; i++) (i ? ctx.lineTo : ctx.moveTo).call(ctx, px[i].x, px[i].y);
+    ctx.stroke();
+    if (revealN > CALL_I){
+      ctx.strokeStyle = GREEN;
+      ctx.shadowColor = 'rgba(57,255,136,.5)'; ctx.shadowBlur = 12;
+      ctx.beginPath();
+      for (let i = CALL_I; i < revealN; i++) (i === CALL_I ? ctx.moveTo : ctx.lineTo).call(ctx, px[i].x, px[i].y);
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+
+    // vertical dashed line at the call
+    if (revealN > CALL_I){
+      ctx.strokeStyle = 'rgba(57,255,136,.28)';
+      ctx.setLineDash([3, 5]); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(callPt.x, callPt.y); ctx.lineTo(callPt.x, H); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // leading tip
+    const tip = pts[pts.length - 1];
+    ctx.fillStyle = revealN > CALL_I ? GREEN : 'rgba(138,153,168,.8)';
+    ctx.beginPath(); ctx.arc(tip.x, tip.y, 3, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // ── episode loop ──────────────────────────────────────────
+  const DRAW_MS = 11000, HOLD_MS = 4600;
+  let t0 = null, phase = 'draw';
+
+  function setLabels(){
+    const e = EPISODES[ep];
+    document.getElementById('callTok').textContent = e.tok;
+    document.getElementById('callMc').textContent = fmtMc(e.mc0);
+    document.getElementById('callConv').textContent = e.conv + '/100';
+    document.getElementById('crowdMc').textContent = fmtMc(e.mc0 * e.mult * 0.82);
+    document.getElementById('crowdLate').textContent = '+' + e.late + ' min';
+    document.getElementById('replayTok').textContent = e.tok;
+  }
+
+  function startEpisode(){
+    genSeries(); setLabels();
+    mCall.classList.remove('on'); mCrowd.classList.remove('on');
+    t0 = performance.now(); phase = 'draw';
+  }
+
+  function frame(now){
+    if (phase === 'draw'){
+      const t = Math.min((now - t0) / DRAW_MS, 1);
+      const eased = 1 - Math.pow(1 - t, 2.2);
+      const revealN = Math.max(2, Math.floor(eased * N));
+      draw(revealN);
+      if (revealN >= CALL_I) mCall.classList.add('on');
+      if (revealN >= crowdI) mCrowd.classList.add('on');
+      if (t >= 1){ phase = 'hold'; t0 = now; }
+    } else if (phase === 'hold'){
+      draw(N);
+      if (now - t0 >= HOLD_MS){
+        ep = (ep + 1) % EPISODES.length;
+        startEpisode();
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener('resize', resize);
+  resize();
+  startEpisode();
+
+  if (reduced){
+    draw(N);
+    mCall.classList.add('on'); mCrowd.classList.add('on');
+  } else {
+    requestAnimationFrame(frame);
+    let n = 24382;
+    setInterval(() => {
+      n += Math.floor(Math.random()*4)+1;
+      document.getElementById('roScanned').textContent = n.toLocaleString();
+    }, 2600);
+  }
+})();
+</script>
+</body>
+</html>

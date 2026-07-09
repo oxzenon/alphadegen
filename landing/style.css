@@ -3119,15 +3119,264 @@ footer {
   }
 }
 
-/* ── Mobile hero: id-scoped so it always wins the specificity battle ───────── */
+/* ── Mobile hero: id-scoped so it always wins the specificity battle ─────────
+   (h1 sizing updated for the Anton poster headline of the wall hero — the old
+   22-30px clamp was tuned for the previous Franklin Gothic two-column hero) */
 @media (max-width: 768px) {
-  #Home, #Home .hero-inner, #Home .grid, #Home .left, #Home .left-content {
+  #Home {
     max-width: 100% !important; min-width: 0 !important; box-sizing: border-box;
   }
-  #Home .grid { grid-template-columns: 1fr !important; }
-  #Home h1 { font-size: clamp(22px, 6.5vw, 30px) !important; line-height: 1.15; overflow-wrap: anywhere; }
+  #Home h1 { font-size: clamp(44px, 14vw, 68px) !important; line-height: 0.94; }
   #Home .buttons { flex-direction: column; width: 100%; }
   #Home .buttons > *, #Home .app-2-btn, #Home .scanner-btn {
     width: 100% !important; max-width: 100% !important; box-sizing: border-box; text-align: center;
   }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   HERO — "THE WALL"
+   Poster type (Anton) in front of a full-bleed scrolling wall of market
+   data. ALPHA is stroke-only so the live wall streams through the
+   letterforms. Appended last so it wins the cascade over the legacy
+   .token-card/.cards rules it reuses for live stat updates.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+.hero-wall {
+  position: relative;
+  min-height: min(94vh, 1000px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #04090e;
+}
+
+/* the market wall (background) */
+.hw-wall {
+  position: absolute;
+  inset: -60px 0;
+  display: flex;
+  z-index: 0;
+}
+.hw-col {
+  flex: 1;
+  min-width: 0;
+  border-right: 1px solid rgba(22, 48, 64, 0.35);
+  overflow: hidden;
+  position: relative;
+}
+.hw-track {
+  animation: hwScrollUp var(--dur, 90s) linear infinite;
+  will-change: transform;
+}
+.hw-col:nth-child(even) .hw-track { animation-direction: reverse; }
+@keyframes hwScrollUp { to { transform: translateY(-50%); } }
+
+.hw-cell {
+  padding: 13px 18px;
+  font-family: 'JetBrains Mono', Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  line-height: 1.5;
+  border-bottom: 1px solid rgba(22, 48, 64, 0.3);
+  color: #2e4250;
+  white-space: nowrap;
+  transition: color 0.8s ease;
+}
+.hw-cell .tk { color: #3d5566; font-weight: 500; }
+.hw-cell .up { color: rgba(74, 222, 128, 0.4); }
+.hw-cell .dn { color: rgba(255, 92, 92, 0.32); }
+.hw-cell.flash { color: #6b8496; }
+.hw-cell.flash .tk { color: #a9c2d1; }
+.hw-cell.flash .up { color: var(--green-primary); }
+.hw-cell.flash .dn { color: #FF5C5C; }
+
+/* readability scrim — darkest on the left where the copy sits */
+.hw-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg, rgba(4, 9, 14, 0.94) 0%, rgba(4, 9, 14, 0.82) 38%, rgba(4, 9, 14, 0.45) 70%, rgba(4, 9, 14, 0.6) 100%),
+    linear-gradient(0deg, rgba(4, 9, 14, 0.9) 0%, transparent 22%, transparent 80%, rgba(4, 9, 14, 0.85) 100%);
+}
+
+/* foreground copy */
+.hw-content {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 90px 32px 60px;
+  max-width: 1240px;
+  margin: 0 auto;
+  width: 100%;
+}
+.hw-eyebrow {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.3em;
+  color: var(--green-light);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 26px;
+}
+.hw-eyebrow::before {
+  content: "";
+  width: 28px;
+  height: 1px;
+  background: var(--green-dark);
+}
+.hw-h1 {
+  font-family: 'Anton', Impact, 'Franklin Gothic Medium', sans-serif;
+  font-weight: 400;
+  font-size: clamp(64px, 10.5vw, 168px);
+  line-height: 0.92;
+  letter-spacing: 0.005em;
+  text-transform: uppercase;
+  color: var(--text-main);
+  margin: 0 0 28px 0;
+}
+.hw-row2 { display: inline-flex; align-items: baseline; gap: 0.22em; flex-wrap: wrap; }
+/* ALPHA — hollow letterforms, the live wall shows through */
+.hw-alpha {
+  color: transparent;
+  -webkit-text-stroke: 2.5px var(--green-primary);
+  text-shadow: 0 0 60px rgba(57, 255, 136, 0.25);
+}
+.hw-before { font-size: 0.52em; color: var(--text-secondary); }
+
+.hw-sub {
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--text-secondary);
+  max-width: 560px;
+  margin-bottom: 30px;
+}
+.hw-sub b { color: var(--text-main); font-weight: 500; }
+
+/* rotating proof line */
+.hw-proof {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  align-self: flex-start;
+  border: 1px solid var(--border-color);
+  border-left: 2px solid var(--green-primary);
+  background: rgba(7, 16, 24, 0.75);
+  padding: 12px 18px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  margin-bottom: 34px;
+  min-height: 44px;
+}
+.hw-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green-primary);
+  animation: hwPulse 1.6s ease-in-out infinite;
+  flex: none;
+}
+@keyframes hwPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.4; } }
+.hw-proof-msg { transition: opacity 0.4s ease; }
+.hw-proof-msg b { color: var(--green-primary); font-weight: 700; }
+.hw-proof-msg .tk { color: var(--text-main); font-weight: 500; }
+.hw-proof.swap .hw-proof-msg { opacity: 0; }
+
+/* CTAs — restyle the legacy button classes inside the new hero */
+.hero-wall .buttons { gap: 14px; flex-wrap: wrap; }
+.hero-wall .app-2-btn,
+.hero-wall .scanner-btn {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 16px 30px;
+  margin-top: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.18s ease;
+}
+.hero-wall .app-2-btn {
+  background: var(--green-primary);
+  color: #05130b;
+  border: 1px solid var(--green-primary);
+  box-shadow: 0 0 30px rgba(57, 255, 136, 0.25);
+}
+.hero-wall .app-2-btn:hover {
+  background: #5cffa0;
+  transform: translateY(-1px);
+  box-shadow: 0 0 46px rgba(57, 255, 136, 0.42);
+}
+.hero-wall .scanner-btn {
+  background: rgba(7, 16, 24, 0.6);
+  color: var(--text-main);
+  border: 1px solid var(--border-color);
+}
+.hero-wall .scanner-btn:hover {
+  border-color: var(--green-dark);
+  color: var(--green-light);
+}
+
+/* bottom strip — reuses .token-card/.cards/.num so script.js's
+   updateTerminalStats() keeps feeding it live numbers */
+.hero-wall .hw-strip.token-card {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 14px 32px;
+  border-top: 1px solid rgba(22, 48, 64, 0.5);
+  background: rgba(4, 9, 14, 0.82);
+  backdrop-filter: blur(6px);
+}
+.hero-wall .hw-strip .cards {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  border: none;
+  background: none;
+  padding: 0;
+  border-radius: 0;
+}
+.hero-wall .hw-strip .desc {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.hero-wall .hw-strip .num {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: var(--text-main);
+}
+.hero-wall .hw-strip .num span {
+  font-size: 10px;
+  color: var(--green-light);
+  letter-spacing: 0.08em;
+}
+
+@media (max-width: 768px) {
+  .hw-content { padding: 70px 18px 40px; }
+  .hw-alpha { -webkit-text-stroke-width: 1.6px; }
+  .hw-col:nth-child(n+4) { display: none; }
+  .hw-proof { font-size: 11px; }
+  .hero-wall .hw-strip.token-card { padding: 12px 18px; }
+  .hero-wall .hw-strip .cards:nth-child(n+3) { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hw-track { animation: none !important; }
+  .hw-live-dot { animation: none !important; }
 }

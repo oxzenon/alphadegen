@@ -185,6 +185,39 @@ CREATE TABLE IF NOT EXISTS positions (
   opened_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   closed_at       TIMESTAMPTZ
 );
-CREATE UNIQUE INDEX IF NOT EXISTS positions_one_open_idx ON positions (user_id, token_address) WHERE status = 'open';
+-- The uniqueness guard covers 'pending' as well as 'open': live buys insert a
+-- 'pending' reservation row BEFORE signing/sending the swap, so two concurrent
+-- signals for the same token can never both send a real transaction (the loser
+-- fails the insert, costing nothing). Paper buys still insert straight to 'open'.
+-- (Replaces the old positions_one_open_idx, dropped in the migration block below.)
+CREATE UNIQUE INDEX IF NOT EXISTS positions_one_active_idx ON positions (user_id, token_address) WHERE status IN ('open', 'pending');
 CREATE INDEX IF NOT EXISTS positions_user_status_idx ON positions (user_id, status);
 CREATE INDEX IF NOT EXISTS positions_status_idx ON positions (status);
+
+-- Withdrawals — audit trail for every real SOL movement OUT of a custodial
+-- wallet (/withdraw command). Non-negotiable companion to deposits: no wallet
+-- is funded before funds can come back out, and every attempt leaves a row.
+-- status: 'pending' (row created before signing) → 'sent' (tx submitted) →
+-- 'confirmed' | 'failed' (fail_reason says why).
+CREATE TABLE IF NOT EXISTS withdrawals (
+  id          SERIAL PRIMARY KEY,
+  user_id     INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  amount_sol  NUMERIC(20,9) NOT NULL,
+  to_address  TEXT NOT NULL,
+  tx          TEXT,
+  status      TEXT NOT NULL DEFAULT 'pending',
+  fail_reason TEXT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS withdrawals_user_idx ON withdrawals (user_id);
+
+-- ── Phase 4 live-execution migrations (idempotent, safe to re-run) ──────────
+-- Jupiter quotes speak RAW integer token amounts (10^decimals scaled), so live
+-- positions store the raw amount as the canonical unit for building sell quotes;
+-- amount_tokens stays as the human-readable UI amount (and is all paper mode uses).
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS token_decimals    INT;
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS amount_tokens_raw NUMERIC(30,0);
+-- Why a live buy/sell attempt ended up status='failed' (quote error, tx expired…).
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS fail_reason       TEXT;
+-- Superseded by positions_one_active_idx above (adds 'pending' to the predicate).
+DROP INDEX IF EXISTS positions_one_open_idx;

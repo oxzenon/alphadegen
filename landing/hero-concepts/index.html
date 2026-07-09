@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AlphaDegen — Hero Concepts</title>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#04090e; --border:#163040; --ink:#EDF5EF; --dim:#8A99A8;
+    --mute:#46545f; --green:#39FF88; --green-dark:#123D27;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{ background:var(--bg); color:var(--ink); font-family:'Space Grotesk',sans-serif; min-height:100vh; display:flex; align-items:center; justify-content:center; padding: 48px 20px; }
+  .wrap{ max-width: 860px; width:100%; }
+  .kicker{ font-family:'JetBrains Mono',monospace; font-size:11px; letter-spacing:.3em; color:var(--green); margin-bottom:14px; }
+  h1{ font-size: clamp(28px, 4.5vw, 44px); letter-spacing:-.02em; margin-bottom:10px; }
+  .sub{ color:var(--dim); font-size:15px; line-height:1.7; margin-bottom:40px; max-width: 620px; }
+  .card{ display:block; text-decoration:none; color:inherit; border:1px solid var(--border); border-radius:10px; padding:24px 26px; margin-bottom:16px; transition:all .18s ease; background: rgba(11,22,34,.4); }
+  .card:hover{ border-color:var(--green-dark); background: rgba(57,255,136,.04); transform: translateX(4px); }
+  .card .num{ font-family:'JetBrains Mono',monospace; font-size:11px; letter-spacing:.2em; color:var(--green); margin-bottom:8px; }
+  .card h2{ font-size:20px; margin-bottom:6px; }
+  .card p{ color:var(--dim); font-size:13.5px; line-height:1.65; }
+  .card .risk{ font-family:'JetBrains Mono',monospace; font-size:10px; letter-spacing:.14em; color:var(--mute); margin-top:10px; }
+  .card .risk b{ color:var(--dim); font-weight:500; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kicker">ALPHADEGEN — HERO EXPLORATIONS</div>
+  <h1>Three directions. React, don't settle.</h1>
+  <p class="sub">Each is a self-contained prototype of the full hero — live motion, real brand tokens, mobile fallbacks. Open each full-screen, let it run for ~20 seconds, then note what you'd keep and what you'd kill.</p>
+
+  <a class="card" href="1-command-line.html">
+    <div class="num">DIRECTION 01</div>
+    <h2>Command Line</h2>
+    <p>The hero <i>is</i> a terminal session. A boot log types out, the headline arrives as terminal output, CTAs are prompt commands, and a live alpha feed streams below — headline and data are literally one flow.</p>
+    <div class="risk">RISK LEVEL — <b>MEDIUM · closest to the product's actual UI</b></div>
+  </a>
+
+  <a class="card" href="2-the-wall.html">
+    <div class="num">DIRECTION 02</div>
+    <h2>The Wall</h2>
+    <p>Poster-scale condensed type standing in front of a full-bleed, slowly scrolling wall of live market data. The word ALPHA is hollow — the market streams through the letterforms. A rotating receipts chip replaces the stat card.</p>
+    <div class="risk">RISK LEVEL — <b>BOLD · the one you asked me to push on</b></div>
+  </a>
+
+  <a class="card" href="3-the-call.html">
+    <div class="num">DIRECTION 03</div>
+    <h2>The Call</h2>
+    <p>A cinematic full-bleed chart replays a real call on loop: the AlphaDegen marker fires at $412K market cap, the crowd marker lands 41 minutes later at $8.1M. The chart annotations — not the copy — make the pitch.</p>
+    <div class="risk">RISK LEVEL — <b>MEDIUM-BOLD · strongest narrative, needs honest data at launch</b></div>
+  </a>
+</div>
+</body>
+</html>

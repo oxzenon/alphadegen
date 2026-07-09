@@ -2686,6 +2686,39 @@ body.ai-panel-open .ai-bot {
     border-radius: 8px;
 }
 
+/* Daily AI limit reached — padlock bubble (links to /settings#billing) */
+.ai-limit-lock {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: rgba(255, 180, 0, 0.08);
+    border: 1px solid rgba(255, 180, 0, 0.3);
+}
+.ai-lock-icon {
+    flex: 0 0 auto;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(255, 180, 0, 0.14);
+    border: 1px solid rgba(255, 180, 0, 0.4);
+    color: #ffb400;
+    font-size: 16px;
+    text-decoration: none;
+    transition: transform 0.15s ease, background 0.15s ease;
+}
+.ai-lock-icon:hover {
+    transform: scale(1.1);
+    background: rgba(255, 180, 0, 0.26);
+}
+.ai-lock-text {
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: var(--text-main);
+}
+
 @media (max-width: 720px) {
     .jobs-grid { padding: 0 12px 20px; grid-template-columns: 1fr; }
     .jobber-header { padding: 14px; flex-wrap: wrap; }

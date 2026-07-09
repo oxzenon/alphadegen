@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Direction 02 — The Wall | AlphaDegen Hero Concepts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg: #071018;
+    --bg-deep: #04090e;
+    --border: #163040;
+    --ink: #F2F7F3;
+    --ink-dim: #8A99A8;
+    --ink-mute: #46545f;
+    --green: #39FF88;
+    --green-soft: #4ADE80;
+    --green-dark: #123D27;
+    --red: #FF5C5C;
+    --cyan: #00D1FF;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{
+    background: var(--bg-deep);
+    color: var(--ink);
+    font-family: 'JetBrains Mono', Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    overflow-x: hidden;
+  }
+
+  .concept-badge{
+    position: fixed; bottom: 16px; right: 16px; z-index: 99;
+    font-size: 11px; letter-spacing: .12em; color: var(--ink-mute);
+    background: rgba(7,16,24,.85); border: 1px solid var(--border);
+    padding: 8px 12px; border-radius: 6px; text-decoration: none;
+  }
+  .concept-badge:hover{ color: var(--green); border-color: var(--green-dark); }
+
+  nav{
+    display:flex; align-items:center; justify-content:space-between;
+    padding: 18px 32px;
+    position: absolute; top:0; left:0; right:0; z-index: 20;
+  }
+  .logo{ font-weight: 700; font-size: 15px; letter-spacing: .06em; }
+  .logo b{ color: var(--green); }
+  .nav-right{ display:flex; align-items:center; gap: 24px; }
+  .nav-right a{ color: var(--ink-dim); text-decoration:none; font-size: 12px; letter-spacing:.08em; }
+  .nav-right a:hover{ color: var(--ink); }
+  .nav-launch{
+    color: var(--bg-deep) !important; background: var(--green);
+    padding: 8px 16px; border-radius: 4px; font-weight: 700;
+  }
+
+  /* ── the hero ── */
+  .hero{
+    position: relative;
+    min-height: 100vh;
+    display:flex; align-items:center;
+    overflow: hidden;
+  }
+
+  /* ── the market wall (background) ── */
+  .wall{
+    position:absolute; inset: -60px 0;
+    display:flex; gap: 0;
+    z-index: 0;
+  }
+  .wall-col{
+    flex:1; min-width: 0;
+    border-right: 1px solid rgba(22,48,64,.35);
+    overflow: hidden; position: relative;
+  }
+  .wall-track{ animation: scrollUp var(--dur, 90s) linear infinite; will-change: transform; }
+  .wall-col:nth-child(even) .wall-track{ animation-direction: reverse; }
+  @keyframes scrollUp{ to{ transform: translateY(-50%); } }
+  .cell{
+    padding: 13px 18px;
+    font-size: 12px; line-height: 1.5;
+    border-bottom: 1px solid rgba(22,48,64,.3);
+    color: #2e4250;
+    white-space: nowrap;
+    transition: color .8s ease;
+  }
+  .cell .tk{ color: #3d5566; font-weight: 500; }
+  .cell .up{ color: rgba(74,222,128,.4); }
+  .cell .dn{ color: rgba(255,92,92,.32); }
+  .cell.flash{ color:#6b8496; }
+  .cell.flash .tk{ color:#a9c2d1; }
+  .cell.flash .up{ color: var(--green); }
+  .cell.flash .dn{ color: var(--red); }
+
+  /* readability scrim — darker on the left where copy sits */
+  .scrim{
+    position:absolute; inset:0; z-index:1; pointer-events:none;
+    background:
+      linear-gradient(90deg, rgba(4,9,14,.94) 0%, rgba(4,9,14,.82) 38%, rgba(4,9,14,.45) 70%, rgba(4,9,14,.6) 100%),
+      linear-gradient(0deg, rgba(4,9,14,.9) 0%, transparent 22%, transparent 80%, rgba(4,9,14,.85) 100%);
+  }
+
+  /* ── foreground copy ── */
+  .content{
+    position: relative; z-index: 2;
+    padding: 120px 32px 80px;
+    max-width: 1240px; margin: 0 auto; width: 100%;
+  }
+  .eyebrow{
+    font-size: 11px; letter-spacing: .3em; color: var(--green-soft);
+    display:flex; align-items:center; gap: 10px; margin-bottom: 26px;
+  }
+  .eyebrow::before{
+    content:""; width: 28px; height: 1px; background: var(--green-dark);
+  }
+  h1{
+    font-family: 'Anton', Impact, sans-serif;
+    font-weight: 400;
+    font-size: clamp(64px, 11.5vw, 176px);
+    line-height: .92;
+    letter-spacing: .005em;
+    text-transform: uppercase;
+    color: var(--ink);
+    margin-bottom: 30px;
+  }
+  h1 .row2{ display:flex; align-items: baseline; gap: .22em; flex-wrap: wrap; }
+  /* ALPHA — hollow letterforms, the live wall shows through */
+  .alpha-hollow{
+    color: transparent;
+    -webkit-text-stroke: 2.5px var(--green);
+    text-shadow: 0 0 60px rgba(57,255,136,.25);
+    position: relative;
+  }
+  .before{ font-size: .52em; color: var(--ink-dim); letter-spacing: .02em; }
+  .row3{ color: var(--ink); }
+
+  .sub{
+    font-size: 14px; line-height: 1.8; color: var(--ink-dim);
+    max-width: 560px; margin-bottom: 34px;
+  }
+  .sub b{ color: var(--ink); font-weight: 500; }
+
+  /* rotating proof line — the receipts, woven into the hero */
+  .proof{
+    display:inline-flex; align-items:center; gap: 12px;
+    border: 1px solid var(--border);
+    border-left: 2px solid var(--green);
+    background: rgba(7,16,24,.75);
+    padding: 12px 18px;
+    font-size: 12.5px; color: var(--ink-dim);
+    margin-bottom: 38px;
+    min-height: 44px;
+  }
+  .proof .live-dot{
+    width:6px;height:6px;border-radius:50%;background:var(--green);
+    animation: pulse 1.6s ease-in-out infinite; flex:none;
+  }
+  @keyframes pulse{ 0%,100%{opacity:1} 50%{opacity:.4} }
+  .proof .msg{ transition: opacity .4s ease; }
+  .proof .msg b{ color: var(--green); font-weight: 700; }
+  .proof .msg .tk{ color: var(--ink); font-weight: 500; }
+  .proof.swap .msg{ opacity: 0; }
+
+  .cta-row{ display:flex; gap: 14px; flex-wrap: wrap; }
+  .cta{
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 14px; font-weight: 700; letter-spacing: .04em;
+    padding: 16px 30px; border-radius: 4px; cursor: pointer;
+    transition: all .18s ease; text-transform: uppercase;
+  }
+  .cta-primary{
+    background: var(--green); color: #05130b; border: 1px solid var(--green);
+    box-shadow: 0 0 30px rgba(57,255,136,.25);
+  }
+  .cta-primary:hover{ background:#5cffa0; transform: translateY(-1px); box-shadow: 0 0 46px rgba(57,255,136,.42); }
+  .cta-ghost{
+    background: rgba(7,16,24,.6); color: var(--ink); border: 1px solid var(--border);
+  }
+  .cta-ghost:hover{ border-color: var(--green-dark); color: var(--green-soft); }
+
+  /* bottom strip — one live figure row, replaces the old stat card */
+  .strip{
+    position:absolute; left:0; right:0; bottom:0; z-index:2;
+    display:flex; justify-content:space-between; gap: 12px;
+    padding: 16px 32px;
+    border-top: 1px solid rgba(22,48,64,.5);
+    background: rgba(4,9,14,.82); backdrop-filter: blur(6px);
+    font-size: 11.5px; color: var(--ink-mute); letter-spacing: .08em;
+    flex-wrap: wrap;
+  }
+  .strip b{ color: var(--ink); font-weight: 500; }
+  .strip .g{ color: var(--green-soft); }
+
+  @media (max-width: 720px){
+    nav{ padding: 14px 18px; }
+    .nav-right a:not(.nav-launch){ display:none; }
+    .content{ padding: 104px 18px 130px; }
+    h1{ font-size: clamp(52px, 16vw, 80px); }
+    .alpha-hollow{ -webkit-text-stroke-width: 1.6px; }
+    .cta-row{ flex-direction: column; } .cta{ width:100%; text-align:center; }
+    .proof{ font-size: 11px; }
+    .strip span:nth-child(n+4){ display:none; }
+    .wall-col:nth-child(n+4){ display:none; }
+  }
+  @media (prefers-reduced-motion: reduce){
+    .wall-track{ animation: none !important; }
+    *{ animation: none !important; transition: none !important; }
+  }
+</style>
+</head>
+<body>
+
+<a class="concept-badge" href="index.html">← DIRECTION 02 / THE WALL</a>
+
+<nav>
+  <div class="logo">ALPHA<b>DEGEN</b></div>
+  <div class="nav-right">
+    <a href="#">FEATURES</a><a href="#">SCANNER</a><a href="#">LEADERBOARD</a><a href="#">DOCS</a>
+    <a href="#" class="nav-launch">LAUNCH APP</a>
+  </div>
+</nav>
+
+<section class="hero">
+  <div class="wall" id="wall" aria-hidden="true"></div>
+  <div class="scrim"></div>
+
+  <div class="content">
+    <div class="eyebrow">REAL-TIME MEMECOIN INTELLIGENCE — SOLANA</div>
+    <h1>
+      <span>FIND MEMECOIN</span><br>
+      <span class="row2"><span class="alpha-hollow">ALPHA</span> <span class="before">BEFORE</span></span><br>
+      <span class="row3">EVERYONE ELSE</span>
+    </h1>
+    <p class="sub">The wall behind this page is the market, moving in real time. AlphaDegen watches <b>5,721 smart wallets</b> and every pump.fun launch so you see the trade <b>before it's a headline</b>.</p>
+
+    <div class="proof" id="proof">
+      <span class="live-dot"></span>
+      <span class="msg" id="proofMsg"><span class="tk">$MOODENG</span> — called <b>38 min</b> before trending · <b>+214%</b></span>
+    </div>
+
+    <div class="cta-row">
+      <button class="cta cta-primary">Launch Terminal</button>
+      <button class="cta cta-ghost">See The Track Record</button>
+    </div>
+  </div>
+
+  <div class="strip">
+    <span>TOKENS SCANNED <b id="scanned">24,382</b> <span class="g">24H</span></span>
+    <span>SMART WALLETS <b>5,721</b> <span class="g">LIVE</span></span>
+    <span>LIQUIDITY TRACKED <b>$82.4M</b></span>
+    <span>CALLS GRADED ON-CHAIN <b class="g">NO EDITS · NO CHERRY-PICKS</b></span>
+    <span>$SOL <b>$171.24</b> <span class="g">+3.42%</span></span>
+  </div>
+</section>
+
+<script>
+(function(){
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  // ── build the market wall ─────────────────────────────────
+  const TOKENS = ['FROG','MOCHI','PONKE','FWOG','GIGA','MOODENG','PEPEAI','DOGRUG','WIF','SNEK','CHONK','RATIO','BONK','POPCAT','PNUT','GOAT','HAMMY','ZAZA','GRIND','DEGEN','SIGMA','WORM','TOAD','BAGZ'];
+  const wall = document.getElementById('wall');
+  const NCOL = 5, NROW = 26;
+  const DURS = ['110s','88s','126s','96s','118s'];
+
+  function cellHTML(){
+    const tk = TOKENS[Math.floor(Math.random()*TOKENS.length)];
+    const price = (Math.random()*0.09 + 0.0004).toFixed(4);
+    const chg = (Math.random()*38 - 12);
+    const cls = chg >= 0 ? 'up' : 'dn';
+    const sign = chg >= 0 ? '+' : '−';
+    return `<div class="cell"><span class="tk">$${tk}</span>&nbsp;&nbsp;${price}&nbsp;&nbsp;<span class="${cls}">${sign}${Math.abs(chg).toFixed(1)}%</span></div>`;
+  }
+
+  for (let c = 0; c < NCOL; c++){
+    const col = document.createElement('div');
+    col.className = 'wall-col';
+    const track = document.createElement('div');
+    track.className = 'wall-track';
+    track.style.setProperty('--dur', DURS[c]);
+    let rows = '';
+    for (let r = 0; r < NROW; r++) rows += cellHTML();
+    track.innerHTML = rows + rows; // doubled for a seamless loop
+    col.appendChild(track);
+    wall.appendChild(col);
+  }
+
+  // occasionally "tick" a random visible cell so the wall feels alive
+  if (!reduced){
+    const cells = wall.querySelectorAll('.cell');
+    setInterval(() => {
+      const cell = cells[Math.floor(Math.random()*cells.length)];
+      cell.classList.add('flash');
+      setTimeout(() => cell.classList.remove('flash'), 1400);
+    }, 700);
+  }
+
+  // ── rotating proof line ───────────────────────────────────
+  const PROOFS = [
+    '<span class="tk">$MOODENG</span> — called <b>38 min</b> before trending · <b>+214%</b>',
+    '<span class="tk">$PONKE</span> — whale confirmation 4 min after our call · <b>+167%</b>',
+    '<span class="tk">$FWOG</span> — conviction 87/100 at $412K MC · peaked <b>19.6×</b>',
+    'every call auto-graded against on-chain MC — <b>receipts, not vibes</b>',
+  ];
+  let pi = 0;
+  const proof = document.getElementById('proof');
+  const msg = document.getElementById('proofMsg');
+  if (!reduced){
+    setInterval(() => {
+      proof.classList.add('swap');
+      setTimeout(() => {
+        pi = (pi + 1) % PROOFS.length;
+        msg.innerHTML = PROOFS[pi];
+        proof.classList.remove('swap');
+      }, 400);
+    }, 4200);
+  }
+
+  // scanned counter drifts up
+  if (!reduced){
+    let n = 24382;
+    const el = document.getElementById('scanned');
+    setInterval(() => { n += Math.floor(Math.random()*4)+1; el.textContent = n.toLocaleString(); }, 2600);
+  }
+})();
+</script>
+</body>
+</html>

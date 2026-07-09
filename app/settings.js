@@ -199,10 +199,11 @@
     let annual = isAnnual;
 
     const plans = [
-      { id: 'free',    label: 'Free',    price: 0,  annualPrice: 0,   features: ['3 AI credits/mo', 'Basic token feed', 'Pump.fun + DexScreener'] },
-      { id: 'starter', label: 'Starter', price: 9,  annualPrice: 75,  features: ['10 AI credits/mo', 'All data sources', 'Job Scanner'] },
-      { id: 'pro',     label: 'Pro',     price: 19, annualPrice: 158, features: ['25 AI credits/mo', 'Credit rollover', 'Priority support'] },
-      { id: 'alpha',   label: 'Alpha',   price: 29, annualPrice: 241, features: ['50 AI credits/mo', 'Early-adopter lock', 'All future features'] },
+      { id: 'free',    label: 'Free',    price: 0,  annualPrice: 0,   features: ['10 AI chats/day', 'Basic token feed', 'Pump.fun + DexScreener'] },
+      { id: 'starter', label: 'Starter', price: 9,  annualPrice: 75,  features: ['20 AI chats/day', 'All data sources', 'Job Scanner'] },
+      { id: 'pro',     label: 'Pro',     price: 19, annualPrice: 158, features: ['30 AI chats/day', 'Everything in Starter', 'Priority support'] },
+      { id: 'alpha',   label: 'Alpha',   price: 29, annualPrice: 241, features: ['50 AI chats/day', 'Early-adopter lock', 'All future features'] },
+      { id: 'whale',   label: 'Whale',   price: 49, annualPrice: 406, features: ['Unlimited AI chats', 'Everything in Alpha', 'Priority queue'] },
     ];
 
     function trialBadge() {

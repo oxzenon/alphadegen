@@ -951,6 +951,29 @@ function appendMessage(role, text, extras = {}) {
     return bubble;
 }
 
+// Daily-limit padlock — shown when /api/ai returns daily_limit_exceeded.
+// The lock deep-links to the upgrade plans (billing section of settings).
+// Deliberately NOT saved to chat history so it doesn't replay on reload.
+function appendLimitLockMessage(err) {
+    const emptyState = aiBody.querySelector('.ai-empty-state');
+    if (emptyState) emptyState.classList.add('hidden');
+
+    const bubble = document.createElement('div');
+    bubble.className = 'chat-bubble ai-message assistant-message ai-limit-lock';
+    const limitLabel = err.limit ? `all ${err.limit} of your daily AI chats` : 'your daily AI chats';
+    bubble.innerHTML = `
+        <a href="/settings#billing" class="ai-lock-icon" title="Upgrade your plan" aria-label="Upgrade your plan">
+            <i class="fa-solid fa-lock"></i>
+        </a>
+        <div class="ai-lock-text">
+            You've used ${limitLabel} for today.
+            Tap the padlock to upgrade your plan — or come back tomorrow.
+        </div>`;
+    aiBody.appendChild(bubble);
+    scrollChatToBottom(true);
+    return bubble;
+}
+
 function createTokenCard(token) {
     const card = document.createElement('div');
     card.className = 'ai-token-card';
@@ -1251,6 +1274,15 @@ async function fetchAiResponse(message) {
     });
 
     if (!res.ok) {
+        let body = null;
+        try { body = await res.json(); } catch (_) {}
+        if (body && body.error === 'daily_limit_exceeded') {
+            const err = new Error(body.message || 'Daily AI limit reached.');
+            err.code = 'daily_limit_exceeded';
+            err.limit = body.limit;
+            err.tier = body.tier;
+            throw err;
+        }
         throw new Error(`${res.status} ${res.statusText}`);
     }
 
@@ -1416,9 +1448,13 @@ async function sendMessage() {
         renderAiResponse(response);
     } catch (err) {
         cleanup();
-        appendMessage('assistant',
-            `Alpha AI is offline: ${err.message}. Try again in a moment.`
-        );
+        if (err.code === 'daily_limit_exceeded') {
+            appendLimitLockMessage(err);
+        } else {
+            appendMessage('assistant',
+                `Alpha AI is offline: ${err.message}. Try again in a moment.`
+            );
+        }
     }
 }
 

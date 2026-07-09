@@ -89,19 +89,14 @@ function extractJsonObject(text) {
   return null;
 }
 
-// Fetch the smart-money feed ONCE and return every trade regardless of side.
-// The CLI's `--side` is a client-side filter (it fetches all, then filters), so
-// asking for buys and sells separately is two identical network calls. We omit
-// it and split on each record's `side` field in the caller instead — one fetch,
-// both directions, which also means whale SELLS arrive on the same poll as buys
-// (matters for fast whale-mirror exits).
-async function fetchSmartmoneyTrades(opts = {}) {
+async function fetchSmartmoneyBuys(opts = {}) {
   if (!process.env.GMGN_API_KEY) {
     throw new Error('GMGN_API_KEY not set');
   }
   const chain = opts.chain || 'sol';
   const limit = Number(opts.limit) > 0 ? Number(opts.limit) : 30;
-  const raw = await runCli(['track', 'smartmoney', '--chain', chain, '--limit', String(limit), '--raw']);
+  const side = opts.side || 'buy';
+  const raw = await runCli(['track', 'smartmoney', '--chain', chain, '--side', side, '--limit', String(limit), '--raw']);
   const json = extractJsonObject(raw);
   if (!json) throw new Error('gmgn-cli returned non-JSON output');
   let parsed;
@@ -110,10 +105,30 @@ async function fetchSmartmoneyTrades(opts = {}) {
   return Array.isArray(parsed && parsed.list) ? parsed.list : [];
 }
 
-// Back-compat wrapper — buy-only view over the single fetch above.
-async function fetchSmartmoneyBuys(opts = {}) {
-  const list = await fetchSmartmoneyTrades(opts);
-  return list.filter(t => ((t && t.side) || 'buy') === 'buy');
+// GMGN trending rank (`market trending`). Returns the raw rank array — tokens
+// ranked by swap activity over `interval` (1m/5m/1h/6h/24h), sorted by
+// `orderBy` (volume/swaps/marketcap/...). Each item carries price, market_cap,
+// liquidity, interval volume, rug_ratio, socials, smart_degen_count, etc.
+// Response envelope is { code, data: { rank: [...] } } — confirmed against the
+// live CLI, but we fall back to a top-level `rank` in case a CLI update
+// unwraps it.
+async function fetchTrendingTokens(opts = {}) {
+  if (!process.env.GMGN_API_KEY) {
+    throw new Error('GMGN_API_KEY not set');
+  }
+  const chain = opts.chain || 'sol';
+  const interval = opts.interval || '1h';
+  const limit = Number(opts.limit) > 0 ? Number(opts.limit) : 30;
+  const orderBy = opts.orderBy || 'volume';
+  const raw = await runCli(['market', 'trending', '--chain', chain, '--interval', interval, '--order-by', orderBy, '--limit', String(limit), '--raw']);
+  const json = extractJsonObject(raw);
+  if (!json) throw new Error('gmgn-cli returned non-JSON output');
+  let parsed;
+  try { parsed = JSON.parse(json); }
+  catch (err) { throw new Error('gmgn-cli JSON parse failed: ' + err.message); }
+  if (parsed && parsed.data && Array.isArray(parsed.data.rank)) return parsed.data.rank;
+  if (parsed && Array.isArray(parsed.rank)) return parsed.rank;
+  return [];
 }
 
-module.exports = { fetchSmartmoneyBuys, fetchSmartmoneyTrades };
+module.exports = { fetchSmartmoneyBuys, fetchTrendingTokens };

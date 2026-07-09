@@ -7,7 +7,11 @@
     <link rel="icon" type="image/png" href="/img/alpha-icon.png">
     <link rel="stylesheet" type="text/css" href="style.css">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
-    <script src="https://cdn.jsdelivr.net/npm/tsparticles@2.12.0/tsparticles.bundle.min.js"></script>
+    <!-- Hero wall typography: Anton (poster headline) + JetBrains Mono (data). tsParticles
+         was removed with the old particle hero — the wall replaces it at near-zero JS cost. -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Anton&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 </head>
 <body>
     <nav class="navbar">
@@ -73,83 +77,53 @@
 
 
 
-    <section id="Home">
-        <div id="tsparticles" style="position:absolute;top:0;left:0;width:100%;height:100%;z-index:0;pointer-events:none;"></div>
-        <div class="hero-inner" style="position:relative;z-index:2;">
-        <div class="grid">
-            <div class="left">
-                <h4>REAL-TIME MEMECOIN INTELLIGENCE</h4>
+    <!-- ═══ HERO — "THE WALL" ═══════════════════════════════════════════════
+         Poster-scale type standing in front of a full-bleed, slowly scrolling
+         wall of market data. The word ALPHA is hollow (stroke-only) so the
+         live wall streams through the letterforms. Replaces the old two-box
+         hero (copy left / "Alpha Terminal" card right).
+         - Wall cells are seeded synthetic, then progressively replaced with
+           real DexScreener pairs from script.js's alphaState as they load.
+         - The bottom strip reuses .token-card/.cards/.num so script.js's
+           updateTerminalStats() keeps live-updating it — same hook as the
+           old terminal card. -->
+    <section id="Home" class="hero-wall">
+        <div class="hw-wall" id="hwWall" aria-hidden="true"></div>
+        <div class="hw-scrim" aria-hidden="true"></div>
 
-                <div class="left-content">
-                    <h1>Find Memcoin <span class="glitch-text" data-text="Alpha">Alpha</span> Before Everyone Else</h1>
-                    <P>Track smart wallet, detect trending memecoins, analyze liquidity
-                        movements, and discover early opportunities across solana chain. All in one place, for free.
-                    </P>
+        <div class="hw-content">
+            <div class="hw-eyebrow">REAL-TIME MEMECOIN INTELLIGENCE — SOLANA</div>
+            <h1 class="hw-h1">
+                <span>FIND MEMECOIN</span><br>
+                <span class="hw-row2"><span class="hw-alpha">ALPHA</span> <span class="hw-before">BEFORE</span></span><br>
+                <span>EVERYONE ELSE</span>
+            </h1>
+            <p class="hw-sub">The wall behind this page is the market, moving in real time. AlphaDegen watches <b>smart-money wallets</b> and every pump.fun launch, grades each one with <b>AI conviction scoring</b> — and posts the receipts in public.</p>
 
-                    <div class="buttons">
-                        <button class="app-2-btn auth-trigger">Launch Terminal</button>
-                         <button class="scanner-btn">View Scanner</button>
-                    </div>
+            <div class="hw-proof" id="hwProof">
+                <span class="hw-live-dot"></span>
+                <span class="hw-proof-msg" id="hwProofMsg">every call auto-graded against on-chain market cap — <b>receipts, not vibes</b></span>
+            </div>
 
-
-            </div> 
-                </div>
-
-                <div class="right">
-                    <div class="right-header">
-                        <div class="head-logo">
-                            <h3>Alpha Terminal</h3>
-                        <p>Real-time market intelligence</p>
-                        </div>
-                    </div>
-
-                    <div class="right-head-btn">
-                            <button class="overview-btn active">Overview</button>
-                            <button class="pair-btn">New pairs</button>
-                            <button class="gain-btn">Top Gainers</button>
-                            <button class="smart-btn">Smart Money</button>
-                            <button class="watch-btn">Watchlist</button>
-                    </div>
-
-                    <div class="token-card">
-                        <div class="cards">
-                            <div class="desc">Tokens Scanned</div><div class="num">24,382 <span>24H</span></div>
-                        </div>
-
-                         <div class="cards">
-                            <div class="desc">Smart Wallets</div><div class="num">5,721 <span>24H</span></div>
-                        </div>
-
-                         <div class="cards">
-                            <div class="desc">Liquidity Tracked</div><div class="num">$82.4M<span>24H</span></div>
-                        </div>
-
-                         <div class="cards">
-                            <div class="desc">Alerts Triggered </div><div class="num">143 <span>24H</span></div>
-                        </div>
-                    </div>
-
-             <div class="live-feed">
-                  <div class="live-feed-head">
-                    Live Alpha Feed
-                  </div>
-
-                  <div class="feed-nav">
-                    <div class="feed-header">
-                      <span>TOKEN</span>
-                      <span>CHAIN</span>
-                      <span>AGE</span>
-                      <span>LIQUIDITY</span>
-                      <span>VOLUME 24H</span>
-                      <span>SMART MONEY</span>
-                      <span>SCORE</span>
-                    </div>
-                    <div class="feed-rows" id="af-rows"></div>
-                  </div>
-                </div>
-                                        
+            <div class="buttons">
+                <button class="app-2-btn auth-trigger">Launch Terminal</button>
+                <button class="scanner-btn" onclick="var lb=document.getElementById('Leader-board'); if(lb) lb.scrollIntoView({behavior:'smooth'})">See The Track Record</button>
             </div>
         </div>
+
+        <div class="hw-strip token-card">
+            <div class="cards">
+                <div class="desc">Tokens Scanned</div><div class="num">24,382 <span>24H</span></div>
+            </div>
+            <div class="cards">
+                <div class="desc">Smart Wallets</div><div class="num">5,721 <span>24H</span></div>
+            </div>
+            <div class="cards">
+                <div class="desc">Liquidity Tracked</div><div class="num">$82.4M <span>24H</span></div>
+            </div>
+            <div class="cards">
+                <div class="desc">Alerts Triggered</div><div class="num">143 <span>24H</span></div>
+            </div>
         </div>
     </section>
 
@@ -568,52 +542,99 @@
          loaded on demand from accounts.google.com inside auth.js. -->
     <script src="/app/auth.js"></script>
     <script>
-      const rightButtons = document.querySelectorAll('.right-head-btn button');
-      rightButtons.forEach((button) => {
-        button.addEventListener('click', () => {
-          rightButtons.forEach((btn) => btn.classList.remove('active'));
-          button.classList.add('active');
-        });
-      });
+      // ── Hero wall — the market as backdrop ─────────────────────────────
+      // Builds 5 slow-scrolling columns of token cells. Cells start seeded
+      // (synthetic but plausible) and are progressively swapped for REAL
+      // pairs from alphaState (populated by script.js's DexScreener fetch),
+      // flashing brighter as they update so the wall reads as live.
+      (function heroWall() {
+        const wall = document.getElementById('hwWall');
+        if (!wall) return;
+        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-      // ── Hero particle network (tsParticles) ──
-      if (window.tsParticles && document.getElementById('tsparticles')) {
-        const isMobile = window.innerWidth < 768;
-        tsParticles.load("tsparticles", {
-          background: { color: { value: "transparent" } },
-          fpsLimit: 60,
-          particles: {
-            number: { value: isMobile ? 30 : 60, density: { enable: true, area: 800 } },
-            color: { value: "#00cc66" },
-            opacity: { value: 0.15 },
-            size: { value: { min: 1, max: 2 } },
-            links: {
-              enable: true,
-              color: "#00cc66",
-              opacity: 0.08,
-              distance: 150,
-              width: 1
-            },
-            move: {
-              enable: true,
-              speed: 0.6,
-              direction: "none",
-              random: true,
-              outModes: { default: "bounce" }
+        const SEED = ['FROG','MOCHI','PONKE','FWOG','GIGA','MOODENG','PEPEAI','WIF','SNEK','CHONK','RATIO','BONK','POPCAT','PNUT','GOAT','HAMMY','ZAZA','GRIND','DEGEN','SIGMA','WORM','TOAD','BAGZ','MERK'];
+        const NCOL = 5, NROW = 26;
+        const DURS = ['110s', '88s', '126s', '96s', '118s'];
+
+        function seedCell() {
+          const tk = SEED[Math.floor(Math.random() * SEED.length)];
+          const price = (Math.random() * 0.09 + 0.0004).toFixed(4);
+          const chg = Math.random() * 38 - 12;
+          return cellHTML(tk, price, chg);
+        }
+        function cellHTML(tk, price, chg) {
+          const cls = chg >= 0 ? 'up' : 'dn';
+          const sign = chg >= 0 ? '+' : '−';
+          return '<span class="tk">$' + tk + '</span>&nbsp;&nbsp;' + price +
+                 '&nbsp;&nbsp;<span class="' + cls + '">' + sign + Math.abs(chg).toFixed(1) + '%</span>';
+        }
+
+        for (let c = 0; c < NCOL; c++) {
+          const col = document.createElement('div');
+          col.className = 'hw-col';
+          const track = document.createElement('div');
+          track.className = 'hw-track';
+          track.style.setProperty('--dur', DURS[c]);
+          let rows = '';
+          for (let r = 0; r < NROW; r++) rows += '<div class="hw-cell">' + seedCell() + '</div>';
+          track.innerHTML = rows + rows; // doubled for a seamless loop
+          col.appendChild(track);
+          wall.appendChild(col);
+        }
+
+        if (reduced) return; // static wall, no timers
+
+        // tick a random cell every ~700ms; use a real pair when available
+        const cells = wall.querySelectorAll('.hw-cell');
+        setInterval(function () {
+          const cell = cells[Math.floor(Math.random() * cells.length)];
+          const pairs = (typeof alphaState !== 'undefined' && alphaState.tokens) || [];
+          if (pairs.length) {
+            const p = pairs[Math.floor(Math.random() * pairs.length)];
+            const sym = p.baseToken && p.baseToken.symbol;
+            if (sym) {
+              const price = parseFloat(p.priceUsd || 0);
+              const chg = (p.priceChange && p.priceChange.h24) || 0;
+              cell.innerHTML = cellHTML(sym, price >= 1 ? price.toFixed(2) : price.toFixed(5), chg);
             }
-          },
-          interactivity: {
-            events: {
-              onHover: { enable: true, mode: "grab" },
-              resize: true
-            },
-            modes: {
-              grab: { distance: 140, links: { opacity: 0.25 } }
+          }
+          cell.classList.add('flash');
+          setTimeout(function () { cell.classList.remove('flash'); }, 1400);
+        }, 700);
+
+        // rotating proof line: product truths + a live top-gainer when we have one
+        const proof = document.getElementById('hwProof');
+        const msg = document.getElementById('hwProofMsg');
+        const STATIC_PROOFS = [
+          'every call auto-graded against on-chain market cap — <b>receipts, not vibes</b>',
+          'AI conviction scoring on every pump.fun launch — <b>an adversarial pass tries to kill each thesis first</b>',
+          'smart-money confirmations sourced from <b>GMGN whale tracking</b>',
+        ];
+        let pi = 0;
+        function nextProof() {
+          pi++;
+          const pairs = (typeof alphaState !== 'undefined' && alphaState.tokens) || [];
+          // every other slot, show a real live gainer from the scanner
+          if (pi % 2 === 0 && pairs.length) {
+            const top = pairs.slice().sort(function (a, b) {
+              return ((b.priceChange && b.priceChange.h24) || 0) - ((a.priceChange && a.priceChange.h24) || 0);
+            })[0];
+            const sym = top.baseToken && top.baseToken.symbol;
+            const chg = (top.priceChange && top.priceChange.h24) || 0;
+            if (sym && chg > 0) {
+              return '<span class="tk">$' + sym + '</span> <b>+' + chg.toFixed(1) + '%</b> 24H — live from the scanner right now';
             }
-          },
-          detectRetina: true
-        });
-      }
+          }
+          return STATIC_PROOFS[pi % STATIC_PROOFS.length];
+        }
+        setInterval(function () {
+          proof.classList.add('swap');
+          setTimeout(function () {
+            msg.innerHTML = nextProof();
+            proof.classList.remove('swap');
+          }, 400);
+        }, 4600);
+      })();
 
       // ── Stat counter animation on scroll ──
       const statEls = document.querySelectorAll('[data-target]');

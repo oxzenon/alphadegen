@@ -72,6 +72,26 @@ function getSolanaWeb3() {
   return _solanaWeb3;
 }
 
+// Jupiter swap/RPC execution (jupiter.js) — the live-trading seam. A factory,
+// not a plain require: jupiter.js must use OUR custom no-keepalive fetch
+// wrapper (lite-api.jup.ag is Cloudflare-fronted, same premature-close risk as
+// DexScreener), and that wrapper lives here, so we inject it. Lazy like
+// getSolanaWeb3: nothing is constructed — no RPC connection, no web3.js load —
+// until the first live-money code path (live buy/sell, /withdraw) asks for it.
+let _jupiter;
+function getJupiter() {
+  if (!_jupiter) {
+    _jupiter = require('./jupiter').createJupiter({
+      fetch,
+      // .env.example documents the public mainnet-beta default; mirror it here
+      // so a missing key degrades to the documented default, not a boot throw.
+      rpcUrl: process.env.SOLANA_RPC_URL || 'https://api.mainnet-beta.solana.com',
+      slippageBps: Number(process.env.AUTO_TRADE_SLIPPAGE_BPS) || 500,
+    });
+  }
+  return _jupiter;
+}
+
 let _multer;
 function getMulter() {
   if (!_multer) _multer = require('multer');
@@ -642,11 +662,44 @@ async function ensureCallsSchema() {
     opened_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     closed_at       TIMESTAMPTZ
   )`);
-  // One OPEN position per (user, token). Closed rows are unconstrained so a user
-  // can re-enter a token later without colliding with historical positions.
-  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS positions_one_open_idx ON positions (user_id, token_address) WHERE status = 'open'`);
+  // Phase 4 live-execution columns (idempotent — no-ops once added).
+  // Jupiter quotes speak RAW integer token amounts (10^decimals), so live
+  // positions carry the raw amount as the canonical unit for sell quotes;
+  // amount_tokens stays as the UI amount (and is all paper mode uses).
+  await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS token_decimals INT`);
+  await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS amount_tokens_raw NUMERIC(30,0)`);
+  await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS fail_reason TEXT`);
+  // One ACTIVE position per (user, token) — 'pending' counts because live buys
+  // reserve a pending row BEFORE signing, so two concurrent signals can never
+  // both send a real transaction. Closed rows are unconstrained so a user can
+  // re-enter a token later. Replaces positions_one_open_idx.
+  //
+  // ORDER MATTERS: create the new index BEFORE dropping the old one. Each
+  // pool.query is its own transaction, so drop-then-create would leave a brief
+  // window with NO uniqueness guard — and during a rolling deploy the old
+  // process is still inserting. Created first, the two indexes overlap safely
+  // (every row satisfying the old 'open' predicate satisfies the wider one),
+  // uniqueness never lapses, and the old process's ON CONFLICT clause can
+  // infer the new index the moment the old one disappears. The new CREATE
+  // cannot fail on existing data: current rows are only 'open'/'closed', and
+  // 'open' uniqueness was already enforced by the old index.
+  await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS positions_one_active_idx ON positions (user_id, token_address) WHERE status IN ('open', 'pending')`);
+  await pool.query(`DROP INDEX IF EXISTS positions_one_open_idx`);
   await pool.query(`CREATE INDEX IF NOT EXISTS positions_user_status_idx ON positions (user_id, status)`);
   await pool.query(`CREATE INDEX IF NOT EXISTS positions_status_idx ON positions (status)`);
+  // Withdrawals — audit trail for every real SOL movement out of a custodial
+  // wallet (/withdraw). status: 'pending' → 'sent' → 'confirmed' | 'failed'.
+  await pool.query(`CREATE TABLE IF NOT EXISTS withdrawals (
+    id          SERIAL PRIMARY KEY,
+    user_id     INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    amount_sol  NUMERIC(20,9) NOT NULL,
+    to_address  TEXT NOT NULL,
+    tx          TEXT,
+    status      TEXT NOT NULL DEFAULT 'pending',
+    fail_reason TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS withdrawals_user_idx ON withdrawals (user_id)`);
 
   callsDbReady = true;
   return true;
@@ -778,6 +831,33 @@ async function generateUserWallet(userId) {
   // Lost the race — return whatever landed.
   const winner = await pool.query('SELECT public_key FROM user_wallets WHERE user_id = $1', [userId]);
   return { publicKey: winner.rows[0].public_key, created: false };
+}
+
+// THE signing seam for every real-money path (live buys/sells, /withdraw):
+//   encrypted_privkey (DB) → decryptSecret(WALLET_ENCRYPTION_KEY) → bs58.decode
+//   → Keypair.fromSecretKey
+// Security posture (non-negotiable, mirrors generateUserWallet):
+//   - Decrypted material exists only inside this call's scope. Never logged,
+//     never cached, never attached to a position row, error message, or API
+//     response. Callers' catch-blocks log err.message ONLY, never inputs.
+//   - Called immediately before signing, once per trade — a keypair held in a
+//     long-lived map is a far bigger blast radius than a per-trade decrypt.
+async function loadUserKeypair(userId) {
+  if (!callsDbReady) throw new Error('loadUserKeypair: DB not ready');
+  if (!userId) throw new Error('loadUserKeypair: userId required');
+  if (!process.env.WALLET_ENCRYPTION_KEY) {
+    throw new Error('loadUserKeypair: WALLET_ENCRYPTION_KEY not set — cannot decrypt any wallet');
+  }
+
+  const { rows } = await pool.query(
+    'SELECT encrypted_privkey FROM user_wallets WHERE user_id = $1', [userId]
+  );
+  if (!rows.length) throw new Error(`loadUserKeypair: no wallet for user ${userId}`);
+
+  const { Keypair } = getSolanaWeb3();
+  const bs58 = getBs58();
+  const secretB58 = decryptSecret(rows[0].encrypted_privkey, process.env.WALLET_ENCRYPTION_KEY);
+  return Keypair.fromSecretKey(bs58.decode(secretB58));
 }
 
 function writeOutcomeEvent(ev) {
@@ -990,7 +1070,7 @@ async function gradeOpenCalls() {
 // CA matches a logged AI call (via callsByCA) AND the call is recent + still
 // OPEN, we record a "whale confirmation" — surfaced on the public leaderboard
 // as proof that independent smart-money agrees with our verdicts.
-const { fetchSmartmoneyBuys, fetchSmartmoneyTrades } = require('./gmgnTrack');
+const { fetchSmartmoneyBuys, fetchTrendingTokens } = require('./gmgnTrack');
 const WHALE_MATCHES_FILE = 'whale-matches.jsonl';
 const GMGN_POLL_MS = 30 * 1000;
 const GMGN_BREAKER_COOLOFF_MS = 60 * 1000;
@@ -1068,7 +1148,7 @@ async function pollGmgnAndMatch() {
   if (gmgnBreakerOpen()) return;
   let trades;
   try {
-    trades = await fetchSmartmoneyTrades({ chain: 'sol', limit: 30 });
+    trades = await fetchSmartmoneyBuys({ chain: 'sol', side: 'buy', limit: 30 });
     if (gmgnConsecutiveErrors > 0) console.log('[gmgn breaker] reset (ok after errors)');
     gmgnConsecutiveErrors = 0;
   } catch (err) {
@@ -1083,7 +1163,6 @@ async function pollGmgnAndMatch() {
   const now = Date.now();
   let matched = 0;
   let skippedBlocklist = 0;
-  let buyCount = 0, sellCount = 0;
   for (const t of trades) {
     const ca = t && t.base_address;
     const tx = t && t.transaction_hash;
@@ -1091,24 +1170,6 @@ async function pollGmgnAndMatch() {
     if (GMGN_BLOCKLIST.has(ca)) { skippedBlocklist++; continue; }
     if (whaleMatchTxSeen.has(tx)) continue;
     markTxSeen(tx);
-
-    // SELL side: mirror-exit only. When a smart-money wallet exits a token we
-    // copied, close our position. Sells never produce whale-confirmation matches
-    // (those track buys agreeing with our calls) and never open new positions.
-    if (((t.side) || 'buy') === 'sell') {
-      sellCount++;
-      if (autoTradeGloballyOn()) {
-        maybeAutoTradeMirrorExit({
-          ca,
-          txHash: tx,
-          wallet: t.maker || '',
-          symbol: (t.base_token && t.base_token.symbol) || '',
-          priceUsd: Number(t.price_usd) || 0,
-        }).catch(err => console.warn('[auto-trade] mirror-exit failed:', err && err.message));
-      }
-      continue;
-    }
-    buyCount++;
     // Auto-trade: every fresh smart-money buy is a candidate signal, regardless
     // of whether it matches an existing call. Fire-and-forget so a slow scoring
     // pass never stalls the whale-match poll. No-op unless the bot is armed.
@@ -1147,23 +1208,23 @@ async function pollGmgnAndMatch() {
     matched++;
     console.log(`[gmgn] match: ${match.symbol} bought by ${match.wallet.slice(0, 4)}…${match.wallet.slice(-4)} ($${Math.round(match.amountUsd)}) — call was ${Math.round((now - call.ts) / 60000)}m ago [${call.verdict}]`);
   }
-  console.log(`[gmgn] poll: ${trades.length} trades (${buyCount} buy, ${sellCount} sell), ${matched} matches${skippedBlocklist ? `, ${skippedBlocklist} blocklisted` : ''}`);
+  console.log(`[gmgn] poll: ${trades.length} trades, ${matched} matches${skippedBlocklist ? `, ${skippedBlocklist} blocklisted` : ''}`);
 }
 
 // ── Phase 3: Telegram bot autonomous scanner ────────────────────────────────
-// Every 5 min: pull fresh Pump.fun tokens, then split into TWO independent
-// routing tracks (NOT cross-posted — they target different audiences):
+// Every 5 min: pull fresh Pump.fun tokens for the PRIVATE conviction track.
 //
-//   PUBLIC channel = TRENDING TRACK (firehose, no AI)
-//     Objective filter only: age window, MC range, replyCount/socials, recent
-//     activity. We are NOT making a buy call here — we are surfacing what
-//     pump.fun is currently trending. Cheap to produce, drives funnel.
-//     Calls logged with source='tg-public' so the leaderboard tracks whether
-//     these trending picks actually move (proves the surfacing has signal).
+//   PUBLIC channel = GMGN TRENDING TRACK (no AI) — handled separately by
+//     scanGmgnTrendingAndPost(), NOT here. The public feed used to be this
+//     scanner's fresh-launch (new-pair) firehose; that was retired in favor of
+//     GMGN's trending rank, where momentum is already proven instead of
+//     hoped-for. scanAndPost no longer posts publicly at all.
+//     Calls are still logged with source='tg-public' by the GMGN scanner so
+//     the leaderboard tracks whether trending picks actually move.
 //
 //   PRIVATE channel = CONVICTION TRACK (AI-gated, premium product)
-//     Top N candidates by liq are run through generateAiSummary, then four
-//     gates stack to target ~65-75% win rate:
+//     Top N fresh-launch candidates by MC are run through generateAiSummary,
+//     then four gates stack to target ~65-75% win rate:
 //       1. parseStatus === 'ok'                          — AI emitted a parseable thesis
 //       2. Verdict ∈ {VERY BULLISH, RUNNER CANDIDATE}    — drops BULLISH (too soft)
 //       3. AI confidence score ≥ 70                       — top-quartile only
@@ -1201,16 +1262,16 @@ const TG_MCAP_CEILING_USD = 15_000;          // sub-$15K MC = early entry; above
 const TG_MILESTONES = [2, 5, 10, 25, 50, 100];
 const TG_MILESTONES_FILE = 'call-milestones.jsonl';
 const TG_MAX_AI_EVALS_PER_SCAN = 5;
-const TG_MAX_PUBLIC_POSTS_PER_SCAN = 3;      // cap trending firehose: 3 × 12 cycles/hr = 36/hr ≪ TG limit
 const TG_PUBLIC_DAILY_CAP = 60;              // soft cap — well above the "50 calls/day" funnel target
 // PACING — spread the daily cap across the whole UTC day instead of front-loading.
 // BUG THIS FIXES: the daily counter resets at UTC midnight (tgTodayUtc uses
-// toISOString, always UTC). Without pacing, 3 posts/scan × 12 scans/hr = up to
-// 36/hr, which burns the 60-call cap in under 2 hours right after the midnight
-// reset — so for an operator at UTC+1 the feed comes alive ~1am local, dumps all
-// 60 calls by ~3am, then goes dark for the next ~21 hours. Enforcing a minimum
-// gap between public posts spreads ~60 calls evenly across 24h (24h/60 ≈ 24m;
-// 18m gives headroom for an intermittent fresh-launch feed that isn't always hot).
+// toISOString, always UTC). Without pacing, back-to-back sweeps can burn the
+// 60-call cap in a couple of hours right after the midnight reset — so for an
+// operator at UTC+1 the feed comes alive ~1am local, dumps all 60 calls by
+// ~3am, then goes dark for the next ~21 hours. Enforcing a minimum gap between
+// public posts spreads ~60 calls evenly across 24h (24h/60 ≈ 24m; 18m gives
+// headroom for a trending feed that isn't always hot). Both cap and gap are
+// enforced by scanGmgnTrendingAndPost, the sole public poster.
 const TG_PUBLIC_MIN_GAP_MS = 18 * 60 * 1000; // ≥18 min between public posts
 let tgLastPublicPostAt = 0;
 // Tightened conviction gates targeting ~55-65% win rate (balanced volume).
@@ -1378,9 +1439,9 @@ function tgFormatPrivateMessage({ item, parsed }) {
 }
 
 // PUBLIC channel template — TRENDING surface, no AI verdict. We name what's
-// moving on pump.fun right now + show MC/age/socials. Deliberately NOT a call:
-// no entry, no target, no invalidation. The "AlphaDegen call" framing lives
-// in the private channel; public is the funnel.
+// trending on GMGN right now + show MC/momentum/socials. Deliberately NOT a
+// call: no entry, no target, no invalidation. The "AlphaDegen call" framing
+// lives in the private channel; public is the funnel.
 function tgFormatTrendingMessage({ item }) {
   const sym = tgEscapeHtml(item.symbol || '?');
   const name = tgEscapeHtml(item.name || item.symbol || '?');
@@ -1399,7 +1460,10 @@ function tgFormatTrendingMessage({ item }) {
   const isGrad = !!item.isGraduated;
 
   const chartUrl = ca ? `https://dexscreener.com/solana/${ca}` : null;
-  const pumpUrl = ca ? `https://pump.fun/${ca}` : null;
+  const gmgnUrl = ca ? `https://gmgn.ai/sol/token/${ca}` : null;
+  // pump.fun link only makes sense for tokens that actually launched there.
+  const isPumpFun = !item._gmgnTrending || /pump/i.test(item._gmgnPlatform || '');
+  const pumpUrl = ca && isPumpFun ? `https://pump.fun/${ca}` : null;
   const hasSocials = !!(item.twitter || item.telegram || item.website);
   const socialLine = hasSocials
     ? [
@@ -1422,17 +1486,33 @@ function tgFormatTrendingMessage({ item }) {
 
   const linksLine = [
     chartUrl ? `📊 <a href="${tgEscapeHtml(chartUrl)}">chart</a>` : null,
+    gmgnUrl && item._gmgnTrending ? `📈 <a href="${tgEscapeHtml(gmgnUrl)}">gmgn</a>` : null,
     pumpUrl ? `🚀 <a href="${tgEscapeHtml(pumpUrl)}">pump.fun</a>` : null,
   ].filter(Boolean).join(' · ');
 
   const caBlock = ca ? `CA: <code>${tgEscapeHtml(ca)}</code>` : '';
 
-  // GMGN smart-money source gets a distinct header + a "who's buying" line.
-  const isGmgn = Number(item._gmgnBuyers) > 0;
-  const header = isGmgn ? `🐋 <b>SMART MONEY IS BUYING</b>` : `🚀 <b>FRESH LAUNCH ON PUMP.FUN</b>`;
-  const smartLine = isGmgn
-    ? `🧠 ${item._gmgnBuyers} smart-money wallets bought${item._gmgnUsd > 0 ? ` · ${tgFormatMc(item._gmgnUsd)} in` : ''} (GMGN-classified)`
-    : null;
+  // Source-specific header + signal line. GMGN trending rank items carry
+  // momentum stats; GMGN smart-money buys carry a "who's buying" line.
+  const isGmgnTrending = !!item._gmgnTrending;
+  const isGmgnBuys = Number(item._gmgnBuyers) > 0;
+  const header = isGmgnTrending ? `🔥 <b>TRENDING ON GMGN</b>`
+    : isGmgnBuys ? `🐋 <b>SMART MONEY IS BUYING</b>`
+    : `🚀 <b>FRESH LAUNCH ON PUMP.FUN</b>`;
+  let smartLine = null;
+  if (isGmgnTrending) {
+    const chg = Number(item._gmgnChangePct) || 0;
+    const iv = item._gmgnInterval || '1h';
+    smartLine = [
+      item._gmgnRank ? `#${item._gmgnRank} by ${iv} volume` : null,
+      `${chg >= 0 ? '+' : ''}${Math.round(chg)}% ${iv}`,
+      item._gmgnVol > 0 ? `${tgFormatMc(item._gmgnVol)} vol ${iv}` : null,
+      item._gmgnSwaps > 0 ? `${item._gmgnSwaps} swaps` : null,
+      item._gmgnSmart > 0 ? `🧠 ${item._gmgnSmart} smart-money holders` : null,
+    ].filter(Boolean).join(' · ');
+  } else if (isGmgnBuys) {
+    smartLine = `🧠 ${item._gmgnBuyers} smart-money wallets bought${item._gmgnUsd > 0 ? ` · ${tgFormatMc(item._gmgnUsd)} in` : ''} (GMGN-classified)`;
+  }
 
   return [
     header,
@@ -1688,40 +1768,13 @@ async function scanAndPost() {
     }
   }
 
-  // ─── Path A: PUBLIC TRENDING (no AI gate) ───
-  // Pump.fun trending tokens are objectively interesting — momentum and
-  // activity are already proven by the rank. Post the top-N straight to the
-  // public funnel without burning AI credits. This is the firehose surface.
-  let publicPosts = 0;
-  const trendingTop = top.slice(0, TG_MAX_PUBLIC_POSTS_PER_SCAN);
-  for (const { item } of trendingTop) {
-    if (tgScanSeen.has(item.baseTokenAddress)) continue;
-    if (tgPublicDailyRemaining() <= 0) { console.log('[tg-scan] public daily cap hit'); break; }
-    // Pace the feed — don't fire if we posted publicly within the min gap. This
-    // is what stops the daily cap from burning out in a 2-hour window after the
-    // UTC-midnight reset. break (not continue): all of trendingTop is gated by
-    // the same clock, so once one is too-soon the rest are too.
-    const sinceLast = Date.now() - tgLastPublicPostAt;
-    if (tgLastPublicPostAt > 0 && sinceLast < TG_PUBLIC_MIN_GAP_MS) {
-      console.log(`[tg-scan] public pacing — ${Math.ceil((TG_PUBLIC_MIN_GAP_MS - sinceLast) / 60000)}m until next public post`);
-      break;
-    }
-    const ok = await tgPostToChannel({
-      item,
-      kind: 'public',
-      channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID,
-    });
-    if (ok) {
-      tgMarkScanSeen(item.baseTokenAddress);
-      tgLastPublicPostAt = Date.now();          // set before bump so it's persisted
-      tgLiveness.lastPublicPostAt = Date.now();
-      tgBumpPublicDay();                          // persists caps + pacing clock
-      publicPosts++;
-      break; // one public post per scan max — pacing handles the rest
-    }
-  }
+  // ─── Public trending posting REMOVED from this scanner ───
+  // The public channel no longer gets fresh new-pair tokens from this pump.fun
+  // firehose — it's fed exclusively by scanGmgnTrendingAndPost() (GMGN's
+  // trending rank, where momentum is already proven). This scanner now exists
+  // only to feed fresh-launch candidates into the private AI runner track below.
 
-  // ─── Path B: PRIVATE AI CONVICTION (fresh-launch RUNNER track) ───
+  // ─── PRIVATE AI CONVICTION (fresh-launch RUNNER track) ───
   // Each fresh candidate goes through the shared private gate stack. For tokens
   // <30m old the AI can only emit RUNNER CANDIDATE (BULLISH+ is forbidden that
   // early); the mature VERY BULLISH conviction track is handled separately by
@@ -1734,9 +1787,11 @@ async function scanAndPost() {
     if (r.posted) privatePosts++;
   }
 
-  console.log(`[tg-scan] ${items.length} items → ${candidates.length} candidates → ${publicPosts} trending public, ${evaluated} AI-eval, ${privatePosts} conviction private`);
+  console.log(`[tg-scan] ${items.length} items → ${candidates.length} candidates → ${evaluated} AI-eval, ${privatePosts} conviction private (public feed is GMGN trending)`);
   tgLiveness.lastScanAt = Date.now();
-  tgLiveness.lastScanResult = { items: items.length, candidates: candidates.length, publicPosts, privatePosts };
+  // publicPosts kept in the shape (always 0 here) so /api/debug/tg-scan
+  // consumers don't break — public posting lives in scanGmgnTrendingAndPost.
+  tgLiveness.lastScanResult = { items: items.length, candidates: candidates.length, publicPosts: 0, privatePosts };
   tgLiveness.lastScanError = null;
 }
 
@@ -1867,84 +1922,87 @@ async function scanConvictionAndPost() {
   console.log(`[tg-conviction] ${items.length} items → ${candidates.length} candidates → ${evaluated} AI-eval, ${posts} conviction private`);
 }
 
-// ── GMGN smart-money trending → PUBLIC channel ───────────────────────────────
-// Second source for the public feed alongside the pump.fun firehose. Tokens that
-// multiple GMGN-classified smart-money wallets are buying RIGHT NOW are trending
-// by definition. Shares the public daily cap + pacing clock (tgLastPublicPostAt)
+// ── GMGN trending → PUBLIC channel ───────────────────────────────────────────
+// THE source for the public feed (replaced the pump.fun new-pair firehose that
+// used to live in scanAndPost). Pulls GMGN's trending rank — tokens ranked by
+// real swap activity over the last hour — so momentum is already proven, not
+// hoped-for. The rank items arrive with full market data (MC, liq, interval
+// volume, price change, rug score, socials), so no DexScreener enrichment call
+// is needed. Shares the public daily cap + pacing clock (tgLastPublicPostAt)
 // so total public volume stays controlled. Gated on GMGN_API_KEY.
 const TG_GMGN_SCAN_INTERVAL_MS = 6 * 60 * 1000;
-const TG_GMGN_MIN_BUYERS = 2;   // require ≥2 distinct smart-money buyers on the CA
+const TG_GMGN_TRENDING_INTERVAL = '1h';        // GMGN rank window: 1m/5m/1h/6h/24h
+// Light quality gate. This is a trending surface, not a buy call — but every
+// public post is graded on the leaderboard against a 2x target
+// (logTrendingCall), so posting obvious wash-trading/honeypot/extreme-rug
+// tokens would poison the public win-rate record. MC band keeps the feed on
+// early-entry memecoins: no dust, and no $100M+ majors that can't 2x.
+const TG_GMGN_MCAP_FLOOR_USD = 50_000;
+const TG_GMGN_MCAP_CEILING_USD = 30_000_000;
+const TG_GMGN_MAX_RUG_RATIO = 0.6;             // GMGN rug score 0-1; skip only extreme
 async function scanGmgnTrendingAndPost() {
   if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_PUBLIC_CHANNEL_ID) return;
   if (!process.env.GMGN_API_KEY || gmgnBreakerOpen()) return;
   if (tgPublicDailyRemaining() <= 0) return;
   if (tgLastPublicPostAt > 0 && Date.now() - tgLastPublicPostAt < TG_PUBLIC_MIN_GAP_MS) return; // pace
 
-  let trades;
-  try { trades = await fetchSmartmoneyBuys({ chain: 'sol', side: 'buy', limit: 30 }); }
-  catch (err) { console.warn('[tg-gmgn] fetch failed:', err && err.message); return; }
+  let rank;
+  try { rank = await fetchTrendingTokens({ chain: 'sol', interval: TG_GMGN_TRENDING_INTERVAL, orderBy: 'volume', limit: 30 }); }
+  catch (err) { console.warn('[tg-gmgn] trending fetch failed:', err && err.message); return; }
+  if (!Array.isArray(rank) || rank.length === 0) return;
 
-  // Aggregate by CA: distinct smart-money buyers + total USD bought.
-  const agg = new Map();
-  for (const t of (trades || [])) {
-    const ca = t && t.base_address;
-    if (!ca || GMGN_BLOCKLIST.has(ca) || tgScanSeen.has(ca) || callsByCA.has(ca)) continue;
-    const a = agg.get(ca) || { ca, symbol: (t.base_token && t.base_token.symbol) || '', buyers: new Set(), usd: 0 };
-    if (t.maker) a.buyers.add(t.maker);
-    a.usd += Number(t.amount_usd) || 0;
-    agg.set(ca, a);
-  }
-  const ranked = [...agg.values()]
-    .filter(a => a.buyers.size >= TG_GMGN_MIN_BUYERS)
-    .sort((x, y) => (y.buyers.size - x.buyers.size) || (y.usd - x.usd));
-  if (!ranked.length) return;
+  const skipped = { seen: 0, risk: 0, mcap: 0 };
+  for (const t of rank) {
+    const ca = t && t.address;
+    if (!ca) continue;
+    if (GMGN_BLOCKLIST.has(ca) || tgScanSeen.has(ca) || callsByCA.has(ca)) { skipped.seen++; continue; }
+    if (t.is_wash_trading === true || Number(t.is_honeypot) === 1 || Number(t.rug_ratio) > TG_GMGN_MAX_RUG_RATIO) { skipped.risk++; continue; }
+    const mcap = Number(t.market_cap) || 0;
+    if (mcap < TG_GMGN_MCAP_FLOOR_USD || mcap > TG_GMGN_MCAP_CEILING_USD) { skipped.mcap++; continue; }
 
-  // Enrich the top candidates via one DexScreener batch; post the first with data.
-  const top = ranked.slice(0, 5);
-  let pair = null, chosen = null;
-  try {
-    const url = `https://api.dexscreener.com/latest/dex/tokens/${top.map(a => a.ca).join(',')}`;
-    const r = await fetch(url, { timeout: 12000, headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' } });
-    noteDexResponse(r.status);
-    if (r.ok) {
-      const data = await r.json();
-      const byCa = new Map();
-      for (const p of (Array.isArray(data.pairs) ? data.pairs : [])) {
-        const ad = p && p.baseToken && p.baseToken.address;
-        if (!ad) continue;
-        const liq = Number(p.liquidity && p.liquidity.usd || 0);
-        const prev = byCa.get(ad);
-        if (!prev || liq > Number(prev.liquidity && prev.liquidity.usd || 0)) byCa.set(ad, p);
-      }
-      for (const a of top) { const p = byCa.get(a.ca); if (p) { pair = p; chosen = a; break; } }
+    // twitter_username is usually a bare handle, but GMGN sometimes returns a
+    // full URL (seen live) — handle both.
+    const tw = t.twitter_username
+      ? (/^https?:\/\//i.test(t.twitter_username) ? t.twitter_username : `https://x.com/${t.twitter_username}`)
+      : null;
+    const createdSec = Number(t.creation_timestamp || t.open_timestamp) || 0;
+    const item = {
+      baseTokenAddress: ca,
+      symbol: t.symbol || '?',
+      name: t.name || t.symbol || 'Unknown',
+      chainId: 'solana',
+      fdv: mcap,                                 // logTrendingCall grades off this
+      liquidityUsd: Number(t.liquidity) || 0,
+      // GMGN `volume` is for the queried interval, NOT 24h — surfaced via
+      // _gmgnVol with the right label instead of mislabeling it Vol24h.
+      volume24h: 0,
+      priceUsd: t.price != null ? String(t.price) : null,
+      pairCreatedAt: createdSec > 0 ? createdSec * 1000 : null,
+      twitter: tw,
+      telegram: t.telegram || null,
+      website: t.website || null,
+      hasDexData: true,
+      _gmgnTrending: true,
+      _gmgnInterval: TG_GMGN_TRENDING_INTERVAL,
+      _gmgnRank: Number(t.rank) || null,
+      _gmgnVol: Number(t.volume) || 0,
+      _gmgnSwaps: Number(t.swaps) || 0,
+      _gmgnChangePct: Number(t.price_change_percent) || 0,
+      _gmgnSmart: Number(t.smart_degen_count) || 0,
+      _gmgnPlatform: t.launchpad_platform || null,
+    };
+    const ok = await tgPostToChannel({ item, kind: 'public', channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID });
+    if (ok) {
+      tgMarkScanSeen(ca);
+      tgLastPublicPostAt = Date.now();
+      tgLiveness.lastPublicPostAt = Date.now();
+      tgBumpPublicDay();
+      console.log(`[tg-gmgn] posted trending #${item._gmgnRank || '?'} ${item.symbol} — MC ${tgFormatMc(mcap)}, ${TG_GMGN_TRENDING_INTERVAL} vol ${tgFormatMc(item._gmgnVol)}`);
     }
-  } catch (err) { console.warn('[tg-gmgn] dex enrich failed:', err && err.message); }
-  if (!pair || !chosen) return;
-
-  const item = {
-    baseTokenAddress: chosen.ca,
-    symbol: (pair.baseToken && pair.baseToken.symbol) || chosen.symbol || '?',
-    name: (pair.baseToken && pair.baseToken.name) || chosen.symbol || 'Unknown',
-    chainId: pair.chainId || 'solana',
-    fdv: Number(pair.fdv || pair.marketCap || 0),
-    liquidityUsd: Number(pair.liquidity && pair.liquidity.usd || 0),
-    volume24h: Number(pair.volume && pair.volume.h24 || 0),
-    priceUsd: pair.priceUsd || null,
-    pairCreatedAt: pair.pairCreatedAt || null,
-    priceChange: pair.priceChange || null,
-    txns: pair.txns || null,
-    hasDexData: true,
-    _gmgnBuyers: chosen.buyers.size,
-    _gmgnUsd: Math.round(chosen.usd),
-  };
-  const ok = await tgPostToChannel({ item, kind: 'public', channelId: process.env.TELEGRAM_PUBLIC_CHANNEL_ID });
-  if (ok) {
-    tgMarkScanSeen(chosen.ca);
-    tgLastPublicPostAt = Date.now();
-    tgLiveness.lastPublicPostAt = Date.now();
-    tgBumpPublicDay();
-    console.log(`[tg-gmgn] posted ${item.symbol} — ${chosen.buyers.size} smart-money buyers, $${Math.round(chosen.usd)}`);
+    // One post per sweep max — on failure (e.g. TG 429) the next sweep retries.
+    return;
   }
+  console.log(`[tg-gmgn] no post this sweep (${rank.length} ranked; skipped seen=${skipped.seen} risk=${skipped.risk} mcap=${skipped.mcap})`);
 }
 
 function buildLeaderboardPayload() {
@@ -5661,35 +5719,45 @@ app.post('/api/ai', async (req, res) => {
 
     const mode = String(req.body.mode || '').toLowerCase() === 'jobber' ? 'jobber' : 'degen';
 
-    if (mode === 'degen' && !isAdmin(user) && (user.subscriptionTier || 'free') === 'free') {
-      const today = new Date().toISOString().slice(0, 10);
-      const prefs = user.notificationPrefs || {};
-      const aiUsage = prefs.aiUsage && typeof prefs.aiUsage === 'object'
-        ? { date: String(prefs.aiUsage.date || ''), count: Number(prefs.aiUsage.count || 0) }
-        : { date: today, count: 0 };
+    // Per-tier daily chat allowance (replaces the old monthly credits system).
+    // Counted per UTC day in notification_prefs.aiUsage; null limit = unlimited
+    // (whale tier). Admins bypass entirely.
+    if (mode === 'degen' && !isAdmin(user)) {
+      const tier = String(user.subscriptionTier || 'free').toLowerCase();
+      const limit = AI_DAILY_LIMITS[tier] !== undefined ? AI_DAILY_LIMITS[tier] : AI_DAILY_LIMITS.free;
+      if (limit != null) {
+        const today = new Date().toISOString().slice(0, 10);
+        const prefs = user.notificationPrefs || {};
+        const aiUsage = prefs.aiUsage && typeof prefs.aiUsage === 'object'
+          ? { date: String(prefs.aiUsage.date || ''), count: Number(prefs.aiUsage.count || 0) }
+          : { date: today, count: 0 };
 
-      if (aiUsage.date !== today) {
-        aiUsage.date = today;
-        aiUsage.count = 0;
-      }
+        if (aiUsage.date !== today) {
+          aiUsage.date = today;
+          aiUsage.count = 0;
+        }
 
-      if (aiUsage.count >= 10) {
-        return res.status(429).json({
-          error: 'daily_limit_exceeded',
-          message: 'Free-tier AI limit reached for today. Upgrade for unlimited AI access.',
-          limit: 10,
-          used: aiUsage.count,
-          date: today,
-        });
-      }
+        if (aiUsage.count >= limit) {
+          return res.status(429).json({
+            error: 'daily_limit_exceeded',
+            message: tier === 'free'
+              ? `You've used your ${limit} free AI chats for today. Upgrade for more daily chats.`
+              : `You've used your ${limit} daily AI chats on the ${tier} plan. Upgrade for more.`,
+            limit,
+            used: aiUsage.count,
+            tier,
+            date: today,
+          });
+        }
 
-      aiUsage.count += 1;
-      prefs.aiUsage = aiUsage;
-      try {
-        await pool.query('UPDATE users SET notification_prefs = $1 WHERE id = $2', [prefs, user.id]);
-        user.notificationPrefs = prefs;
-      } catch (err) {
-        console.warn('[ai] failed to persist usage count', err && err.message);
+        aiUsage.count += 1;
+        prefs.aiUsage = aiUsage;
+        try {
+          await pool.query('UPDATE users SET notification_prefs = $1 WHERE id = $2', [prefs, user.id]);
+          user.notificationPrefs = prefs;
+        } catch (err) {
+          console.warn('[ai] failed to persist usage count', err && err.message);
+        }
       }
     }
 
@@ -5903,8 +5971,13 @@ function isAdmin(user) {
   return !!user && ADMIN_EMAILS.has(String(user.email || '').toLowerCase());
 }
 
-const TIER_ALLOWANCE      = { free: 3,  starter: 50,  pro: 100, alpha: 150 };
-const TIER_MAX_STACK      = { free: 6,  starter: 100, pro: 200, alpha: 400 };
+const TIER_ALLOWANCE      = { free: 3,  starter: 50,  pro: 100, alpha: 150, whale: 150 };
+const TIER_MAX_STACK      = { free: 6,  starter: 100, pro: 200, alpha: 400, whale: 400 };
+
+// Daily floating-AI chat allowance per subscription tier — this is the live
+// gate on /api/ai (degen mode). The monthly-credits system above is retired;
+// these caps replaced it. null = unlimited (whale). Admins bypass the gate.
+const AI_DAILY_LIMITS     = { free: 10, starter: 20, pro: 30, alpha: 50, whale: null };
 const TRIAL_DAYS          = 7;
 const EARLY_ADOPTER_CAP   = 100;
 const EARLY_ADOPTER_BONUS = 15;
@@ -6364,7 +6437,7 @@ app.get('/api/subscription', requireAuth, (req, res) => {
 // TODO: integrate Stripe / Solana Pay here.
 app.post('/api/subscription/upgrade', requireAuth, (req, res) => {
   const { tier, annual } = req.body || {};
-  const valid = new Set(['starter', 'pro', 'alpha']);
+  const valid = new Set(['starter', 'pro', 'alpha', 'whale']);
   if (!valid.has(String(tier))) return res.status(400).json({ error: 'invalid_tier' });
   res.json({ ok: true, message: 'Payment coming soon', requestedTier: tier, annual: !!annual });
 });
@@ -6991,7 +7064,11 @@ app.get('/api/debug/tg-scan', async (req, res) => {
       mcapCeilingUsd: TG_MCAP_CEILING_USD,
       milestones: TG_MILESTONES,
       maxAiEvalsPerScan: TG_MAX_AI_EVALS_PER_SCAN,
-      maxPublicPostsPerScan: TG_MAX_PUBLIC_POSTS_PER_SCAN,
+      // Public feed now comes from GMGN trending, not this scanner.
+      publicSource: 'gmgn-trending',
+      gmgnTrendingInterval: TG_GMGN_TRENDING_INTERVAL,
+      gmgnMcapFloorUsd: TG_GMGN_MCAP_FLOOR_USD,
+      gmgnMcapCeilingUsd: TG_GMGN_MCAP_CEILING_USD,
       privateVerdicts: [...TG_PRIVATE_VERDICTS],
       privateMinScore: TG_PRIVATE_MIN_SCORE,
       privateRequirePostGrad: TG_PRIVATE_REQUIRE_POST_GRAD,
@@ -7318,12 +7395,20 @@ async function tgHeartbeat() {
 //
 // GATING: nothing here does anything unless AUTO_TRADE_ENABLED === 'true' (global
 // kill switch) AND a user has bot_settings.auto_trade_enabled = true (per-user
-// gate). Real Jupiter execution (paper_mode=false) is Phase 4-of-build, not wired
-// yet — executeBuy/executeClose hard-refuse a live trade for now (fail-closed).
+// gate). REAL-MONEY buys additionally require AUTO_TRADE_LIVE_ENABLED === 'true'
+// (two-key launch: the user's /paper off AND the platform flag). Exits are still
+// DB-only — live sells + pending-row reconciliation land in step 5 of the build,
+// and AUTO_TRADE_LIVE_ENABLED must stay UNSET until they do: an unconfirmed live
+// buy leaves a pending row that only reconciliation can resolve.
 // ══════════════════════════════════════════════════════════════════════════
 const WSOL_MINT = 'So11111111111111111111111111111111111111112';
 const AUTO_TRADE_MONITOR_INTERVAL_MS = 30 * 1000;   // TP/SL poll cadence
 const SOL_PRICE_TTL_MS = 60 * 1000;
+// Swap headroom is BIGGER than /withdraw's FEE_HEADROOM_SOL: a swap pays
+// priority fees + temporary wSOL account rent (~0.002), not just the
+// 5k-lamport transfer fee. Required on-chain margin above buy_amount_sol.
+const SWAP_FEE_HEADROOM_SOL = 0.01;
+const warnedMaxBuy = new Set();   // user ids DM'd about an over-cap buy size (once per boot)
 let _solPriceCache = { usd: null, at: 0 };
 
 function autoTradeGloballyOn() {
@@ -7405,8 +7490,10 @@ async function getAutoTradeUsers() {
 }
 
 async function hasOpenPosition(userId, ca) {
+  // 'pending' counts as active: a live buy mid-flight holds the reservation.
+  // The partial unique index is the real guard; this pre-check just matches it.
   const { rows } = await pool.query(
-    `SELECT 1 FROM positions WHERE user_id = $1 AND token_address = $2 AND status = 'open' LIMIT 1`,
+    `SELECT 1 FROM positions WHERE user_id = $1 AND token_address = $2 AND status IN ('open','pending') LIMIT 1`,
     [userId, ca]
   );
   return rows.length > 0;
@@ -7419,23 +7506,19 @@ async function getAllOpenPositions() {
 }
 
 // ── Execution ────────────────────────────────────────────────────────────────
-// PAPER buy: simulate a fill at the live price, persist an open position. No tx.
-// Non-negotiable safeguards enforced here: (1) balance cap — never spend more
-// than sol_balance_cached; (2) one open position per (user, token) via the
-// partial unique index + ON CONFLICT.
+// Router: paper vs live by the user's paper_mode. Non-negotiable safeguards
+// live in the two paths: one active position per (user, token) via the partial
+// unique index + ON CONFLICT (both paths), and for live buys the hard on-chain
+// balance gate immediately before signing plus the AUTO_TRADE_MAX_BUY_SOL cap.
 async function executeBuy(user, scored, signal) {
   const buySol = Number(user.buy_amount_sol);
   if (!(buySol > 0)) return;
+  if (user.paper_mode) return executePaperBuy(user, scored, signal, buySol);
+  return executeLiveBuy(user, scored, signal, buySol);
+}
 
-  if (!user.paper_mode) {
-    // Fail-closed: real Jupiter execution is not wired yet. Refuse rather than
-    // silently paper-trade a user who thinks they're live.
-    // WHEN LIVE LANDS: re-read on-chain balance here and HARD-REJECT if
-    // buySol > balance (non-negotiable cap), immediately before signing the swap.
-    console.warn(`[auto-trade] user ${user.user_id} has paper_mode=false but live execution is not implemented — refusing buy`);
-    return;
-  }
-
+// PAPER buy: simulate a fill at the live price, persist an open position. No tx.
+async function executePaperBuy(user, scored, signal, buySol) {
   const solPrice = await getSolPrice();
   if (!solPrice) { console.warn('[auto-trade] no SOL price — skipping buy'); return; }
 
@@ -7447,7 +7530,7 @@ async function executeBuy(user, scored, signal) {
        (user_id, token_address, token_symbol, entry_price_usd, entry_mc,
         amount_sol, amount_tokens, status, paper, tp_levels_hit, signal_source, signal_data)
      VALUES ($1,$2,$3,$4,$5,$6,$7,'open',TRUE,'[]'::jsonb,$8,$9::jsonb)
-     ON CONFLICT (user_id, token_address) WHERE status = 'open' DO NOTHING
+     ON CONFLICT (user_id, token_address) WHERE status IN ('open','pending') DO NOTHING
      RETURNING id`,
     [user.user_id, signal.ca, scored.symbol, scored.priceUsd, Math.round(scored.marketCap),
      buySol, amountTokens, 'gmgn', JSON.stringify(signal)]
@@ -7464,6 +7547,131 @@ async function executeBuy(user, scored, signal) {
     `Conviction ${scored.conviction} · Rug ${scored.rugRiskScore}\n` +
     `Signal: smart-money buy${signal.amountUsd ? ` ($${Math.round(signal.amountUsd).toLocaleString()})` : ''}`
   );
+}
+
+// LIVE buy: reserve → verify → sign → send → confirm → open.
+// The pending row IS the one-position-per-token lock: it's inserted before any
+// chain interaction, so two concurrent signals can never both sign (the loser's
+// INSERT returns nothing and costs nothing). See the Phase 4 plan §4.
+async function executeLiveBuy(user, scored, signal, buySol) {
+  // Gate 2 of the two-key launch: user's paper_mode=false alone is not enough.
+  if (process.env.AUTO_TRADE_LIVE_ENABLED !== 'true') {
+    console.warn(`[auto-trade] user ${user.user_id} is live-mode but AUTO_TRADE_LIVE_ENABLED is unset — skipping buy (fail-closed)`);
+    return;
+  }
+  if (!user.public_key) return;
+
+  // GLOBAL PER-TRADE CEILING — AUTO_TRADE_MAX_BUY_SOL enforced here, before
+  // any reservation or chain call. Skip, don't clamp: silently trading a
+  // different size than the user set is worse than not trading.
+  const maxBuy = Number(process.env.AUTO_TRADE_MAX_BUY_SOL) || 0.1;
+  if (buySol > maxBuy) {
+    console.warn(`[auto-trade] user ${user.user_id} buy ${buySol} SOL exceeds AUTO_TRADE_MAX_BUY_SOL=${maxBuy} — skipping`);
+    if (!warnedMaxBuy.has(user.user_id)) {
+      warnedMaxBuy.add(user.user_id);
+      await notifyAutoTrade(user.telegram_chat_id,
+        `⚠️ Your buy size (${buySol} SOL) is above the platform cap of ${maxBuy} SOL during beta — ` +
+        `no live buys will fire until you lower it: /settings buy ${maxBuy}`);
+    }
+    return;
+  }
+
+  // Cheap advisory pre-filter on the CACHED balance — saves an RPC round-trip
+  // per signal for wallets that are obviously broke. The REAL check is the
+  // on-chain read below; this one is allowed to be stale.
+  if (Number(user.sol_balance_cached) < buySol + SWAP_FEE_HEADROOM_SOL) return;
+
+  // 1. RESERVATION — pending row before anything touches the chain.
+  const { rows } = await pool.query(
+    `INSERT INTO positions
+       (user_id, token_address, token_symbol, entry_price_usd, entry_mc,
+        amount_sol, amount_tokens, status, paper, tp_levels_hit, signal_source, signal_data)
+     VALUES ($1,$2,$3,$4,$5,$6,0,'pending',FALSE,'[]'::jsonb,$7,$8::jsonb)
+     ON CONFLICT (user_id, token_address) WHERE status IN ('open','pending') DO NOTHING
+     RETURNING id`,
+    [user.user_id, signal.ca, scored.symbol, scored.priceUsd, Math.round(scored.marketCap),
+     buySol, 'gmgn', JSON.stringify(signal)]
+  );
+  if (!rows.length) return;   // already active or lost the race — costs nothing
+  const posId = rows[0].id;
+
+  try {
+    const jup = getJupiter();
+    const { solToLamports, lamportsToSol } = require('./jupiter');
+    const buyLamports = solToLamports(buySol);
+
+    // 2. Token decimals + quote + unsigned tx — no funds at risk yet.
+    const decimals = await jup.getMintDecimals(signal.ca);
+    const quote = await jup.getQuote({
+      inputMint: WSOL_MINT, outputMint: signal.ca, amountRaw: buyLamports,
+    });
+    const { txBase64, lastValidBlockHeight } = await jup.buildSwapTx({
+      quoteResponse: quote, userPublicKey: user.public_key,
+    });
+
+    // 3. HARD BALANCE GATE — LIVE on-chain read, placed AFTER the quote/tx
+    // build so it sits immediately before key decrypt + signing. Never trusts
+    // sol_balance_cached. No balance proof → no trade (an RPC failure here
+    // throws into the catch and the reservation releases).
+    const balanceLamports = await jup.getBalanceLamports(user.public_key);
+    if (balanceLamports < buyLamports + solToLamports(SWAP_FEE_HEADROOM_SOL)) {
+      await pool.query(
+        `UPDATE positions SET status='failed', fail_reason=$1 WHERE id=$2`,
+        [`insufficient balance: ${lamportsToSol(balanceLamports).toFixed(4)} SOL on-chain`, posId]);
+      return;
+    }
+
+    // 4. Sign + send + poll-confirm. Keypair decrypted per-trade, scope-only.
+    const keypair = await loadUserKeypair(user.user_id);
+    const result = await jup.sendAndConfirm({ txBase64, keypair, lastValidBlockHeight });
+
+    // Persist the signature IMMEDIATELY — before interpreting the outcome —
+    // so a crash right here leaves a reconcilable row, not a mystery.
+    await pool.query(`UPDATE positions SET tx_hash_buy=$1 WHERE id=$2`, [result.signature, posId]);
+
+    if (result.status === 'confirmed') {
+      const rawOut = String(quote.outAmount);              // canonical raw unit
+      const uiTokens = Number(rawOut) / Math.pow(10, decimals);
+      const solPrice = await getSolPrice();
+      // Effective entry: what we actually paid per token (includes price
+      // impact), not the pre-trade spot — TP/SL grade against reality.
+      const entryPriceUsd = solPrice && uiTokens > 0 ? (buySol * solPrice) / uiTokens : scored.priceUsd;
+      await pool.query(
+        `UPDATE positions
+            SET status='open', amount_tokens=$1, amount_tokens_raw=$2,
+                token_decimals=$3, entry_price_usd=$4, opened_at=NOW()
+          WHERE id=$5`,
+        [uiTokens, rawOut, decimals, entryPriceUsd, posId]);
+
+      await refreshWalletBalance(user.user_id);   // keep /wallet honest
+
+      console.log(`[auto-trade] 💸 LIVE BUY user ${user.user_id}: ${buySol} SOL → ${scored.symbol} (${result.signature})`);
+      await notifyAutoTrade(user.telegram_chat_id,
+        `💸 <b>Live buy</b> — ${tgEscapeHtml(scored.symbol)}\n` +
+        `Size: ${buySol} SOL  |  Entry: $${tgCmdFmtUsd(entryPriceUsd)}\n` +
+        `Conviction ${scored.conviction} · Rug ${scored.rugRiskScore}\n` +
+        `https://solscan.io/tx/${result.signature}`);
+    } else if (result.status === 'failed' || result.status === 'expired') {
+      await pool.query(
+        `UPDATE positions SET status='failed', fail_reason=$1 WHERE id=$2`,
+        [result.error || result.status, posId]);
+      console.warn(`[auto-trade] live buy failed for user ${user.user_id} (${scored.symbol}): ${result.error || result.status}`);
+    } else {
+      // 'unknown': tx may still land. The row STAYS pending with tx_hash_buy
+      // set — reconciliation (step 5) resolves it. Marking it failed here
+      // could strand real purchased tokens untracked.
+      console.warn(`[auto-trade] live buy UNCONFIRMED for user ${user.user_id} (${scored.symbol}), tx ${result.signature} — left pending for reconciliation`);
+    }
+  } catch (err) {
+    // err.message only (loadUserKeypair contract). Release the reservation —
+    // but ONLY if no tx was broadcast: a row that already has tx_hash_buy
+    // must stay pending for reconciliation, not be marked failed blind.
+    console.warn(`[auto-trade] live buy error for user ${user.user_id}:`, err && err.message);
+    await pool.query(
+      `UPDATE positions SET status='failed', fail_reason=$1
+        WHERE id=$2 AND status='pending' AND tx_hash_buy IS NULL`,
+      [String(err && err.message || 'unknown error').slice(0, 500), posId]).catch(() => {});
+  }
 }
 
 // PAPER close (full or final). `soldTokens` is the qty exited in THIS action;
@@ -7484,6 +7692,253 @@ async function partialExit(pos, realizedPnlSol, remainingTokens, tpHit) {
     `UPDATE positions SET amount_tokens=$1, pnl_sol=$2, tp_levels_hit=$3::jsonb WHERE id=$4`,
     [remainingTokens, realizedPnlSol, JSON.stringify(tpHit), pos.id]
   );
+}
+
+// ── Live exits + pending-buy reconciliation ──────────────────────────────────
+
+async function walletPubkeyFor(userId) {
+  const { rows } = await pool.query(
+    `SELECT public_key FROM user_wallets WHERE user_id = $1`, [userId]);
+  return rows.length ? rows[0].public_key : null;
+}
+
+// Refresh sol_balance_cached from chain; returns the fresh SOL balance or
+// null. Best-effort: a failed RPC read keeps the previous cache (stale beats
+// absent) and never throws into a money path. Callers: after every confirmed
+// trade/withdrawal, and on-demand from /wallet.
+async function refreshWalletBalance(userId) {
+  try {
+    const wallet = await walletPubkeyFor(userId);
+    if (!wallet) return null;
+    const jup = getJupiter();
+    const { lamportsToSol } = require('./jupiter');
+    const sol = lamportsToSol(await jup.getBalanceLamports(wallet));
+    await pool.query(`UPDATE user_wallets SET sol_balance_cached=$1 WHERE user_id=$2`, [sol, userId]);
+    return sol;
+  } catch (err) {
+    console.warn(`[auto-trade] balance refresh failed for user ${userId}:`, err && err.message);
+    return null;
+  }
+}
+
+// Cost basis in SOL, tracked by TP level: N levels → N equal tranches of the
+// original amount_sol. Same equal-tranche invariant as the token-side math, so
+// P&L per tranche is (SOL received) − (this tranche's share of what was paid).
+function basisPerLevelSol(pos, tpLevels) {
+  return Number(pos.amount_sol) / (tpLevels.length || 1);
+}
+function remainingBasisSol(pos, tpLevels, hit) {
+  return Number(pos.amount_sol) - basisPerLevelSol(pos, tpLevels) * hit.length;
+}
+
+// A live buy that ended 'unknown' sits at status='pending' with tx_hash_buy
+// set. The blockhash wasn't stored, so "provably expired" is established from
+// the WALLET'S ACTUAL TOKEN BALANCE (ground truth — did tokens arrive?) with
+// signature status + age as secondary evidence. Runs at the top of every
+// monitor tick, before the open-positions early-return, so stuck rows heal
+// even when nothing is open. Also covers the crash-between-send-and-persist
+// window (row with NO tx hash but tokens present).
+const PENDING_RECONCILE_MIN_AGE_MS = 90 * 1000;   // don't race a buy still in its polling window
+const PENDING_EXPIRE_MS = 5 * 60 * 1000;          // blockhashes die in ~60-90s; 5 min is provably dead
+
+async function reconcilePendingBuys() {
+  // Age filtering happens in JS, not SQL intervals — one code path for prod
+  // and the pg-mem harness, and pending live rows are rare (near-always zero).
+  const { rows } = await pool.query(
+    `SELECT * FROM positions WHERE status = 'pending' AND paper = FALSE`);
+  const now = Date.now();
+  for (const pos of rows) {
+    try {
+      const age = now - new Date(pos.opened_at).getTime();
+      if (age < PENDING_RECONCILE_MIN_AGE_MS) continue;
+
+      const jup = getJupiter();
+      const wallet = await walletPubkeyFor(pos.user_id);
+      if (!wallet) continue;
+
+      // GROUND TRUTH: does the wallet actually hold this token?
+      const bal = await jup.getTokenBalanceRaw(wallet, pos.token_address);
+      if (BigInt(bal.raw) > 0n) {
+        // Tokens arrived → the buy landed after our polling window. Promote to
+        // open with the REAL on-chain balance (better than the quote estimate —
+        // it reflects the actual fill). entry_price_usd stays at the
+        // reservation-time spot: the true fill price is unknowable without tx
+        // parsing (deliberate prototype approximation).
+        const decimals = Number.isInteger(bal.decimals) ? bal.decimals : Number(pos.token_decimals);
+        const uiTokens = Number(bal.raw) / Math.pow(10, decimals);
+        await pool.query(
+          `UPDATE positions
+              SET status='open', amount_tokens=$1, amount_tokens_raw=$2,
+                  token_decimals=$3, opened_at=NOW()
+            WHERE id=$4`,
+          [uiTokens, bal.raw, decimals, pos.id]);
+        console.log(`[auto-trade] ♻️ reconciled position ${pos.id}: buy landed late, promoted to open (${bal.raw} raw)`);
+        await notifyAutoTrade(await chatIdFor(pos.user_id),
+          `💸 <b>Live buy confirmed</b> (late) — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+          `The transaction landed after the confirmation window. Position is now tracked.` +
+          (pos.tx_hash_buy ? `\nhttps://solscan.io/tx/${pos.tx_hash_buy}` : ''));
+        continue;
+      }
+
+      // No tokens held. Release the reservation only on proof of failure or
+      // once the blockhash is long dead — never inside the ambiguity window.
+      const st = pos.tx_hash_buy ? await jup.getSignatureStatusOnce(pos.tx_hash_buy) : 'not_found';
+      if (st === 'confirmed') {
+        // Anomaly: tx confirmed but the wallet holds nothing (tokens moved
+        // outside the bot?). Release with a loud reason — founder attention.
+        await pool.query(`UPDATE positions SET status='failed', fail_reason=$1 WHERE id=$2`,
+          ['ANOMALY: buy tx confirmed but wallet holds zero tokens (reconciled)', pos.id]);
+        console.warn(`[auto-trade] ⚠️ position ${pos.id}: buy tx confirmed but no tokens held — released, investigate`);
+      } else if (st === 'failed' || age > PENDING_EXPIRE_MS) {
+        await pool.query(`UPDATE positions SET status='failed', fail_reason=$1 WHERE id=$2`,
+          [st === 'failed' ? 'tx failed on-chain (reconciled)' : 'expired unlanded (reconciled)', pos.id]);
+        console.log(`[auto-trade] ♻️ reconciled position ${pos.id}: released (${st === 'failed' ? 'tx failed' : 'expired'})`);
+      }
+      // else: still inside the ambiguity window — check again next tick.
+    } catch (err) {
+      console.warn(`[auto-trade] reconcile position ${pos.id}:`, err && err.message);
+    }
+  }
+}
+
+// Decide a live position's exit for this tick. Mirrors the paper TP/SL rules
+// exactly, but multi-level crossings collapse into ONE combined swap (fewer
+// fees, less slippage exposure); tp_levels_hit still records each level.
+async function monitorLivePosition(pos, ctx) {
+  const { gainPct, slPct, tpLevels, hit } = ctx;
+  if (slPct > 0 && gainPct <= -slPct) {
+    return executeLiveSell(pos, { reason: 'sl', crossed: [], ctx });
+  }
+  const unhit = tpLevels.filter(l => !hit.includes(l)).sort((a, b) => a - b);
+  const crossed = unhit.filter(l => gainPct >= l);
+  if (!crossed.length) return;
+  return executeLiveSell(pos, { reason: 'tp', crossed, ctx });
+}
+
+const sellFailNotified = new Set();   // position ids DM'd about a failing exit (once per boot)
+
+// LIVE sell: clamp → quote → sign → send → confirm → same DB functions as
+// paper, with ACTUAL SOL received. On any non-confirmed outcome the position
+// stays open and retries next tick — no slippage auto-escalation (that's how
+// bots buy the top of a rug's exit wick); repeated failures are exactly the
+// signal the founder should see manually during beta.
+async function executeLiveSell(pos, { reason, crossed, ctx }) {
+  const { price, gainPct, tpLevels, hit, solPrice } = ctx;
+  try {
+    const jup = getJupiter();
+    const { lamportsToSol } = require('./jupiter');
+    const wallet = await walletPubkeyFor(pos.user_id);
+    if (!wallet) return;
+    const decimals = Number(pos.token_decimals);
+    if (!Number.isInteger(decimals)) {
+      console.warn(`[auto-trade] position ${pos.id} has no token_decimals — cannot build a sell quote`);
+      return;
+    }
+
+    // What this tick intends to sell, in raw units (the canonical unit).
+    const rawRemaining = BigInt(String(pos.amount_tokens_raw || '0'));
+    const unhitCount = tpLevels.filter(l => !hit.includes(l)).length;
+    const isFinal = reason === 'sl' || crossed.length >= unhitCount;
+    const intendRaw = isFinal
+      ? rawRemaining
+      : rawRemaining * BigInt(crossed.length) / BigInt(unhitCount || 1);
+
+    // IDEMPOTENCY CLAMP — the wallet's REAL balance is the ceiling. This is
+    // what makes retry-after-'unknown' safe: if the previous ambiguous sell
+    // actually landed, the balance already shrank and we sell only what's
+    // genuinely left — or finalize a zero-balance position instead of
+    // double-selling.
+    const bal = await jup.getTokenBalanceRaw(wallet, pos.token_address);
+    const rawHeld = BigInt(bal.raw);
+    if (rawHeld === 0n) {
+      // Nothing held: a previous ambiguous sell landed (tx_hash_sell is on the
+      // row) or tokens moved outside the bot. Finalize with ESTIMATED proceeds
+      // at the current price — the true fill is unknowable without tx parsing.
+      const uiTokens = Number(rawRemaining) / Math.pow(10, decimals);
+      const basis = remainingBasisSol(pos, tpLevels, hit);
+      const estPnl = solPrice ? (uiTokens * price) / solPrice - basis : 0;
+      const realized = (Number(pos.pnl_sol) || 0) + estPnl;
+      await closePosition(pos, price, reason, realized, 0, hit.concat(crossed));
+      await pool.query(`UPDATE positions SET amount_tokens_raw='0' WHERE id=$1`, [pos.id]);
+      sellFailNotified.delete(pos.id);
+      console.log(`[auto-trade] ♻️ position ${pos.id} finalized on zero balance (earlier sell landed) — est. P&L ${realized.toFixed(4)} SOL`);
+      await notifyAutoTrade(await chatIdFor(pos.user_id),
+        `${reason === 'sl' ? '🔴 <b>Stop-loss</b>' : '🟢 <b>Take-profit</b>'} — ${tgEscapeHtml(pos.token_symbol || '')} closed\n` +
+        `An earlier exit landed after its confirmation window. Est. P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL` +
+        (pos.tx_hash_sell ? `\nhttps://solscan.io/tx/${pos.tx_hash_sell}` : ''));
+      return;
+    }
+    const sellRaw = intendRaw > rawHeld ? rawHeld : intendRaw;
+    if (sellRaw <= 0n) return;
+
+    const quote = await jup.getQuote({
+      inputMint: pos.token_address, outputMint: WSOL_MINT, amountRaw: sellRaw.toString(),
+    });
+    const { txBase64, lastValidBlockHeight } = await jup.buildSwapTx({
+      quoteResponse: quote, userPublicKey: wallet,
+    });
+    const keypair = await loadUserKeypair(pos.user_id);
+    const result = await jup.sendAndConfirm({ txBase64, keypair, lastValidBlockHeight });
+
+    // Signature persisted before interpreting the outcome (same as buys) —
+    // a crash here leaves a reconcilable row, and the zero-balance path above
+    // resolves it on a later tick.
+    await pool.query(`UPDATE positions SET tx_hash_sell=$1 WHERE id=$2`, [result.signature, pos.id]);
+
+    if (result.status !== 'confirmed') {
+      // failed / expired / unknown: position STAYS OPEN, retried next tick
+      // (clamped, so an 'unknown' that actually landed can't double-sell).
+      console.warn(`[auto-trade] live sell ${result.status} on position ${pos.id} (${pos.token_symbol}): ${result.error || ''} — will retry`);
+      if (!sellFailNotified.has(pos.id)) {
+        sellFailNotified.add(pos.id);
+        await notifyAutoTrade(await chatIdFor(pos.user_id),
+          `⚠️ <b>Exit not confirmed</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+          `The ${reason.toUpperCase()} sell didn't confirm; retrying every 30s. You'll get one message when it lands.`);
+      }
+      return;
+    }
+
+    sellFailNotified.delete(pos.id);
+    const solReceived = lamportsToSol(Number(quote.outAmount));
+    const basis = isFinal
+      ? remainingBasisSol(pos, tpLevels, hit)
+      : basisPerLevelSol(pos, tpLevels) * crossed.length;
+    const realized = (Number(pos.pnl_sol) || 0) + (solReceived - basis);
+    const newHit = hit.concat(crossed);
+
+    if (isFinal) {
+      await closePosition(pos, price, reason, realized, 0, newHit);
+      await pool.query(`UPDATE positions SET amount_tokens_raw='0' WHERE id=$1`, [pos.id]);
+      console.log(`[auto-trade] ${reason === 'sl' ? '🔴 LIVE SL' : '🟢 LIVE TP (final)'} user ${pos.user_id} ${pos.token_symbol} @ ${gainPct.toFixed(0)}% (${result.signature})`);
+      await notifyAutoTrade(await chatIdFor(pos.user_id),
+        `${reason === 'sl' ? '🔴 <b>Stop-loss</b>' : `🟢 <b>Take-profit hit — position closed</b>`} — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+        `Exit @ ${gainPct.toFixed(0)}%  |  Received: ${solReceived.toFixed(4)} SOL  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
+        `https://solscan.io/tx/${result.signature}`);
+    } else {
+      const newRaw = rawHeld - sellRaw;
+      const newUi = Number(newRaw) / Math.pow(10, decimals);
+      await partialExit(pos, realized, newUi, newHit);
+      await pool.query(`UPDATE positions SET amount_tokens_raw=$1 WHERE id=$2`, [newRaw.toString(), pos.id]);
+      console.log(`[auto-trade] 🟢 LIVE TP (partial ${crossed.join('/')}%) user ${pos.user_id} ${pos.token_symbol} +${gainPct.toFixed(0)}% (${result.signature})`);
+      await notifyAutoTrade(await chatIdFor(pos.user_id),
+        `🟢 <b>Partial take-profit</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+        `Sold ${crossed.length} tranche${crossed.length > 1 ? 's' : ''} @ +${gainPct.toFixed(0)}%  |  ` +
+        `realized so far: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
+        `https://solscan.io/tx/${result.signature}`);
+    }
+
+    await refreshWalletBalance(pos.user_id);   // keep /wallet honest
+  } catch (err) {
+    // err.message only (loadUserKeypair contract). Position stays open —
+    // an error before send risks nothing; after send, the clamp handles it.
+    console.warn(`[auto-trade] live sell error on position ${pos.id}:`, err && err.message);
+    if (!sellFailNotified.has(pos.id)) {
+      sellFailNotified.add(pos.id);
+      await notifyAutoTrade(await chatIdFor(pos.user_id),
+        `⚠️ <b>Exit attempt failed</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+        `Retrying every 30s. You'll get one message when it lands.`);
+    }
+  }
 }
 
 // ── Signal handler (hooked into the GMGN poller) ─────────────────────────────
@@ -7509,68 +7964,18 @@ async function maybeAutoTradeOnSignal(signal) {
   }
 }
 
-// ── Whale-mirror exit (hooked into the GMGN poller, SELL side) ───────────────
-// When the smart-money wallet we COPIED sells this token, we mirror it: close the
-// whole position immediately (full close, not proportional). We match on the
-// exact wallet stored in signal_data at buy time, so an unrelated wallet's sell
-// on the same token doesn't touch positions we opened off a different signal.
-async function maybeAutoTradeMirrorExit(signal) {
-  if (!autoTradeGloballyOn() || !callsDbReady) return;
-  if (!signal || !signal.ca || !signal.wallet) return;
-
-  const { rows } = await pool.query(
-    `SELECT * FROM positions
-      WHERE status = 'open' AND token_address = $1 AND signal_data->>'wallet' = $2`,
-    [signal.ca, signal.wallet]
-  );
-  if (!rows.length) return;
-
-  const solPrice = await getSolPrice();
-  if (!solPrice) { console.warn('[auto-trade] mirror-exit: no SOL price — skipping'); return; }
-
-  // Exit at the whale's own sell price when we have it (faithful mirror, and no
-  // extra network hop → faster); fall back to a live quote only if missing.
-  let exitPrice = Number(signal.priceUsd) > 0 ? Number(signal.priceUsd) : null;
-  if (!exitPrice) {
-    const live = await fetchTokenLive(signal.ca);
-    exitPrice = live && Number(live.priceUsd) > 0 ? Number(live.priceUsd) : null;
-  }
-  if (!exitPrice) { console.warn(`[auto-trade] mirror-exit: no price for ${signal.symbol || signal.ca} — skipping`); return; }
-
-  for (const pos of rows) {
-    try {
-      if (!pos.paper) {
-        // Live Jupiter sell is not wired yet — fail-closed, same stance as executeBuy.
-        // No real positions exist today (live buys are refused), so this is defensive.
-        console.warn(`[auto-trade] mirror-exit: live sell not implemented, skipping real position ${pos.id}`);
-        continue;
-      }
-      const entry = Number(pos.entry_price_usd);
-      if (!(entry > 0)) continue;
-      const remaining = Number(pos.amount_tokens) || 0;
-      const realized = (Number(pos.pnl_sol) || 0) + (remaining * exitPrice - remaining * entry) / solPrice;
-      const hit = Array.isArray(pos.tp_levels_hit) ? pos.tp_levels_hit : [];
-      await closePosition(pos, exitPrice, 'whale_exit', realized, 0, hit);
-
-      const gainPct = (exitPrice / entry - 1) * 100;
-      console.log(`[auto-trade] 🐋 PAPER MIRROR-EXIT user ${pos.user_id} ${pos.token_symbol} @ ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(0)}% (tracked wallet sold)`);
-      await notifyAutoTrade(await chatIdFor(pos.user_id),
-        `🐋 <b>Whale exit</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
-        `The smart-money wallet we copied just sold → closing your position.\n` +
-        `Exit @ ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
-    } catch (err) {
-      console.warn(`[auto-trade] mirror-exit error on position ${pos.id}:`, err && err.message);
-    }
-  }
-}
-
 // ── Position monitor (TP/SL) ─────────────────────────────────────────────────
 // Tiered TP: N levels → N equal tranches. Crossing a level sells the next
-// tranche (paper) and records the level in tp_levels_hit; the final level (or an
-// SL breach) closes the position. SL is a full exit. Prices fetched once per
-// distinct token per tick (positions across users share the quote).
+// tranche and records the level in tp_levels_hit; the final level (or an SL
+// breach) closes the position. SL is a full exit. Prices fetched once per
+// distinct token per tick (positions across users share the quote). Paper
+// positions settle in the DB; live positions route through executeLiveSell
+// (one combined Jupiter swap per tick). Pending live buys are reconciled
+// first, BEFORE the open-positions early-return, so stuck rows heal even
+// when nothing is open.
 async function monitorPositions() {
   if (!autoTradeGloballyOn() || !callsDbReady) return;
+  await reconcilePendingBuys();
   const open = await getAllOpenPositions();
   if (!open.length) return;
 
@@ -7596,6 +8001,17 @@ async function monitorPositions() {
       const slPct = Number(pos.sl_percent ?? await settingSlFor(pos.user_id));
       const tpLevels = await tpLevelsFor(pos.user_id);
       const hit = Array.isArray(pos.tp_levels_hit) ? pos.tp_levels_hit.slice() : [];
+
+      // LIVE positions: same TP/SL decision rules, but the exit is a real
+      // Jupiter swap (executeLiveSell). Deliberately NOT gated on
+      // AUTO_TRADE_LIVE_ENABLED — that flag stops NEW risk; money already in
+      // a position must keep its exit automation (same principle as /pause).
+      // AUTO_TRADE_ENABLED (the true kill switch) still halts this whole loop.
+      if (pos.paper === false || pos.paper === 'false') {
+        await monitorLivePosition(pos, { price, gainPct, slPct, tpLevels, hit, solPrice });
+        continue;
+      }
+
       let remaining = Number(pos.amount_tokens);
       let realized = Number(pos.pnl_sol) || 0;
 
@@ -7671,6 +8087,448 @@ async function notifyAutoTrade(chatId, text) {
   }
 }
 
+// ── /withdraw ─────────────────────────────────────────────────────────────────
+// Two-step confirm: request → 60s window → "/withdraw confirm". Pending requests
+// live in memory keyed by chat id (lost on restart — fine, they expire in 60s
+// anyway). Deliberately gated on the DM surface only (AUTO_TRADE_ENABLED), NOT
+// AUTO_TRADE_LIVE_ENABLED: the live flag arms automated spending; a user getting
+// their own money out must never depend on trading being armed.
+const WITHDRAW_CONFIRM_WINDOW_MS = 60 * 1000;
+// Left in the wallet on "/withdraw all" and required as margin on any withdraw:
+// covers the transfer fee (~5k lamports) with a wide margin. Swaps need bigger
+// headroom (wSOL rent) — that constant arrives with live buys, don't reuse this.
+const FEE_HEADROOM_SOL = 0.005;
+const pendingWithdrawals = new Map();   // chatId → { userId, amount:'all'|number, toAddress, expiresAt }
+
+// ── Telegram DM command surface (auto-trade bot) ─────────────────────────────
+// getUpdates long-polling, NOT a webhook — inbound routing to the deploy host is
+// unreliable (see the live-URL 404 note) and polling matches how every other
+// surface in this file works. This shares TELEGRAM_BOT_TOKEN with the channel
+// posters, which are OUTBOUND-only (sendMessage); nothing else in the codebase
+// consumes updates, so a single poller owns the queue. The bot also receives
+// channel_post updates from channels it admins — we request
+// allowed_updates=["message"] and drop anything that isn't a private chat, so
+// channel traffic can never reach command handling.
+//
+// User linking is MANUAL for beta (deliberate, per build plan): set
+// bot_settings.telegram_chat_id to the user's DM chat id by hand. Unlinked
+// chats get a brush-off, not a signup flow.
+
+const TG_CMD_POLL_TIMEOUT_S = 25;
+
+async function tgBotApi(method, payload, timeoutMs = 15000) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const resp = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {}),
+    timeout: timeoutMs,
+  });
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok || !data || !data.ok) {
+    throw new Error(`${method}: ${(data && data.description) || `HTTP ${resp.status}`}`);
+  }
+  return data.result;
+}
+
+async function tgCmdReply(chatId, text) {
+  try {
+    await tgPostMessage({ channelId: chatId, text, disablePreview: true });
+  } catch (err) {
+    console.warn('[tg-cmd] reply failed:', err && err.message);
+  }
+}
+
+// A DM chat id maps to a user through bot_settings.telegram_chat_id (set by
+// hand during beta). Wallet columns come along for /wallet without a 2nd query.
+async function tgCmdUserFor(chatId) {
+  const { rows } = await pool.query(
+    `SELECT bs.user_id, bs.buy_amount_sol, bs.tp_levels, bs.sl_percent,
+            bs.auto_trade_enabled, bs.paper_mode, bs.min_conviction, bs.max_rug_risk,
+            uw.public_key, uw.sol_balance_cached
+       FROM bot_settings bs
+  LEFT JOIN user_wallets uw ON uw.user_id = bs.user_id
+      WHERE bs.telegram_chat_id = $1
+      LIMIT 1`,
+    [String(chatId)]
+  );
+  return rows[0] || null;
+}
+
+// Memecoin prices are routinely < $0.001 — toFixed(2) would render "$0.00".
+function tgCmdFmtUsd(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return '—';
+  return v >= 1 ? v.toFixed(2) : v.toPrecision(3);
+}
+function tgCmdFmtPnl(n) {
+  const v = Number(n) || 0;
+  return `${v >= 0 ? '+' : ''}${v.toFixed(4)} SOL`;
+}
+
+// /start — Telegram fires this automatically the first time a user opens a
+// chat with the bot (the "Start" button), so it's most users' first
+// impression: a short welcome, not the raw command list.
+const TG_CMD_WELCOME =
+  `👋 <b>Welcome to AlphaDegen auto-trade</b>\n\n` +
+  `This bot copy-trades <b>GMGN smart-money signals</b>: when a tracked whale wallet ` +
+  `buys a token that clears your conviction and rug-risk gates, it opens a position ` +
+  `for you automatically and manages the exit (tiered take-profits + stop-loss).\n\n` +
+  `🚀 Get started: /wallet — your deposit address and balance\n` +
+  `📋 All commands: /help\n\n` +
+  `AlphaDegen is currently in <b>invite-only private beta</b>.`;
+
+const TG_CMD_HELP =
+  `🤖 <b>AlphaDegen auto-trade commands</b>\n\n` +
+  `/wallet — deposit address + balance\n` +
+  `/settings — view your bot settings\n` +
+  `/settings buy 0.05 — set buy size (SOL)\n` +
+  `/settings tp 40,50,100 — set take-profit %\n` +
+  `/settings sl 20 — set stop-loss %\n` +
+  `/positions — open + recent closed positions\n` +
+  `/withdraw &lt;amount|all&gt; &lt;address&gt; — send SOL out (asks to confirm)\n` +
+  `/pause — stop new auto-entries\n` +
+  `/resume — re-arm auto-entries\n` +
+  `/paper on|off — toggle paper mode`;
+
+async function tgCmdWallet(chatId, user) {
+  let pubKey = user.public_key;
+  if (!pubKey) {
+    const w = await generateUserWallet(user.user_id);   // idempotent, encrypted at rest
+    pubKey = w.publicKey;
+  }
+  // A user staring at /wallet deciding whether to deposit deserves the
+  // on-chain truth, not a cache — one RPC read on an explicit user action.
+  // Falls back to the cache (labeled) if the RPC read fails.
+  const fresh = autoTradeGloballyOn() ? await refreshWalletBalance(user.user_id) : null;
+  let bal = fresh;
+  let balLabel = '';
+  if (bal == null) {
+    const { rows } = await pool.query(
+      'SELECT sol_balance_cached FROM user_wallets WHERE user_id = $1', [user.user_id]);
+    bal = rows.length ? Number(rows[0].sol_balance_cached) : 0;
+    balLabel = ' (cached)';
+  }
+  // Full two-key state, so a live-mode tester always sees whether the
+  // platform flag is actually armed.
+  const modeLine = user.paper_mode
+    ? `Mode: 📝 Paper — trades are simulated`
+    : `Mode: 💸 LIVE — real SOL${process.env.AUTO_TRADE_LIVE_ENABLED === 'true'
+        ? '' : ' (platform live trading not yet enabled — no live buys will fire)'}`;
+  await tgCmdReply(chatId,
+    `💼 <b>Your deposit wallet</b>\n` +
+    `<code>${tgEscapeHtml(pubKey)}</code>\n\n` +
+    `Balance: <b>${Number(bal).toFixed(4)} SOL</b>${balLabel}\n` +
+    `${modeLine}\n` +
+    `Send SOL to the address above to fund auto-trading. Tap the address to copy.`);
+}
+
+function tgCmdSettingsText(s) {
+  const tp = Array.isArray(s.tp_levels) ? s.tp_levels : [];
+  return `⚙️ <b>Your auto-trade settings</b>\n\n` +
+    `Buy size: <b>${Number(s.buy_amount_sol)} SOL</b>\n` +
+    `Take-profit: <b>${tp.length ? tp.map(l => `+${Number(l)}%`).join(' / ') : '—'}</b>\n` +
+    `Stop-loss: <b>-${Number(s.sl_percent)}%</b>\n` +
+    `Mode: <b>${s.paper_mode ? '📝 Paper' : '💸 Live'}</b>\n` +
+    `Auto-trade: <b>${s.auto_trade_enabled ? '▶️ Active' : '⏸ Paused'}</b>\n` +
+    `Entry gates: conviction ≥ ${Number(s.min_conviction)}, rug risk ≤ ${Number(s.max_rug_risk)}\n\n` +
+    `Change with: /settings buy 0.05 · /settings tp 40,50,100 · /settings sl 20`;
+}
+
+async function tgCmdSettings(chatId, user, args) {
+  if (!args.length) {
+    await tgCmdReply(chatId, tgCmdSettingsText(user));
+    return;
+  }
+  const field = String(args[0]).toLowerCase();
+  const rawVal = args.slice(1).join('');   // "40, 50, 100" arrives split — rejoin
+
+  if (field === 'buy') {
+    const v = Number(rawVal);
+    if (!(v >= 0.001 && v <= 10)) {
+      await tgCmdReply(chatId, '⚠️ Buy size must be between 0.001 and 10 SOL. Example: /settings buy 0.05');
+      return;
+    }
+    await pool.query('UPDATE bot_settings SET buy_amount_sol = $1, updated_at = NOW() WHERE user_id = $2', [v, user.user_id]);
+    await tgCmdReply(chatId, `✅ Buy size set to <b>${v} SOL</b> per trade.`);
+  } else if (field === 'tp') {
+    const levels = rawVal.split(',').map(Number).filter(n => Number.isFinite(n) && n > 0 && n <= 10000);
+    const unique = [...new Set(levels)].sort((a, b) => a - b);
+    const capped = unique.slice(0, 6);
+    if (!capped.length) {
+      await tgCmdReply(chatId, '⚠️ Give take-profit levels as percent gains, comma-separated. Example: /settings tp 40,50,100');
+      return;
+    }
+    await pool.query('UPDATE bot_settings SET tp_levels = $1::jsonb, updated_at = NOW() WHERE user_id = $2',
+      [JSON.stringify(capped), user.user_id]);
+    await tgCmdReply(chatId,
+      `✅ Take-profit set: <b>${capped.map(l => `+${l}%`).join(' / ')}</b> (one tranche per level).` +
+      (unique.length > capped.length ? ' Max 6 levels — the extras were dropped.' : ''));
+  } else if (field === 'sl') {
+    const v = Math.round(Number(rawVal));
+    if (!(v >= 1 && v <= 95)) {
+      await tgCmdReply(chatId, '⚠️ Stop-loss must be between 1 and 95 (percent). Example: /settings sl 20');
+      return;
+    }
+    await pool.query('UPDATE bot_settings SET sl_percent = $1, updated_at = NOW() WHERE user_id = $2', [v, user.user_id]);
+    await tgCmdReply(chatId, `✅ Stop-loss set to <b>-${v}%</b> (full exit).`);
+  } else {
+    await tgCmdReply(chatId, `⚠️ Unknown setting "${tgEscapeHtml(field)}". I know: buy, tp, sl.\n\n${tgCmdSettingsText(user)}`);
+  }
+}
+
+async function tgCmdPositions(chatId, user) {
+  const { rows: open } = await pool.query(
+    `SELECT * FROM positions WHERE user_id = $1 AND status = 'open' ORDER BY opened_at DESC LIMIT 10`,
+    [user.user_id]);
+  const { rows: closed } = await pool.query(
+    `SELECT * FROM positions WHERE user_id = $1 AND status = 'closed' ORDER BY closed_at DESC LIMIT 5`,
+    [user.user_id]);
+
+  if (!open.length && !closed.length) {
+    await tgCmdReply(chatId, '📭 No positions yet. When a qualifying smart-money signal fires, entries show up here.');
+    return;
+  }
+
+  let text = '';
+  if (open.length) {
+    text += `📈 <b>Open (${open.length})</b>\n`;
+    for (const p of open) {
+      const hit = Array.isArray(p.tp_levels_hit) ? p.tp_levels_hit : [];
+      text += `\n${p.paper ? '📝' : '💸'} <b>${tgEscapeHtml(p.token_symbol || '?')}</b> — ${Number(p.amount_sol)} SOL @ $${tgCmdFmtUsd(p.entry_price_usd)}`;
+      if (hit.length) text += `\n   TP hit: ${hit.map(l => `+${l}%`).join(', ')} · realized ${tgCmdFmtPnl(p.pnl_sol)}`;
+    }
+  }
+  if (closed.length) {
+    text += `${text ? '\n\n' : ''}📉 <b>Recently closed</b>\n`;
+    for (const p of closed) {
+      const emoji = Number(p.pnl_sol) >= 0 ? '🟢' : '🔴';
+      const reason = p.exit_reason === 'tp' ? 'TP' : p.exit_reason === 'sl' ? 'SL' : (p.exit_reason || '—');
+      text += `\n${emoji} <b>${tgEscapeHtml(p.token_symbol || '?')}</b> [${reason}] $${tgCmdFmtUsd(p.entry_price_usd)} → $${tgCmdFmtUsd(p.exit_price_usd)} · ${tgCmdFmtPnl(p.pnl_sol)}`;
+    }
+  }
+  await tgCmdReply(chatId, text);
+}
+
+async function tgCmdSetEnabled(chatId, user, enabled) {
+  await pool.query('UPDATE bot_settings SET auto_trade_enabled = $1, updated_at = NOW() WHERE user_id = $2',
+    [enabled, user.user_id]);
+  await tgCmdReply(chatId, enabled
+    ? '▶️ <b>Auto-trade resumed.</b> New qualifying signals will open positions again.'
+    : '⏸ <b>Auto-trade paused.</b> No new entries will open. Your open positions are still managed — TP/SL exits keep firing.');
+}
+
+async function tgCmdPaper(chatId, user, args) {
+  const arg = String(args[0] || '').toLowerCase();
+  const arg2 = String(args[1] || '').toLowerCase();
+  if (arg !== 'on' && arg !== 'off') {
+    await tgCmdReply(chatId, `Paper mode is currently <b>${user.paper_mode ? 'ON 📝' : 'OFF 💸'}</b>. Use /paper on or /paper off.`);
+    return;
+  }
+  const liveArmed = process.env.AUTO_TRADE_LIVE_ENABLED === 'true';
+  // Turning paper OFF arms real spending → require the literal
+  // "/paper off confirm". Stateless (no timed window like /withdraw): a mode
+  // flip is repeatable and non-urgent. /paper on stays immediate — moving
+  // toward safety never needs a confirm.
+  if (arg === 'off' && arg2 !== 'confirm') {
+    await tgCmdReply(chatId,
+      `⚠️ <b>Leaving paper mode means the bot trades REAL SOL from your wallet.</b>\n` +
+      (liveArmed
+        ? `Platform live trading is enabled — buys will fire on the next qualifying signal.\n`
+        : `(Platform live trading is currently NOT enabled — no live buys will fire until it is, but your setting will already be armed.)\n`) +
+      `\nIf you're sure: <b>/paper off confirm</b>`);
+    return;
+  }
+  const on = arg === 'on';
+  await pool.query('UPDATE bot_settings SET paper_mode = $1, updated_at = NOW() WHERE user_id = $2', [on, user.user_id]);
+  await tgCmdReply(chatId, on
+    ? '📝 <b>Paper mode ON.</b> Trades are simulated — real signals, real prices, no real SOL spent.'
+    : `💸 <b>Paper mode OFF.</b> ${liveArmed
+        ? 'Live buys will fire on the next qualifying signal — real SOL.'
+        : 'Platform live trading is not yet enabled, so no live buys will fire yet — but your account is now armed for when it is.'}`);
+}
+
+// Request leg of /withdraw: validate, hold the request, ask for confirmation.
+// No key is decrypted and nothing touches the chain until "/withdraw confirm".
+async function tgCmdWithdraw(chatId, user, args) {
+  const sub = String(args[0] || '').toLowerCase();
+  if (sub === 'confirm') return tgCmdWithdrawConfirm(chatId, user);
+
+  const { isValidAddress } = require('./jupiter');
+  const toAddress = String(args[1] || '');
+  const amount = sub === 'all' ? 'all' : Number(sub);
+
+  if (!sub || (amount !== 'all' && !(amount > 0))) {
+    await tgCmdReply(chatId, '⚠️ Usage: /withdraw &lt;amount|all&gt; &lt;address&gt;\nExample: /withdraw 0.5 &lt;your wallet address&gt;');
+    return;
+  }
+  if (!isValidAddress(toAddress)) {
+    await tgCmdReply(chatId, '⚠️ That doesn\'t look like a valid Solana address. Double-check and try again.');
+    return;
+  }
+  if (!user.public_key) {
+    await tgCmdReply(chatId, '⚠️ You don\'t have a deposit wallet yet — run /wallet first.');
+    return;
+  }
+
+  pendingWithdrawals.set(chatId, {
+    userId: user.user_id, amount, toAddress,
+    expiresAt: Date.now() + WITHDRAW_CONFIRM_WINDOW_MS,
+  });
+  await tgCmdReply(chatId,
+    `⚠️ <b>Confirm withdrawal</b>\n` +
+    `Amount: <b>${amount === 'all' ? 'ALL (minus fee headroom)' : `${amount} SOL`}</b>\n` +
+    `To: <code>${tgEscapeHtml(toAddress)}</code>\n\n` +
+    `Reply <b>/withdraw confirm</b> within 60 seconds to send. This cannot be undone.`);
+}
+
+// Execution leg. Discipline mirrors the (future) live buy path: live on-chain
+// balance at sign time — never sol_balance_cached — audit row before signing,
+// per-trade key decrypt, poll-based confirmation with all four outcomes handled.
+async function tgCmdWithdrawConfirm(chatId, user) {
+  const req = pendingWithdrawals.get(chatId);
+  pendingWithdrawals.delete(chatId);          // consume FIRST — a double "/withdraw confirm" finds nothing
+  if (!req || req.expiresAt < Date.now() || req.userId !== user.user_id) {
+    await tgCmdReply(chatId, 'No withdrawal pending (or it expired). Start again with /withdraw &lt;amount|all&gt; &lt;address&gt;.');
+    return;
+  }
+
+  let wdId = null;
+  try {
+    const jup = getJupiter();
+    const { solToLamports, lamportsToSol } = require('./jupiter');
+
+    const balanceLamports = await jup.getBalanceLamports(user.public_key);
+    const headroom = solToLamports(FEE_HEADROOM_SOL);
+    const lamports = req.amount === 'all'
+      ? balanceLamports - headroom
+      : solToLamports(req.amount);
+
+    if (lamports <= 0 || lamports + headroom > balanceLamports) {
+      await tgCmdReply(chatId,
+        `⚠️ Insufficient balance. On-chain: <b>${lamportsToSol(balanceLamports).toFixed(4)} SOL</b> ` +
+        `(${FEE_HEADROOM_SOL} SOL is reserved for fees). Nothing was sent.`);
+      return;
+    }
+
+    // Audit row BEFORE signing — every real fund movement leaves a trace even
+    // if the process dies mid-send.
+    const { rows } = await pool.query(
+      `INSERT INTO withdrawals (user_id, amount_sol, to_address, status)
+       VALUES ($1, $2, $3, 'pending') RETURNING id`,
+      [user.user_id, lamportsToSol(lamports), req.toAddress]);
+    wdId = rows[0].id;
+
+    const keypair = await loadUserKeypair(user.user_id);
+    const result = await jup.sendSolTransfer({ keypair, toAddress: req.toAddress, lamports });
+    await pool.query(`UPDATE withdrawals SET tx = $1, status = 'sent' WHERE id = $2`, [result.signature, wdId]);
+
+    if (result.status === 'confirmed') {
+      await pool.query(`UPDATE withdrawals SET status = 'confirmed' WHERE id = $1`, [wdId]);
+      await refreshWalletBalance(user.user_id);   // keep /wallet honest
+      await tgCmdReply(chatId,
+        `✅ <b>Withdrawal confirmed</b> — ${lamportsToSol(lamports).toFixed(4)} SOL sent.\n` +
+        `https://solscan.io/tx/${result.signature}`);
+    } else if (result.status === 'failed' || result.status === 'expired') {
+      await pool.query(`UPDATE withdrawals SET status = 'failed', fail_reason = $1 WHERE id = $2`,
+        [result.error || result.status, wdId]);
+      await tgCmdReply(chatId,
+        `❌ Withdrawal ${result.status === 'expired' ? 'expired before it landed' : 'failed on-chain'} — ` +
+        `your funds have not moved. Try again.`);
+    } else {
+      // 'unknown': polling window closed without proof either way. The tx MAY
+      // still land — never claim failure; the row stays 'sent' with the tx for
+      // manual reconciliation, and the user gets the explorer link.
+      await tgCmdReply(chatId,
+        `⏳ Withdrawal submitted but not yet confirmed. Check:\nhttps://solscan.io/tx/${result.signature}`);
+    }
+  } catch (err) {
+    // err.message only — never inputs, never key material (loadUserKeypair contract).
+    console.warn(`[tg-cmd] withdraw failed for user ${user.user_id}:`, err && err.message);
+    if (wdId != null) {
+      await pool.query(`UPDATE withdrawals SET status = 'failed', fail_reason = $1 WHERE id = $2`,
+        [String(err && err.message || 'unknown error').slice(0, 500), wdId]).catch(() => {});
+    }
+    await tgCmdReply(chatId, '❌ Withdrawal failed before sending — your funds have not moved. Try again in a minute.');
+  }
+}
+
+async function handleTgCommand(chatId, text) {
+  const parts = String(text).trim().split(/\s+/);
+  const cmd = parts[0].toLowerCase().replace(/@[a-z0-9_]+$/i, '');   // strip @BotName suffix
+  const args = parts.slice(1);
+
+  const user = await tgCmdUserFor(chatId);
+  if (!user) {
+    // Logged so manual beta linking is a copy-paste job: take this chat id and
+    // set bot_settings.telegram_chat_id for the matching user row.
+    console.log(`[tg-cmd] unlinked chat ${chatId} sent: ${String(text).slice(0, 60)}`);
+    // /start is auto-sent when a stranger taps "Start" — greet them warmly
+    // instead of leading with a lock icon; same information, friendlier door.
+    await tgCmdReply(chatId, cmd === '/start'
+      ? '👋 <b>Welcome to AlphaDegen auto-trade</b> — copy-trading of GMGN smart-money signals.\n\n' +
+        'The bot is currently in <b>invite-only private beta</b> and this Telegram account isn\'t linked to an AlphaDegen account yet. Hang tight — access opens up soon.'
+      : '🔒 This bot is in <b>private beta</b> and your Telegram isn\'t linked to an AlphaDegen account yet. Access is invite-only for now.');
+    return;
+  }
+
+  switch (cmd) {
+    case '/start':     await tgCmdReply(chatId, TG_CMD_WELCOME); break;
+    case '/help':      await tgCmdReply(chatId, TG_CMD_HELP); break;
+    case '/wallet':    await tgCmdWallet(chatId, user); break;
+    case '/settings':  await tgCmdSettings(chatId, user, args); break;
+    case '/positions': await tgCmdPositions(chatId, user); break;
+    case '/withdraw':  await tgCmdWithdraw(chatId, user, args); break;
+    case '/pause':     await tgCmdSetEnabled(chatId, user, false); break;
+    case '/resume':    await tgCmdSetEnabled(chatId, user, true); break;
+    case '/paper':     await tgCmdPaper(chatId, user, args); break;
+    default:
+      await tgCmdReply(chatId, `Unknown command.\n\n${TG_CMD_HELP}`);
+  }
+}
+
+// The poll loop. Long-poll → dispatch → repeat; on error back off and retry
+// (409 = another consumer/webhook holds the queue — back off longer and let
+// deleteWebhook on the next iteration clear a stale webhook). Runs forever;
+// in prod the process lifetime is owned by app.listen anyway, and the test
+// harnesses never arm it (they clear TELEGRAM_BOT_TOKEN).
+async function tgCommandLoop() {
+  // One-time guard: getUpdates 409s if a webhook was ever set on this token.
+  try { await tgBotApi('deleteWebhook', {}); }
+  catch (err) { console.warn('[tg-cmd] deleteWebhook failed (continuing):', err && err.message); }
+
+  let offset = 0;
+  for (;;) {
+    try {
+      const updates = await tgBotApi('getUpdates', {
+        offset,
+        timeout: TG_CMD_POLL_TIMEOUT_S,
+        allowed_updates: ['message'],
+      }, (TG_CMD_POLL_TIMEOUT_S + 10) * 1000);
+
+      for (const u of updates) {
+        offset = u.update_id + 1;
+        const msg = u.message;
+        // Private chats only — never react to channel/group traffic, which this
+        // token also sees as admin of the public/premium channels.
+        if (!msg || !msg.chat || msg.chat.type !== 'private') continue;
+        const msgText = String(msg.text || '');
+        if (!msgText.startsWith('/')) continue;
+        try {
+          await handleTgCommand(msg.chat.id, msgText);
+        } catch (err) {
+          console.warn('[tg-cmd] command failed:', err && err.message);
+          await tgCmdReply(msg.chat.id, '⚠️ Something went wrong handling that — try again in a moment.');
+        }
+      }
+    } catch (err) {
+      const m = (err && err.message) || '';
+      console.warn('[tg-cmd] poll error:', m);
+      await new Promise(r => setTimeout(r, /409/.test(m) ? 15000 : 5000));
+    }
+  }
+}
+
 // Phase 3: Telegram autonomous scanner. Disabled gracefully when token missing.
 if (process.env.TELEGRAM_BOT_TOKEN) {
   console.log(`[tg-scan] scanner started, interval ${TG_SCAN_INTERVAL_MS / 1000}s`);
@@ -7697,12 +8555,19 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
   } else {
     console.log('[tg-conviction] conviction pass DISABLED (set TG_CONVICTION_ENABLED=true to arm)');
   }
-  // GMGN smart-money trending → public feed (second source alongside pump.fun).
+  // GMGN trending → public feed. This is now the ONLY public-channel source
+  // (the pump.fun new-pair firehose was retired) — without GMGN_API_KEY the
+  // public channel stays silent, per the graceful-disable convention.
   if (process.env.GMGN_API_KEY) {
-    console.log('[tg-gmgn] smart-money public source armed');
+    console.log(`[tg-gmgn] GMGN trending public source ARMED, interval ${TG_GMGN_SCAN_INTERVAL_MS / 1000}s`);
+    setTimeout(() => {
+      scanGmgnTrendingAndPost().catch(err => console.warn('[tg-gmgn] init error:', err && err.message));
+    }, 20000).unref();
     setInterval(() => {
       scanGmgnTrendingAndPost().catch(err => console.warn('[tg-gmgn] sweep error:', err && err.message));
     }, TG_GMGN_SCAN_INTERVAL_MS).unref();
+  } else {
+    console.log('[tg-gmgn] DISABLED (no GMGN_API_KEY) — public channel will not post');
   }
   // Liveness + win-rate heartbeat.
   setInterval(() => { tgHeartbeat().catch(() => {}); }, TG_HEARTBEAT_INTERVAL_MS).unref();
@@ -7727,7 +8592,7 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
 // that flag, so their existing positions keep hitting TP/SL. Global switch =
 // emergency stop for everything; per-user switch = stop my entries, finish my exits.
 if (autoTradeGloballyOn()) {
-  console.log(`[auto-trade] position monitor ARMED, interval ${AUTO_TRADE_MONITOR_INTERVAL_MS / 1000}s (paper trades only until Jupiter execution is wired)`);
+  console.log(`[auto-trade] position monitor ARMED, interval ${AUTO_TRADE_MONITOR_INTERVAL_MS / 1000}s (live buys ${process.env.AUTO_TRADE_LIVE_ENABLED === 'true' ? '💸 ENABLED' : 'disabled — paper + live-exit management only'})`);
   setTimeout(() => {
     monitorPositions().catch(err => console.warn('[auto-trade] monitor init error:', err && err.message));
   }, 20000).unref();
@@ -7736,6 +8601,18 @@ if (autoTradeGloballyOn()) {
   }, AUTO_TRADE_MONITOR_INTERVAL_MS).unref();
 } else {
   console.log('[auto-trade] disabled (set AUTO_TRADE_ENABLED=true to arm)');
+}
+
+// Auto-trade DM command surface (/wallet, /settings, /positions, /pause,
+// /resume, /paper). Long-polls getUpdates — safe alongside the channel posters,
+// which are outbound-only; nothing else consumes this token's update queue.
+// Gated on the same global kill switch as the rest of auto-trade: flipping
+// AUTO_TRADE_ENABLED off takes the command surface down with it.
+if (process.env.TELEGRAM_BOT_TOKEN && autoTradeGloballyOn()) {
+  console.log('[tg-cmd] auto-trade DM command surface ARMED (getUpdates long-poll)');
+  tgCommandLoop().catch(err => console.error('[tg-cmd] loop crashed:', err && err.message));
+} else {
+  console.log('[tg-cmd] auto-trade DM commands disabled (needs TELEGRAM_BOT_TOKEN + AUTO_TRADE_ENABLED=true)');
 }
 
 // ── Process-level crash guards (keep the 24/7 scanner alive) ────────────────
@@ -7770,5 +8647,15 @@ module.exports = app;
 // Test-only exports — inert in production (just attaches references to the
 // exported app object). Used by local harnesses to exercise the AI analysis
 // path without booting the HTTP server or the schedulers.
-module.exports._test = { generateAiSummary, buildAiPrompt, buildAiSystemPrompt, detectAnalysisIssues };
+module.exports._test = {
+  generateAiSummary, buildAiPrompt, buildAiSystemPrompt, detectAnalysisIssues,
+  // Auto-trade paper-mode harness hooks (inert in production — same pattern as
+  // the AI exports above). Let a local test drive the real buy/monitor/close
+  // functions against an in-memory DB. isDbReady reads the live callsDbReady
+  // binding so a harness can await schema init before seeding.
+  executeBuy, monitorPositions, getSolPrice, isDbReady: () => callsDbReady,
+  // DM command dispatcher — lets a harness feed synthetic "/settings buy 0.05"
+  // messages straight past the getUpdates loop (which tests can't reach).
+  handleTgCommand,
+};
 
