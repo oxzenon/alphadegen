@@ -59,6 +59,7 @@ const fetch = _nativeFetch
   : require('node-fetch');
 const { calculateConviction } = require('./conviction-engine');
 const { analyzeRugRisk } = require('./rug-risk-engine');
+const { buildGroundedSentiment } = require('./sentiment-engine');
 const { sendResetCode, verifyTransport: verifyMailer } = require('./mailer');
 const { requireGoogleAuth, verifyGoogleToken } = require('./middleware/googleAuth');
 const pool = require('./db');
@@ -2658,10 +2659,20 @@ function formatTimeAgo(ts) {
   return `${d}d ago`;
 }
 
-function buildLoreIntelBlock(t) {
+function buildLoreIntelBlock(t, opts = {}) {
   const intel = t.narrativeIntel;
+  // Grounded sentiment FALLBACK (pure, no network). Fires only when there's no
+  // project lore: rung 1 scores real X mentions' tone, rung 2 reads on-chain
+  // sentiment (BSR + chatter + momentum). Returns null when real lore exists or
+  // there's nothing grounded to say — in which case behavior is unchanged.
+  let sentimentBlock = '';
+  try {
+    const s = buildGroundedSentiment(t, opts);
+    if (s && s.block) sentimentBlock = `\n\n${s.block}`;
+  } catch (_) { /* sentiment is best-effort; never break the prompt */ }
+
   if (!intel || Object.keys(intel).length === 0) {
-    return `LORE INTEL: not available — no X handle on DexScreener, handle private, or RapidAPI miss. NARRATIVE must say "No verifiable lore — narrative is ticker/symbol mythos only" and not invent backstory.`;
+    return `LORE INTEL: not available — no X handle on DexScreener, handle private, or RapidAPI miss. NARRATIVE must say "No verifiable lore — narrative is ticker/symbol mythos only" and not invent backstory.${sentimentBlock}`;
   }
 
   const lines = ['LORE INTEL (REAL narrative from X — cite this in the NARRATIVE section, never invent)'];
@@ -2707,10 +2718,10 @@ function buildLoreIntelBlock(t) {
   }
 
   if (lines.length === 1) {
-    return `LORE INTEL: handle found but no usable content (empty bio, no tweets, no community mentions). Treat as "thin lore" — flag in NARRATIVE.`;
+    return `LORE INTEL: handle found but no usable content (empty bio, no tweets, no community mentions). Treat as "thin lore" — flag in NARRATIVE.${sentimentBlock}`;
   }
 
-  return lines.join('\n');
+  return lines.join('\n') + sentimentBlock;
 }
 
 // ── Dev-address track record (conviction signal) ─────────────────────────────
@@ -2948,7 +2959,7 @@ SOCIAL & LEGITIMACY
   Jupiter Tier: ${jupTier}
   ${t.description ? `Dex Description: "${t.description.slice(0, 280).replace(/\n/g, ' ')}${t.description.length > 280 ? '...' : ''}"` : ''}
 
-${buildLoreIntelBlock(t)}
+${buildLoreIntelBlock(t, { bsr: Number.isFinite(bsrNum) ? bsrNum : (buys > 0 ? 5 : 0), m5: pcM5 != null ? Number(pcM5) : null, h1: pcH1 != null ? Number(pcH1) : null, txs })}
 
 ${buildDevHistoryBlock(t)}`;
   }).join('\n\n');
@@ -6915,7 +6926,8 @@ app.get('/api/debug/db', async (req, res) => {
     return res.status(500).json(out);
   }
   try {
-    const tables = ['users', 'subscriptions', 'credits', 'credit_txns'];
+    const tables = ['users', 'subscriptions', 'credits', 'credit_txns',
+                    'user_wallets', 'bot_settings', 'positions', 'withdrawals'];
     out.counts = {};
     for (const t of tables) {
       try {
@@ -6926,6 +6938,7 @@ app.get('/api/debug/db', async (req, res) => {
       }
     }
   } catch (e) { out.countsError = e.message; }
+  out.schemaReady = callsDbReady;   // true once ensureCallsSchema() has created all tables
   out.ok = true;
   res.json(out);
 });
