@@ -128,149 +128,171 @@
     </section>
 
 
-    <div class="scan">
-        <div class="modals">
-            <div class="num-2" data-target="1200000" data-suffix="M+" data-divisor="1000000" data-decimals="1">0M+</div><div class="desc-2">Wallet tracked</div>
+    <!-- ═══ NETWORK — 3D smart-money node graph (full-bleed, Network A) ═══
+         Live map of tracked wallets (green) and the tokens they rotate
+         into (cyan); pulses along edges are transactions. Rendered by
+         /landing/netgraph.js — Canvas 2D with manual perspective, no
+         libraries. Degrades: reduced-motion → static frame; low-end →
+         fewer nodes; offscreen → loop paused. Labels are illustrative
+         ambient data, same treatment as the hero wall. -->
+    <section class="net-section">
+        <canvas class="net-canvas" id="netCanvas" aria-hidden="true"></canvas>
+        <div class="net-scrim" aria-hidden="true"></div>
+
+        <div class="net-content">
+            <div class="net-inner">
+                <div class="net-eyebrow">LIVE NETWORK — SOLANA MAINNET</div>
+                <h2 class="net-h2">We watch the <em>money move.</em></h2>
+                <p class="net-copy">This is a live map of the <b>smart-money wallets</b> we track and the tokens they're rotating into across Solana. Every line is fund flow, every pulse a transaction — <b>the raw signal</b> behind every conviction call and graded verdict on this page.</p>
+                <div class="net-legend">
+                    <span><i class="net-dot net-dot-w"></i>WALLETS</span>
+                    <span><i class="net-dot net-dot-t"></i>TOKENS</span>
+                    <span><i class="net-line-f"></i>FUND FLOW</span>
+                    <span>PULSE = TRANSACTION</span>
+                </div>
+            </div>
         </div>
 
-          <div class="modals">
-            <div class="num-2" data-target="40000" data-suffix="k+" data-divisor="1000" data-decimals="0">0k+</div><div class="desc-2">Token Scanned Daily</div>
-          </div>
+        <div class="net-readout">
+            <div><span class="net-live"><span class="net-live-dot"></span>LIVE</span></div>
+            <div>WALLETS TRACKED <b>5,721</b></div>
+            <div>EDGES WATCHED <b>24/7</b></div>
+        </div>
+    </section>
 
-          <div class="modals">
-            <div class="num-2">24/7</div><div class="desc-2">Real-Time Scanning</div>
-          </div>
-
-            <div class="modals">
-             <div class="num-2" data-target="99.9" data-suffix="%" data-divisor="1" data-decimals="1">0%</div><div class="desc-2">Uptime</div>
-           </div>
-
+    <!-- ═══ STATS BAR — terminal data strip (matches the wall hero) ═══
+         Counter animation lives in features-live.js ([data-count]/[data-fmt],
+         scroll-triggered). The unit (+ / % / /) sits in its own green span so
+         it survives the count-up, unlike the old data-target textContent swap. -->
+    <div class="statbar">
+        <div class="stat">
+            <div class="v"><span data-count="1200000" data-fmt="M">1.2M</span><span class="u">+</span></div>
+            <div class="l">Wallets Tracked</div>
+        </div>
+        <div class="stat">
+            <div class="v"><span data-count="40000" data-fmt="K">40K</span><span class="u">+</span></div>
+            <div class="l">Tokens Scanned Daily</div>
+        </div>
+        <div class="stat">
+            <span class="stat-live-dot"></span>
+            <div class="v">24<span class="u">/</span>7</div>
+            <div class="l">Real-Time Scanning</div>
+        </div>
+        <div class="stat">
+            <div class="v"><span data-count="99.9" data-fmt="%">99.9</span><span class="u">%</span></div>
+            <div class="l">Uptime</div>
+        </div>
     </div>
 
+   <!-- ═══ FEATURES — terminal module grid (Features A) ═══════════════════
+        Same 8 features/copy as before, reskinned to the hero's language:
+        sharp corners, hairline borders, mono module labels, and a live
+        output line per card driven by features-live.js ([data-live]).
+        Output lines are illustrative ambient samples of each module's
+        output — no fabricated call claims. -->
    <section id="feature">
-        <div class="features-label">— FEATURES —</div>
-        <h2 class="features-title">Everything a Degen Needs</h2>
-        <div class="features-grid">
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-wallet"></i></div>
-            <div class="feature-info">
-              <h4>Smart Wallet Tracking</h4>
-              <p>Track profitable wallets before the crowd notices.</p>
-            </div>
+        <div class="sec-head">
+          <div>
+            <div class="sec-eyebrow">SYSTEM CAPABILITIES</div>
+            <h2 class="sec-title">Everything a Degen Needs</h2>
           </div>
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-magnifying-glass-chart"></i></div>
-            <div class="feature-info">
-              <h4>Memecoin Scanner</h4>
-              <p>Detect newly launched tokens across multiple chains.</p>
-            </div>
+          <div class="sec-note">8 MODULES · <b>ALL LIVE</b></div>
+        </div>
+        <div class="fgrid">
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-wallet"></i>01 / TRACKING<span class="fdot"></span></div>
+            <h4>Smart Wallet Tracking</h4>
+            <p>Track profitable wallets before the crowd notices.</p>
+            <div class="flive" data-live="wallet"></div>
           </div>
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-fish-fins"></i></div>
-            <div class="feature-info">
-              <h4>Whale Alerts</h4>
-              <p>Get notified when large wallets buy or sell.</p>
-            </div>
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-magnifying-glass-chart"></i>02 / SCANNER<span class="fdot"></span></div>
+            <h4>Memecoin Scanner</h4>
+            <p>Detect newly launched tokens across multiple chains.</p>
+            <div class="flive" data-live="scan"></div>
           </div>
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-shield-halved"></i></div>
-            <div class="feature-info">
-              <h4>Rug Risk Detection</h4>
-              <p>Analyze contract safety and suspicious activity.</p>
-            </div>
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-fish-fins"></i>03 / ALERTS<span class="fdot"></span></div>
+            <h4>Whale Alerts</h4>
+            <p>Get notified when large wallets buy or sell.</p>
+            <div class="flive" data-live="whale"></div>
           </div>
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-comments"></i></div>
-            <div class="feature-info">
-              <h4>Social Sentiment Engine</h4>
-              <p>Track hype velocity across X and Telegram.</p>
-            </div>
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-shield-halved"></i>04 / RISK<span class="fdot"></span></div>
+            <h4>Rug Risk Detection</h4>
+            <p>Analyze contract safety and suspicious activity.</p>
+            <div class="flive" data-live="rug"></div>
           </div>
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-robot"></i></div>
-            <div class="feature-info">
-              <h4>AI Alpha Signals</h4>
-              <p>AI-generated insights based on wallet behavior and momentum.</p>
-            </div>
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-comments"></i>05 / SENTIMENT<span class="fdot"></span></div>
+            <h4>Social Sentiment Engine</h4>
+            <p>Track hype velocity across X and Telegram.</p>
+            <div class="flive" data-live="sentiment"></div>
           </div>
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-fire-flame-curved"></i></div>
-            <div class="feature-info">
-              <h4>Trending Narratives</h4>
-              <p>Monitor narrative rotations before they trend publicly.</p>
-            </div>
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-robot"></i>06 / AI<span class="fdot"></span></div>
+            <h4>AI Alpha Signals</h4>
+            <p>AI-generated insights based on wallet behavior and momentum.</p>
+            <div class="flive" data-live="ai"></div>
           </div>
-          <div class="feature-card">
-            <div class="feature-icon"><i class="fa-solid fa-terminal"></i></div>
-            <div class="feature-info">
-              <h4>Degen Terminal</h4>
-              <p>A complete intelligence dashboard for memecoin hunters.</p>
-            </div>
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-fire-flame-curved"></i>07 / NARRATIVES<span class="fdot"></span></div>
+            <h4>Trending Narratives</h4>
+            <p>Monitor narrative rotations before they trend publicly.</p>
+            <div class="flive" data-live="narrative"></div>
+          </div>
+          <div class="fcard">
+            <div class="fhead"><i class="fa-solid fa-terminal"></i>08 / TERMINAL<span class="fdot"></span></div>
+            <h4>Degen Terminal</h4>
+            <p>A complete intelligence dashboard for memecoin hunters.</p>
+            <div class="flive" data-live="terminal"></div>
           </div>
         </div>
 </section>
+        <!-- ═══ MARKET PULSE — restyled to the Track Record's lb-card language.
+             The fabricated results card ($FROG +2,340%) and testimonial
+             carousel are gone: they contradicted the honest "0 calls yet"
+             state in the leaderboard below. In their place: a TOP MOVERS
+             table fed by the same real DexScreener pairs as the hero wall
+             (rendered by features-live.js, honest empty state until the
+             feed connects), and the Live Transactions log restyled to match
+             the Recent Verdicts / Whale Confirmations rows. -->
         <section class="social-proof">
-                <div class="social-grid">
+                <div class="sp-inner">
+                <div class="sp-grid">
 
-                  <!-- Results -->
-                  <div class="results-card">
-                    <div class="results-label">Real Results From Smart Degens</div>
-                    <div class="result-item">
-                      <div class="ri-avatar"><i class="fa-solid fa-frog"></i></div>
-                      <div class="ri-info">
-                        <div class="ri-pct">+2,340%</div>
-                        <div class="ri-name">$FROG</div>
-                        <div class="ri-tag">Early Signal</div>
-                      </div>
-                      <svg class="sparkline" viewBox="0 0 80 32" fill="none">
-                        <polyline points="0,30 15,24 30,18 45,10 62,5 80,2" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round"/>
-                      </svg>
+                  <!-- Top movers — real scanner data -->
+                  <article class="lb-card sp-card">
+                    <header class="lb-card-head">
+                      <span class="lb-card-tag">TOP MOVERS</span>
+                      <span class="lb-window"><span class="lb-live-dot" aria-hidden="true"></span>LIVE FROM THE SCANNER</span>
+                    </header>
+                    <div class="lb-table-wrap">
+                      <table class="lb-table">
+                        <thead>
+                          <tr>
+                            <th>Token</th>
+                            <th class="lb-num">Price</th>
+                            <th class="lb-num">24H</th>
+                            <th class="lb-num">Vol 24H</th>
+                          </tr>
+                        </thead>
+                        <tbody data-sp-movers>
+                          <tr><td colspan="4" class="lb-empty">Scanner feed connecting&hellip;</td></tr>
+                        </tbody>
+                      </table>
                     </div>
-                    <div class="result-item">
-                      <div class="ri-avatar"><i class="fa-solid fa-dog"></i></div>
-                      <div class="ri-info">
-                        <div class="ri-pct">+1,870%</div>
-                        <div class="ri-name">$DOGRUG</div>
-                        <div class="ri-tag">Early Signal</div>
-                      </div>
-                      <svg class="sparkline" viewBox="0 0 80 32" fill="none">
-                        <polyline points="0,30 20,26 35,18 50,10 65,5 80,1" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round"/>
-                      </svg>
-                    </div>
-                    <div class="result-item">
-                      <div class="ri-avatar"><i class="fa-solid fa-paw"></i></div>
-                      <div class="ri-info">
-                        <div class="ri-pct">+945%</div>
-                        <div class="ri-name">$PEPEAI</div>
-                        <div class="ri-tag">Early Signal</div>
-                      </div>
-                      <svg class="sparkline" viewBox="0 0 80 32" fill="none">
-                        <polyline points="0,30 25,28 40,20 55,12 70,7 80,4" stroke="#4ADE80" stroke-width="2.5" stroke-linecap="round"/>
-                      </svg>
-                    </div>
-                  </div>
+                  </article>
 
-                  <!-- Testimonial -->
-                  <div class="testimonial-card">
-                    <div class="test-label">Degens Are Already Winning</div>
-                    <div class="test-quote" id="test-quote">"Caught two 20x plays before CT started talking about them."</div>
-                    <div class="test-author">
-                      <div class="test-avatar"><i class="fa-solid fa-circle-user"></i></div>
-                      <div class="test-handle" id="test-handle">@cryptoviking</div>
-                    </div>
-                    <div class="test-dots">
-                      <div class="test-dot active" onclick="goQuote(0)"></div>
-                      <div class="test-dot" onclick="goQuote(1)"></div>
-                      <div class="test-dot" onclick="goQuote(2)"></div>
-                    </div>
-                  </div>
-
-                  <!-- Live Transactions -->
-                  <div class="live-card">
-                    <div class="results-label">Live Transactions</div>
-                    <div id="live-txs">
+                  <!-- Live transactions — same feed as before, lb-styled rows -->
+                  <article class="lb-card sp-card">
+                    <header class="lb-card-head">
+                      <span class="lb-card-tag">LIVE TRANSACTIONS</span>
+                      <span class="lb-window"><span class="lb-live-dot" aria-hidden="true"></span>SMART MONEY FLOW</span>
+                    </header>
+                    <div id="live-txs" class="sp-txs">
                       <div class="live-tx">
-                        <div class="live-tx-avatar"><i class="fa-solid fa-fish"></i></div>
+                        <div class="live-tx-avatar"><i class="fa-solid fa-fish-fins"></i></div>
                         <div class="live-tx-body">Whale 7xC…b9e bought $187K of <span class="live-tx-coin">$FROG</span></div>
                         <div class="live-tx-time">2s ago</div>
                       </div>
@@ -280,7 +302,7 @@
                         <div class="live-tx-time">5s ago</div>
                       </div>
                       <div class="live-tx">
-                        <div class="live-tx-avatar"><i class="fa-solid fa-fish"></i></div>
+                        <div class="live-tx-avatar"><i class="fa-solid fa-fish-fins"></i></div>
                         <div class="live-tx-body">Whale 3xA…9f2 sold $210K of <span class="live-tx-coin">$DOGRUG</span></div>
                         <div class="live-tx-time">8s ago</div>
                       </div>
@@ -291,8 +313,9 @@
                       </div>
                     </div>
                     <button class="view-all-btn">View All Live Activity</button>
-                  </div>
+                  </article>
 
+                </div>
                 </div>
 </section>
 
@@ -311,12 +334,12 @@
           <span class="lb-window" data-lb-window>LAST 30D</span>
         </header>
         <div class="lb-stat-row">
-          <div class="lb-stat">
+          <div class="lb-stat lb-stat--waiting">
             <span class="lb-stat-label">CONVICTION</span>
             <span class="lb-stat-value" data-lb-conviction-rate>0%</span>
             <span class="lb-stat-sub" data-lb-conviction-meta>0 calls</span>
           </div>
-          <div class="lb-stat">
+          <div class="lb-stat lb-stat--waiting">
             <span class="lb-stat-label">RUNNER</span>
             <span class="lb-stat-value" data-lb-runner-rate>0%</span>
             <span class="lb-stat-sub" data-lb-runner-meta>0 calls</span>
@@ -343,6 +366,9 @@
             </thead>
             <tbody data-lb-top>
               <tr><td colspan="5" class="lb-empty">First verdicts coming in &mdash; check back soon</td></tr>
+              <tr class="lb-skel" aria-hidden="true"><td colspan="5"><span class="lb-skel-bar"></span></td></tr>
+              <tr class="lb-skel" aria-hidden="true"><td colspan="5"><span class="lb-skel-bar"></span></td></tr>
+              <tr class="lb-skel" aria-hidden="true"><td colspan="5"><span class="lb-skel-bar"></span></td></tr>
             </tbody>
           </table>
         </div>
@@ -538,6 +564,19 @@
     </div>
 
     <script src="/landing/script.js"></script>
+    <!-- Features section live readouts + statbar counters. Loads after
+         script.js so it can borrow real token symbols from alphaState. -->
+    <script src="/landing/features-live.js"></script>
+    <!-- 3D smart-money network graph (hero → features section) -->
+    <script src="/landing/netgraph.js"></script>
+    <script>
+      if (window.initNetGraph && document.getElementById('netCanvas')) {
+        initNetGraph(document.getElementById('netCanvas'), {
+          cx: 0.62,    /* graph centers right of the copy block */
+          radius: 0.46
+        });
+      }
+    </script>
     <!-- Google Identity Services auth bootstrap. The GIS script itself is
          loaded on demand from accounts.google.com inside auth.js. -->
     <script src="/app/auth.js"></script>

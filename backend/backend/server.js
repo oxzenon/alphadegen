@@ -1940,6 +1940,14 @@ const TG_GMGN_TRENDING_INTERVAL = '1h';        // GMGN rank window: 1m/5m/1h/6h/
 const TG_GMGN_MCAP_FLOOR_USD = 50_000;
 const TG_GMGN_MCAP_CEILING_USD = 30_000_000;
 const TG_GMGN_MAX_RUG_RATIO = 0.6;             // GMGN rug score 0-1; skip only extreme
+// Launch-age gate: only tokens CREATED within the last hour. The 1h rank
+// interval above answers "what had volume in the last hour"; this answers
+// "and is it actually new". Without it, a weeks-old token having a volume
+// spike would hit the public feed, which is meant to surface fresh launches
+// while a 2x is still realistic. Tokens with no creation timestamp are
+// skipped — we can't verify age, so fail closed (same policy as the
+// pre-grad gate on the private track).
+const TG_GMGN_MAX_AGE_MS = 60 * 60 * 1000;     // 0-1h since launch
 async function scanGmgnTrendingAndPost() {
   if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_PUBLIC_CHANNEL_ID) return;
   if (!process.env.GMGN_API_KEY || gmgnBreakerOpen()) return;
@@ -1951,7 +1959,7 @@ async function scanGmgnTrendingAndPost() {
   catch (err) { console.warn('[tg-gmgn] trending fetch failed:', err && err.message); return; }
   if (!Array.isArray(rank) || rank.length === 0) return;
 
-  const skipped = { seen: 0, risk: 0, mcap: 0 };
+  const skipped = { seen: 0, risk: 0, mcap: 0, age: 0 };
   for (const t of rank) {
     const ca = t && t.address;
     if (!ca) continue;
@@ -1959,13 +1967,15 @@ async function scanGmgnTrendingAndPost() {
     if (t.is_wash_trading === true || Number(t.is_honeypot) === 1 || Number(t.rug_ratio) > TG_GMGN_MAX_RUG_RATIO) { skipped.risk++; continue; }
     const mcap = Number(t.market_cap) || 0;
     if (mcap < TG_GMGN_MCAP_FLOOR_USD || mcap > TG_GMGN_MCAP_CEILING_USD) { skipped.mcap++; continue; }
+    const createdSec = Number(t.creation_timestamp || t.open_timestamp) || 0;
+    const ageMs = createdSec > 0 ? Date.now() - createdSec * 1000 : null;
+    if (ageMs == null || ageMs > TG_GMGN_MAX_AGE_MS) { skipped.age++; continue; }
 
     // twitter_username is usually a bare handle, but GMGN sometimes returns a
     // full URL (seen live) — handle both.
     const tw = t.twitter_username
       ? (/^https?:\/\//i.test(t.twitter_username) ? t.twitter_username : `https://x.com/${t.twitter_username}`)
       : null;
-    const createdSec = Number(t.creation_timestamp || t.open_timestamp) || 0;
     const item = {
       baseTokenAddress: ca,
       symbol: t.symbol || '?',

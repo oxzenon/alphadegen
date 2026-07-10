@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Network A — Full-Bleed | AlphaDegen Concepts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg-deep:#04090e; --border:#163040; --ink:#EDF5EF; --dim:#8A99A8;
+    --mute:#5E6B78; --green:#39FF88; --green-soft:#4ADE80; --green-dark:#123D27;
+    --cyan:#00D1FF;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{ background:var(--bg-deep); color:var(--ink); font-family:Arial,Helvetica,sans-serif; }
+
+  .concept-badge{
+    position:fixed; bottom:16px; right:16px; z-index:99;
+    font-family:'JetBrains Mono',monospace; font-size:11px; letter-spacing:.12em;
+    color:var(--mute); background:rgba(7,16,24,.85); border:1px solid var(--border);
+    padding:8px 12px; border-radius:6px; text-decoration:none;
+  }
+  .concept-badge:hover{ color:var(--green); border-color:var(--green-dark); }
+  .ctx-stub{
+    border-bottom:1px solid rgba(22,48,64,.5); background:rgba(4,9,14,.9);
+    padding:24px 32px; text-align:center;
+    font-family:'JetBrains Mono',monospace; font-size:11px; letter-spacing:.18em; color:var(--mute);
+  }
+  .ctx-stub b{ color:var(--dim); font-weight:500; }
+
+  /* ═══ THE SECTION — full-bleed graph, copy overlaid ═══ */
+  .net-section{
+    position:relative;
+    min-height:88vh;
+    overflow:hidden;
+    display:flex; align-items:center;
+    border-bottom:1px solid rgba(22,48,64,.5);
+  }
+  .net-canvas{ position:absolute; inset:0; width:100%; height:100%; display:block; }
+  /* readability scrim — radial hole keeps the graph bright right-of-center */
+  .net-scrim{
+    position:absolute; inset:0; pointer-events:none;
+    background:
+      linear-gradient(90deg, rgba(4,9,14,.92) 0%, rgba(4,9,14,.72) 34%, rgba(4,9,14,.18) 62%, rgba(4,9,14,.42) 100%),
+      linear-gradient(0deg, rgba(4,9,14,.85) 0%, transparent 18%, transparent 84%, rgba(4,9,14,.85) 100%);
+  }
+
+  .net-content{
+    position:relative; z-index:2;
+    max-width:1240px; width:100%;
+    margin:0 auto; padding:90px 32px;
+  }
+  .net-inner{ max-width:520px; }
+  .net-eyebrow{
+    font-family:'JetBrains Mono',monospace;
+    font-size:11px; letter-spacing:.3em; color:var(--green-soft);
+    display:flex; align-items:center; gap:10px; margin-bottom:22px;
+  }
+  .net-eyebrow::before{ content:""; width:28px; height:1px; background:var(--green-dark); }
+  .net-h2{
+    font-family:'Anton',Impact,sans-serif; font-weight:400;
+    font-size:clamp(40px,5.4vw,72px); line-height:.95; letter-spacing:.01em;
+    text-transform:uppercase; color:var(--ink); margin-bottom:22px;
+  }
+  .net-h2 em{ font-style:normal; color:var(--green); text-shadow:0 0 40px rgba(57,255,136,.3); }
+  .net-copy{
+    font-size:14px; line-height:1.8; color:var(--dim);
+    margin-bottom:28px;
+  }
+  .net-copy b{ color:var(--ink); font-weight:500; }
+
+  .net-legend{
+    display:flex; gap:18px; flex-wrap:wrap;
+    font-family:'JetBrains Mono',monospace; font-size:10.5px; letter-spacing:.14em;
+    color:var(--mute);
+  }
+  .net-legend span{ display:inline-flex; align-items:center; gap:7px; }
+  .dot{ width:7px; height:7px; border-radius:50%; }
+  .dot-w{ background:var(--green); box-shadow:0 0 8px rgba(57,255,136,.7); }
+  .dot-t{ background:var(--cyan);  box-shadow:0 0 8px rgba(0,209,255,.6); }
+  .line-f{ width:16px; height:1px; background:rgba(57,255,136,.5); }
+
+  /* live corner readout — ties the viz to the product's numbers */
+  .net-readout{
+    position:absolute; right:32px; bottom:26px; z-index:2;
+    font-family:'JetBrains Mono',monospace; font-size:10.5px; letter-spacing:.12em;
+    color:var(--mute); text-align:right; line-height:2;
+  }
+  .net-readout b{ color:var(--dim); font-weight:500; }
+  .net-readout .live{ color:var(--green); }
+  .live-dot{
+    display:inline-block; width:6px; height:6px; border-radius:50%;
+    background:var(--green); margin-right:6px; vertical-align:1px;
+    animation:pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse{ 0%,100%{opacity:1} 50%{opacity:.4} }
+
+  @media (max-width:768px){
+    .net-section{ min-height:72vh; }
+    .net-content{ padding:64px 18px; }
+    .net-readout{ display:none; }
+    .net-scrim{
+      background:
+        linear-gradient(0deg, rgba(4,9,14,.9) 0%, rgba(4,9,14,.55) 40%, rgba(4,9,14,.35) 100%);
+    }
+  }
+  @media (prefers-reduced-motion:reduce){ *{ animation:none !important; } }
+</style>
+</head>
+<body>
+
+<a class="concept-badge" href="index.html">← NETWORK A / FULL-BLEED</a>
+
+<div class="ctx-stub">▲ HERO — <b>FIND MEMECOIN ALPHA BEFORE EVERYONE ELSE</b> ▲</div>
+
+<section class="net-section">
+  <canvas class="net-canvas" id="netCanvas"></canvas>
+  <div class="net-scrim"></div>
+
+  <div class="net-content">
+    <div class="net-inner">
+      <div class="net-eyebrow">LIVE NETWORK — SOLANA MAINNET</div>
+      <h2 class="net-h2">We watch the <em>money move.</em></h2>
+      <p class="net-copy">This is a live map of the <b>smart-money wallets</b> we track and the tokens they're rotating into across Solana. Every line is fund flow, every pulse a transaction — <b>the raw signal</b> behind every conviction call and graded verdict on this page.</p>
+      <div class="net-legend">
+        <span><i class="dot dot-w"></i>WALLETS</span>
+        <span><i class="dot dot-t"></i>TOKENS</span>
+        <span><i class="line-f"></i>FUND FLOW</span>
+        <span>PULSE = TRANSACTION</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="net-readout">
+    <div><span class="live"><span class="live-dot"></span>LIVE</span></div>
+    <div>WALLETS TRACKED <b>5,721</b></div>
+    <div>EDGES WATCHED <b>24/7</b></div>
+  </div>
+</section>
+
+<div class="ctx-stub">▼ FEATURES — <b>EVERYTHING A DEGEN NEEDS · 8 MODULES</b> ▼</div>
+
+<script src="netgraph.js"></script>
+<script>
+  initNetGraph(document.getElementById('netCanvas'), {
+    cx: 0.62,      /* graph center sits right of the copy block */
+    radius: 0.46,
+  });
+</script>
+</body>
+</html>

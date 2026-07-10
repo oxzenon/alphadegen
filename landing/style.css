@@ -3380,3 +3380,611 @@ footer {
   .hw-track { animation: none !important; }
   .hw-live-dot { animation: none !important; }
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+   STATS BAR + FEATURES — "TERMINAL MODULE GRID" (Features A)
+   Continues the wall hero's language below the fold: sharp corners,
+   hairline borders, mono labels/values, green reserved for emphasis and
+   live signals. Replaces the old .scan strip and .features-grid cards
+   (those rules are now unused). Live readouts: landing/features-live.js.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── stats bar ── */
+.statbar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  border: 1px solid var(--border-color);
+  border-left: none;
+  border-right: none;
+  margin-top: 3em;
+  background: rgba(11, 22, 34, 0.3);
+}
+.statbar .stat {
+  padding: 22px 26px;
+  border-right: 1px solid var(--border-color);
+  position: relative;
+}
+.statbar .stat:last-child { border-right: none; }
+.statbar .v {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--text-main);
+  letter-spacing: -0.02em;
+  margin-bottom: 6px;
+}
+.statbar .v .u { color: var(--green-primary); }
+.statbar .l {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  letter-spacing: 0.18em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+.stat-live-dot {
+  position: absolute;
+  top: 24px;
+  right: 22px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green-primary);
+  animation: hwPulse 1.6s ease-in-out infinite;
+}
+
+/* ── features section header ── */
+.sec-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 34px;
+  flex-wrap: wrap;
+}
+.sec-eyebrow {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.3em;
+  color: var(--green-light);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.sec-eyebrow::before {
+  content: "";
+  width: 28px;
+  height: 1px;
+  background: var(--green-dark);
+}
+.sec-title {
+  font-family: 'Anton', Impact, 'Franklin Gothic Medium', sans-serif;
+  font-weight: 400;
+  font-size: clamp(34px, 4.6vw, 56px);
+  line-height: 0.95;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  color: var(--text-main);
+}
+.sec-note {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  color: var(--text-muted);
+  padding-bottom: 6px;
+  white-space: nowrap;
+}
+.sec-note b { color: var(--green-light); font-weight: 500; }
+
+/* ── feature module cards ── */
+.fgrid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 14px;
+}
+.fcard {
+  background: rgba(11, 22, 34, 0.4);
+  border: 1px solid var(--border-color);
+  border-radius: 0; /* sharp — no template softness */
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 190px;
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+}
+.fcard:hover {
+  border-color: var(--green-dark);
+  background: rgba(57, 255, 136, 0.03);
+  transform: translateY(-2px);
+}
+.fhead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: var(--text-muted);
+}
+.fhead i { color: var(--green-light); font-size: 12px; }
+.fhead .fdot {
+  margin-left: auto;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--green-primary);
+  opacity: 0.8;
+  animation: hwPulse 1.6s ease-in-out infinite;
+}
+.fcard h4 {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-main);
+}
+.fcard > p {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-muted);
+  flex: 1;
+}
+/* live readout footer — each card ends in output, not decoration */
+.flive {
+  border-top: 1px solid rgba(22, 48, 64, 0.6);
+  padding-top: 10px;
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity 0.3s ease;
+  min-height: 27px;
+}
+.flive.swap { opacity: 0; }
+.flive .g { color: var(--green-primary); }
+.flive .gs { color: var(--green-light); }
+.flive .r { color: #FF5C5C; }
+.flive .a { color: #FFC24B; }
+.flive .w { color: var(--text-main); }
+.flive .bars { letter-spacing: 1px; color: var(--green-light); }
+.fcursor {
+  display: inline-block;
+  width: 0.55em;
+  height: 1em;
+  background: var(--green-primary);
+  vertical-align: -0.15em;
+  animation: fcursorBlink 1.05s steps(1) infinite;
+}
+@keyframes fcursorBlink { 50% { opacity: 0; } }
+
+/* ── responsive ── */
+@media (max-width: 900px) {
+  .fgrid { grid-template-columns: repeat(2, 1fr); }
+  .statbar { grid-template-columns: repeat(2, 1fr); }
+  .statbar .stat:nth-child(2) { border-right: none; }
+  .statbar .stat:nth-child(-n+2) { border-bottom: 1px solid var(--border-color); }
+}
+@media (max-width: 520px) {
+  .fgrid { grid-template-columns: 1fr; }
+  .sec-note { display: none; }
+  .statbar .stat { padding: 16px 18px; }
+  .statbar .v { font-size: 20px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stat-live-dot, .fhead .fdot, .fcursor { animation: none !important; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   MARKET PULSE (ex social-proof) — aligned to the Track Record's lb-card
+   language. The fabricated results card and testimonial carousel were
+   removed; these rules restyle what remains (top movers table + live tx
+   log) and override the legacy .live-tx / .view-all-btn card styles.
+   Appended last so same-specificity overrides win by order.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+.social-proof {
+  padding: 32px 24px 0;
+  background: var(--bg-main);
+}
+.sp-inner {
+  max-width: 1180px;      /* line up with .leaderboard-inner below */
+  margin: 0 auto;
+}
+.sp-grid {
+  display: grid;
+  grid-template-columns: 1.3fr 1fr;
+  gap: 20px;
+  align-items: stretch;
+}
+.lb-card.sp-card {
+  min-height: 300px;      /* shorter than the 360px leaderboard cards */
+}
+
+/* live-tx rows — restyled from icon-circle cards to lb-feed-style rows */
+.sp-txs {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+}
+.sp-txs .live-tx {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  background: rgba(11, 22, 34, 0.5);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  margin: 0;
+}
+.sp-txs .live-tx-avatar {
+  width: auto;
+  height: auto;
+  border-radius: 0;
+  background: none;
+  border: none;
+  display: inline-flex;
+  color: var(--green-light);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.sp-txs .live-tx-body {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sp-txs .live-tx-coin {
+  color: var(--text-main);
+  font-weight: 700;
+}
+.sp-txs .live-tx-time {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+.sp-card .view-all-btn {
+  margin-top: 14px;
+  width: 100%;
+  padding: 10px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--green-light);
+  background: none;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 0.18s ease, color 0.18s ease, background 0.18s ease;
+}
+.sp-card .view-all-btn:hover {
+  border-color: var(--green-dark);
+  color: var(--green-primary);
+  background: rgba(57, 255, 136, 0.05);
+}
+
+/* movers table extras (base styles come from .lb-table) */
+.sp-mover-row { cursor: pointer; transition: background 0.15s ease; }
+.sp-mover-row:hover { background: rgba(57, 255, 136, 0.04); }
+.sp-up { color: var(--green-primary); font-weight: 700; }
+.sp-dn { color: #f87171; font-weight: 700; }
+.sp-vol { color: var(--text-secondary); }
+
+@media (max-width: 900px) {
+  .sp-grid { grid-template-columns: 1fr; }
+  .lb-card.sp-card { min-height: 0; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   TRACK RECORD — POLISH PASS (refinement only, no redesign)
+   1. Empty states read as "actively watching" not "broken": blinking
+      cursor after empty copy, skeleton shimmer in BEST CALLS, soft
+      breathe on the dashed empty boxes, scan sweep on 0-call stat tiles.
+   2. Tablet: BEST CALLS spans full width, HIT RATE + RECENT VERDICTS pair
+      below it. Mobile: single column; the Entry→Peak column drops ≤560px
+      (the multiple carries the story) so the table never side-scrolls.
+   3. Micro-interactions: row hover on BEST CALLS, slide-in on genuinely
+      NEW feed rows only (script.js tags .lb-new by diffing row keys, so
+      the 60s wholesale re-render doesn't replay animations).
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── empty states ── */
+@keyframes lbCursorBlink { 50% { opacity: 0; } }
+.lb-empty::after,
+.lb-feed-empty::after,
+.lb-whales-empty::after {
+  content: "▌";
+  display: inline-block;
+  margin-left: 6px;
+  color: var(--green-primary);
+  font-family: 'JetBrains Mono', monospace;
+  animation: lbCursorBlink 1.1s steps(1) infinite;
+}
+@keyframes lbBreathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.72; } }
+.lb-feed-empty,
+.lb-whales-empty {
+  animation: lbBreathe 3.2s ease-in-out infinite;
+}
+
+/* skeleton rows under the BEST CALLS empty message — same markup emitted
+   by script.js's empty branch so the state survives the 60s re-render */
+.lb-skel td {
+  padding: 12px 8px;
+  border-bottom: 1px solid rgba(22, 48, 64, 0.35) !important;
+}
+.lb-skel:last-child td { border-bottom: none !important; }
+.lb-skel-bar {
+  display: block;
+  height: 10px;
+  border-radius: 4px;
+  background: linear-gradient(90deg,
+    rgba(22, 48, 64, 0.45) 25%,
+    rgba(57, 255, 136, 0.10) 50%,
+    rgba(22, 48, 64, 0.45) 75%);
+  background-size: 200% 100%;
+  animation: lbShimmer 2.2s ease-in-out infinite;
+}
+.lb-skel:nth-child(2) .lb-skel-bar { width: 92%; }
+.lb-skel:nth-child(3) .lb-skel-bar { width: 78%; animation-delay: 0.25s; }
+.lb-skel:nth-child(4) .lb-skel-bar { width: 85%; animation-delay: 0.5s; }
+@keyframes lbShimmer {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* 0-call stat tiles: a slow scan line sweeps the tile — watching, not dead */
+.lb-stat { position: relative; overflow: hidden; }
+.lb-stat--waiting::after {
+  content: "";
+  position: absolute;
+  top: 0; bottom: 0;
+  width: 40%;
+  left: -45%;
+  background: linear-gradient(90deg, transparent, rgba(57, 255, 136, 0.05), transparent);
+  animation: lbScan 3.6s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes lbScan { to { left: 105%; } }
+
+/* ── micro-interactions ── */
+.lb-table tbody tr { transition: background 0.15s ease; }
+.lb-table tbody tr:hover td { background: rgba(57, 255, 136, 0.035); }
+.lb-table tbody tr:hover .lb-ticker { color: var(--green-primary); }
+.lb-table tbody tr:hover td.lb-empty,
+.lb-skel:hover td { background: none; }
+
+/* new feed rows (tagged .lb-new by script.js only when the key is new) */
+@keyframes lbRowIn {
+  from { opacity: 0; transform: translateY(-6px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes lbRowFlash {
+  from { border-color: rgba(57, 255, 136, 0.55); box-shadow: inset 2px 0 0 var(--green-primary); }
+  to   { border-color: var(--border-light); box-shadow: inset 0 0 0 transparent; }
+}
+.lb-feed-row.lb-new,
+.lb-whales-row.lb-new {
+  animation: lbRowIn 0.35s ease, lbRowFlash 1.8s ease 0.1s;
+}
+
+/* trend indicator on the hit-rate tiles (rendered once real data exists) */
+.lb-trend {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.lb-trend-up   { color: var(--green-light); }
+.lb-trend-down { color: #f87171; }
+.lb-trend-flat { color: var(--text-muted); }
+
+/* ── responsive ──
+   Tablet (721–1020px): BEST CALLS full-width on top, HIT RATE + RECENT
+   VERDICTS pair beneath. Appended after the old 980px single-column rule,
+   so this wins for the overlap and ≤720px re-stacks below. */
+@media (max-width: 1020px) {
+  .leaderboard-grid {
+    grid-template-columns: 1fr 1fr;
+    grid-template-areas:
+      "table table"
+      "stats feed";
+  }
+  .lb-card-stats { grid-area: stats; }
+  .lb-card-table { grid-area: table; }
+  .lb-card-feed  { grid-area: feed; }
+  .lb-card { min-height: 0; }
+}
+@media (max-width: 720px) {
+  .leaderboard-grid {
+    grid-template-columns: 1fr;
+    grid-template-areas: "table" "stats" "feed";
+  }
+}
+/* condensed table ≤560px: drop Entry→Peak (the multiple tells the story) */
+@media (max-width: 560px) {
+  .lb-table thead th:nth-child(3),
+  .lb-table td.lb-mc-range { display: none; }
+  .lb-table { font-size: 12px; }
+  .lb-table tbody td { padding: 10px 6px; }
+  .lb-verdict-badge { letter-spacing: 0.03em; padding: 3px 6px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lb-empty::after,
+  .lb-feed-empty::after,
+  .lb-whales-empty::after { animation: none; }
+  .lb-feed-empty, .lb-whales-empty { animation: none; }
+  .lb-skel-bar { animation: none; }
+  .lb-stat--waiting::after { display: none; }
+  .lb-feed-row.lb-new, .lb-whales-row.lb-new { animation: none; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   3D DEPTH PASS — feature cards only.
+   (A hero-wall perspective tilt lived here briefly; removed at the
+   founder's request — the hero wall stays flat.)
+   Feature cards get pointer-following 3D tilt + a green glow that tracks
+   the cursor (fine-pointer devices only).
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/* ── feature card tilt + cursor glow ── */
+@media (hover: hover) and (pointer: fine) {
+  .fgrid { perspective: 1400px; }
+  .fcard {
+    position: relative;
+    transform-style: preserve-3d;
+  }
+  .fcard::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(220px circle at var(--mx, 50%) var(--my, 50%),
+      rgba(57, 255, 136, 0.09), transparent 65%);
+    opacity: 0;
+    transition: opacity 0.25s ease;
+  }
+  .fcard:hover::after { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fcard::after { display: none; }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   NETWORK SECTION — full-bleed 3D smart-money node graph (Network A)
+   Sits between the hero and the stats bar. Canvas rendered by
+   /landing/netgraph.js; these rules only handle layout, scrim, copy,
+   legend, and the corner readout.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+.net-section {
+  position: relative;
+  min-height: 88vh;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  background: #04090e;
+  border-bottom: 1px solid rgba(22, 48, 64, 0.5);
+}
+.net-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+/* readability scrim — keeps the graph bright right-of-center */
+.net-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    linear-gradient(90deg, rgba(4,9,14,.92) 0%, rgba(4,9,14,.72) 34%, rgba(4,9,14,.18) 62%, rgba(4,9,14,.42) 100%),
+    linear-gradient(0deg, rgba(4,9,14,.85) 0%, transparent 18%, transparent 84%, rgba(4,9,14,.85) 100%);
+}
+
+.net-content {
+  position: relative;
+  z-index: 2;
+  max-width: 1240px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 90px 32px;
+}
+.net-inner { max-width: 520px; }
+.net-eyebrow {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  letter-spacing: 0.3em;
+  color: var(--green-light);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 22px;
+}
+.net-eyebrow::before { content: ""; width: 28px; height: 1px; background: var(--green-dark); }
+.net-h2 {
+  font-family: 'Anton', Impact, 'Franklin Gothic Medium', sans-serif;
+  font-weight: 400;
+  font-size: clamp(40px, 5.4vw, 72px);
+  line-height: 0.95;
+  letter-spacing: 0.01em;
+  text-transform: uppercase;
+  color: var(--text-main);
+  margin-bottom: 22px;
+}
+.net-h2 em {
+  font-style: normal;
+  color: var(--green-primary);
+  text-shadow: 0 0 40px rgba(57, 255, 136, 0.3);
+}
+.net-copy {
+  font-size: 14px;
+  line-height: 1.8;
+  color: var(--text-secondary);
+  margin-bottom: 28px;
+}
+.net-copy b { color: var(--text-main); font-weight: 500; }
+
+.net-legend {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  color: var(--text-muted);
+}
+.net-legend span { display: inline-flex; align-items: center; gap: 7px; }
+.net-dot { width: 7px; height: 7px; border-radius: 50%; }
+.net-dot-w { background: var(--green-primary); box-shadow: 0 0 8px rgba(57, 255, 136, 0.7); }
+.net-dot-t { background: var(--cyan); box-shadow: 0 0 8px rgba(0, 209, 255, 0.6); }
+.net-line-f { width: 16px; height: 1px; background: rgba(57, 255, 136, 0.5); }
+
+.net-readout {
+  position: absolute;
+  right: 32px;
+  bottom: 26px;
+  z-index: 2;
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+  text-align: right;
+  line-height: 2;
+}
+.net-readout b { color: var(--text-secondary); font-weight: 500; }
+.net-live { color: var(--green-primary); }
+.net-live-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--green-primary);
+  margin-right: 6px;
+  vertical-align: 1px;
+  animation: hwPulse 1.6s ease-in-out infinite;
+}
+
+@media (max-width: 768px) {
+  .net-section { min-height: 72vh; }
+  .net-content { padding: 64px 18px; }
+  .net-readout { display: none; }
+  .net-scrim {
+    background:
+      linear-gradient(0deg, rgba(4,9,14,.9) 0%, rgba(4,9,14,.55) 40%, rgba(4,9,14,.35) 100%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .net-live-dot { animation: none; }
+}

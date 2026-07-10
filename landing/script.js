@@ -701,19 +701,9 @@ setInterval(loadAlphaFeed, ALPHA_FEED_REFRESH_MS);
 })();
 
 
-const quotes = [
-  { q: '"Caught two 20x plays before CT started talking about them."', h: '@cryptoviking' },
-  { q: '"Alpha Degen spotted $FROG 12 minutes before it 30x\'d. Insane."', h: '@moonbagger99' },
-  { q: '"Best smart money tracker I\'ve ever used. Changed my trading."', h: '@degengod' },
-];
-let qIdx = 0;
-function goQuote(i) {
-  qIdx = i;
-  document.getElementById('test-quote').textContent = quotes[i].q;
-  document.getElementById('test-handle').textContent = quotes[i].h;
-  document.querySelectorAll('.test-dot').forEach((d, idx) => d.classList.toggle('active', idx === i));
-}
-setInterval(() => goQuote((qIdx + 1) % quotes.length), 4500);
+// Testimonial carousel removed with the fabricated social-proof content —
+// its markup is gone from index.html, and real receipts live in the
+// auto-graded Track Record section instead.
 
 // Live TX feed
 const txPool = [
@@ -825,8 +815,21 @@ setInterval(() => {
     }, 160);
   }
 
+  // Rows carry a data-key so we can diff renders: the 60s poll wholesale
+  // re-renders each list, and without the diff every row would replay its
+  // .lb-new entry animation on every refresh.
+  function keysIn(container) {
+    return new Set(Array.from(container.querySelectorAll('[data-key]')).map(el => el.dataset.key));
+  }
+  function markNew(container, prevKeys) {
+    container.querySelectorAll('[data-key]').forEach(el => {
+      if (!prevKeys.has(el.dataset.key)) el.classList.add('lb-new');
+    });
+  }
+
   function render(data) {
     if (!data || !data.ok) return;
+    const isFirst = firstRender; // still true during the initial paint
     const t = data.totals || {};
     const conv = t.conviction || { calls: 0, wins: 0, losses: 0, winRate: 0 };
     const run  = t.runner     || { calls: 0, wins: 0, losses: 0, winRate: 0 };
@@ -837,10 +840,25 @@ setInterval(() => {
     if (elRunnerMeta)     elRunnerMeta.textContent     = run.calls + ' calls · ' + run.wins + 'W / ' + run.losses + 'L';
     if (elWindow)         elWindow.textContent = 'LAST ' + (data.windowDays || 30) + 'D';
 
+    // scan-sweep on the stat tiles only while they have nothing to report
+    if (elConvictionRate) {
+      const tile = elConvictionRate.closest('.lb-stat');
+      if (tile) tile.classList.toggle('lb-stat--waiting', !(conv.calls > 0));
+    }
+    if (elRunnerRate) {
+      const tile = elRunnerRate.closest('.lb-stat');
+      if (tile) tile.classList.toggle('lb-stat--waiting', !(run.calls > 0));
+    }
+
     const top = Array.isArray(data.topPicks) ? data.topPicks : [];
     if (tbodyTop) {
       if (top.length === 0) {
-        tbodyTop.innerHTML = '<tr><td colspan="5" class="lb-empty">First verdicts coming in — check back soon</td></tr>';
+        // keep the shimmer skeleton alive across re-renders (matches the
+        // initial markup in index.html — "watching", not "broken")
+        tbodyTop.innerHTML = '<tr><td colspan="5" class="lb-empty">First verdicts coming in — check back soon</td></tr>'
+          + '<tr class="lb-skel" aria-hidden="true"><td colspan="5"><span class="lb-skel-bar"></span></td></tr>'
+          + '<tr class="lb-skel" aria-hidden="true"><td colspan="5"><span class="lb-skel-bar"></span></td></tr>'
+          + '<tr class="lb-skel" aria-hidden="true"><td colspan="5"><span class="lb-skel-bar"></span></td></tr>';
       } else {
         tbodyTop.innerHTML = top.map(p => {
           const mult = p.multiple ? p.multiple.toFixed(1) + 'x' : '—';
@@ -864,6 +882,7 @@ setInterval(() => {
 
     const whales = Array.isArray(data.whaleMatches) ? data.whaleMatches : [];
     if (ulWhales) {
+      const prevWhaleKeys = keysIn(ulWhales);
       if (whales.length === 0) {
         ulWhales.innerHTML = '<li class="lb-whales-empty">Waiting for the next whale to confirm a call…</li>';
       } else {
@@ -878,7 +897,10 @@ setInterval(() => {
           const ago = minutes != null
             ? (minutes < 60 ? minutes + 'm' : Math.floor(minutes / 60) + 'h ' + (minutes % 60) + 'm') + ' after call'
             : '';
-          return '<li class="lb-whales-row">'
+          // key from stable fields only — minutesSinceCall ticks up every
+          // poll and would make old rows look "new" on each refresh
+          const key = escHtml((w.symbol || '') + '|' + (w.amountUsd || '') + '|' + (w.verdict || ''));
+          return '<li class="lb-whales-row" data-key="' + key + '">'
             + '<span class="lb-whale-tags">' + (tags || '<span class="lb-whale-tag lb-whale-tag-smart">SMART MONEY</span>') + '</span>'
             + '<span class="lb-whale-ticker">' + ticker + '</span>'
             + verdictBadge(w.verdict)
@@ -886,11 +908,13 @@ setInterval(() => {
             + '<span class="lb-whale-ago">' + escHtml(ago) + '</span>'
             + '</li>';
         }).join('');
+        if (!isFirst) markNew(ulWhales, prevWhaleKeys);
       }
     }
 
     const recent = Array.isArray(data.recent) ? data.recent : [];
     if (ulRecent) {
+      const prevRecentKeys = keysIn(ulRecent);
       if (recent.length === 0) {
         ulRecent.innerHTML = '<li class="lb-feed-empty">No graded calls yet</li>';
       } else {
@@ -904,7 +928,8 @@ setInterval(() => {
           const tgLink = r.tgMessageUrl
             ? '<a class="lb-feed-tg" href="' + escHtml(r.tgMessageUrl) + '" target="_blank" rel="noopener noreferrer" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a>'
             : '';
-          return '<li class="lb-feed-row">'
+          const key = escHtml((r.symbol || '') + '|' + (r.ts || '') + '|' + (r.outcome || ''));
+          return '<li class="lb-feed-row" data-key="' + key + '">'
             + '<div class="lb-feed-main">'
             +   '<span class="lb-feed-ticker">$' + (r.symbol || '???').toUpperCase() + '</span>'
             +   '<span class="lb-feed-meta">' + (r.verdict || '') + (mult ? ' · ' + mult : '') + '</span>'
@@ -916,6 +941,7 @@ setInterval(() => {
             + '</div>'
             + '</li>';
         }).join('');
+        if (!isFirst) markNew(ulRecent, prevRecentKeys);
       }
     }
   }

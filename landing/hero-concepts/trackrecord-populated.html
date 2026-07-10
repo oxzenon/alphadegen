@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Track Record — Populated-State Mock | AlphaDegen Concepts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anton&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
+<!-- Uses the PRODUCTION stylesheet directly — this mock renders with the
+     exact same rules the live section uses, so layout verification here
+     transfers 1:1. Only the data is sample. -->
+<link rel="stylesheet" href="../style.css">
+<style>
+  /* mock-only chrome */
+  .mock-banner{
+    position: sticky; top: 0; z-index: 50;
+    text-align: center;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px; letter-spacing: .18em;
+    color: #FFC24B;
+    background: rgba(255,194,75,.07);
+    border-bottom: 1px solid rgba(255,194,75,.25);
+    padding: 10px 16px;
+  }
+  .concept-badge{
+    position: fixed; bottom: 16px; right: 16px; z-index: 99;
+    font-family:'JetBrains Mono',monospace;
+    font-size: 11px; letter-spacing: .12em; color: #5E6B78;
+    background: rgba(7,16,24,.85); border: 1px solid #163040;
+    padding: 8px 12px; border-radius: 6px; text-decoration: none;
+  }
+  .concept-badge:hover{ color: #39FF88; border-color: #123D27; }
+  .mock-hint{
+    max-width: 1180px; margin: 0 auto; padding: 18px 24px 0;
+    font-family:'JetBrains Mono',monospace;
+    font-size: 11px; letter-spacing: .1em; color: #5E6B78; line-height: 1.8;
+  }
+  .mock-hint b{ color: #8A99A8; font-weight: 500; }
+</style>
+</head>
+<body>
+
+<div class="mock-banner">POPULATED-STATE MOCK — SAMPLE DATA ONLY, NOT LIVE RESULTS. LAYOUT USES THE PRODUCTION STYLESHEET.</div>
+<a class="concept-badge" href="index.html">← TRACK RECORD / POPULATED MOCK</a>
+
+<div class="mock-hint">
+  RESIZE TO TEST: <b>&gt;1020px</b> three panels side-by-side · <b>721–1020px</b> BEST CALLS full-width, HIT RATE + RECENT VERDICTS pair below · <b>≤720px</b> single column · <b>≤560px</b> Entry→Peak column drops.
+  A NEW VERDICT ARRIVES EVERY ~9s to demo the live entry animation.
+</div>
+
+<section id="Leader-board" class="leaderboard-section">
+  <div class="leaderboard-inner">
+    <div class="leaderboard-head">
+      <span class="leaderboard-eyebrow">PROOF LAYER</span>
+      <h2>The <span class="leaderboard-accent">Track Record</span>.</h2>
+      <p class="leaderboard-sub">Every Alpha AI verdict is logged and auto-graded against on-chain market cap. No edits, no cherry-picks — just receipts.</p>
+    </div>
+
+    <div class="leaderboard-grid">
+      <article class="lb-card lb-card-stats">
+        <header class="lb-card-head">
+          <span class="lb-card-tag">HIT RATE</span>
+          <span class="lb-window">LAST 30D</span>
+        </header>
+        <div class="lb-stat-row">
+          <div class="lb-stat">
+            <span class="lb-stat-label">CONVICTION</span>
+            <span class="lb-stat-value">62%</span>
+            <span class="lb-stat-sub">13 calls · 8W / 5L</span>
+            <span class="lb-trend lb-trend-up">▲ +6% vs prior 30d</span>
+          </div>
+          <div class="lb-stat">
+            <span class="lb-stat-label">RUNNER</span>
+            <span class="lb-stat-value">43%</span>
+            <span class="lb-stat-sub">7 calls · 3W / 4L</span>
+            <span class="lb-trend lb-trend-flat">— flat vs prior 30d</span>
+          </div>
+        </div>
+        <p class="lb-stat-foot">Conviction grades at 2&times; entry MC. Runner candidates grade at 3&times; entry MC.</p>
+      </article>
+
+      <article class="lb-card lb-card-table">
+        <header class="lb-card-head">
+          <span class="lb-card-tag">BEST CALLS</span>
+          <span class="lb-window">TOP 10 BY MULTIPLE</span>
+        </header>
+        <div class="lb-table-wrap">
+          <table class="lb-table">
+            <thead>
+              <tr>
+                <th>Ticker</th>
+                <th>Verdict</th>
+                <th class="lb-num">Entry &rarr; Peak</th>
+                <th class="lb-num">x</th>
+                <th class="lb-num"></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="lb-ticker">$MOODENG</td>
+                <td><span class="lb-verdict-badge lb-verdict-very">V. BULL</span></td>
+                <td class="lb-mc-range">$412.0k → $8.10M</td>
+                <td class="lb-multiple">19.6x</td>
+                <td class="lb-num lb-link-cell"><a class="lb-tg-link" href="#" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a><a class="lb-dex-link" href="#" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a></td>
+              </tr>
+              <tr>
+                <td class="lb-ticker">$FWOG</td>
+                <td><span class="lb-verdict-badge lb-verdict-runner">RUNNER</span></td>
+                <td class="lb-mc-range">$268.0k → $3.27M</td>
+                <td class="lb-multiple">12.2x</td>
+                <td class="lb-num lb-link-cell"><a class="lb-tg-link" href="#" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a><a class="lb-dex-link" href="#" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a></td>
+              </tr>
+              <tr>
+                <td class="lb-ticker">$GIGA</td>
+                <td><span class="lb-verdict-badge lb-verdict-very">V. BULL</span></td>
+                <td class="lb-mc-range">$350.0k → $2.94M</td>
+                <td class="lb-multiple">8.4x</td>
+                <td class="lb-num lb-link-cell"><a class="lb-dex-link" href="#" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a></td>
+              </tr>
+              <tr>
+                <td class="lb-ticker">$PONKE</td>
+                <td><span class="lb-verdict-badge lb-verdict-bullish">BULLISH</span></td>
+                <td class="lb-mc-range">$590.0k → $2.42M</td>
+                <td class="lb-multiple">4.1x</td>
+                <td class="lb-num lb-link-cell"><a class="lb-tg-link" href="#" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a><a class="lb-dex-link" href="#" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a></td>
+              </tr>
+              <tr>
+                <td class="lb-ticker">$SNEK</td>
+                <td><span class="lb-verdict-badge lb-verdict-moderately">MOD BULL</span></td>
+                <td class="lb-mc-range">$180.0k → $540.0k</td>
+                <td class="lb-multiple">3.0x</td>
+                <td class="lb-num lb-link-cell"><a class="lb-dex-link" href="#" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a></td>
+              </tr>
+              <tr>
+                <td class="lb-ticker">$CHONK</td>
+                <td><span class="lb-verdict-badge lb-verdict-bullish">BULLISH</span></td>
+                <td class="lb-mc-range">$220.0k → $462.0k</td>
+                <td class="lb-multiple">2.1x</td>
+                <td class="lb-num lb-link-cell"><a class="lb-tg-link" href="#" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a><a class="lb-dex-link" href="#" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+
+      <article class="lb-card lb-card-feed">
+        <header class="lb-card-head">
+          <span class="lb-card-tag">RECENT VERDICTS</span>
+          <span class="lb-window"><span class="lb-live-dot" aria-hidden="true"></span>LIVE</span>
+        </header>
+        <ul class="lb-feed" data-lb-recent>
+          <li class="lb-feed-row">
+            <div class="lb-feed-main">
+              <span class="lb-feed-ticker">$CHONK</span>
+              <span class="lb-feed-meta">BULLISH · 2.1x</span>
+            </div>
+            <div class="lb-feed-side">
+              <span class="lb-outcome lb-outcome-win"><i class="fa-solid fa-check" aria-hidden="true"></i> WIN</span>
+              <span class="lb-feed-ago">14m ago</span>
+            </div>
+          </li>
+          <li class="lb-feed-row">
+            <div class="lb-feed-main">
+              <span class="lb-feed-ticker">$ZAZA</span>
+              <span class="lb-feed-meta">MODERATELY BULLISH</span>
+            </div>
+            <div class="lb-feed-side">
+              <span class="lb-outcome lb-outcome-loss"><i class="fa-solid fa-xmark" aria-hidden="true"></i> LOSS</span>
+              <span class="lb-feed-ago">1h ago</span>
+            </div>
+          </li>
+          <li class="lb-feed-row">
+            <div class="lb-feed-main">
+              <span class="lb-feed-ticker">$BAGZ</span>
+              <span class="lb-feed-meta">VERY BULLISH · 2.6x</span>
+            </div>
+            <div class="lb-feed-side">
+              <span class="lb-outcome lb-outcome-win"><i class="fa-solid fa-check" aria-hidden="true"></i> WIN</span>
+              <span class="lb-feed-ago">3h ago</span>
+            </div>
+          </li>
+        </ul>
+      </article>
+    </div>
+
+    <article class="lb-card lb-card-whales">
+      <header class="lb-card-head">
+        <span class="lb-card-tag"><i class="fa-solid fa-fish-fins" aria-hidden="true"></i> WHALE CONFIRMATIONS</span>
+        <span class="lb-window"><span class="lb-live-dot" aria-hidden="true"></span>SMART MONEY BOUGHT OUR CALLS</span>
+      </header>
+      <ul class="lb-whales">
+        <li class="lb-whales-row">
+          <span class="lb-whale-tags"><span class="lb-whale-tag lb-whale-tag-elite">AXIOM</span><span class="lb-whale-tag lb-whale-tag-smart">SMART MONEY</span></span>
+          <span class="lb-whale-ticker">$MOODENG</span>
+          <span class="lb-verdict-badge lb-verdict-very">V. BULL</span>
+          <span class="lb-whale-amount">bought $18.4k</span>
+          <span class="lb-whale-ago">12m after call</span>
+        </li>
+        <li class="lb-whales-row">
+          <span class="lb-whale-tags"><span class="lb-whale-tag lb-whale-tag-followed">TOP_FOLLOWED</span></span>
+          <span class="lb-whale-ticker">$FWOG</span>
+          <span class="lb-verdict-badge lb-verdict-runner">RUNNER</span>
+          <span class="lb-whale-amount">bought $7.2k</span>
+          <span class="lb-whale-ago">4m after call</span>
+        </li>
+      </ul>
+    </article>
+
+    <p class="lb-disclaimer">
+      <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+      <span class="lb-disclaimer-text">Calls posted live to our public Telegram &mdash; <a class="lb-tg-cta" href="#"><i class="fa-brands fa-telegram"></i> join the channel</a>. Auto-graded against on-chain market cap from DexScreener. Whale confirmations sourced from GMGN smart-money classification. Informational &mdash; past performance is not financial advice.</span>
+    </p>
+  </div>
+</section>
+
+<script>
+// Simulate a new verdict arriving every ~9s so the .lb-new entry animation
+// (slide-in + green border flash) can be judged — the same class script.js
+// applies to genuinely new rows on the live page.
+(function () {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const feed = document.querySelector('[data-lb-recent]');
+  if (!feed) return;
+  const SAMPLES = [
+    { t: '$GRIND', m: 'BULLISH · 2.3x', win: true,  ago: 'just now' },
+    { t: '$HAMMY', m: 'MODERATELY BULLISH', win: false, ago: 'just now' },
+    { t: '$SIGMA', m: 'VERY BULLISH · 3.1x', win: true, ago: 'just now' },
+    { t: '$TOAD',  m: 'RUNNER CANDIDATE · 3.4x', win: true, ago: 'just now' },
+  ];
+  let i = 0;
+  setInterval(() => {
+    const s = SAMPLES[i++ % SAMPLES.length];
+    const li = document.createElement('li');
+    li.className = 'lb-feed-row lb-new';
+    li.innerHTML =
+      '<div class="lb-feed-main">'
+      + '<span class="lb-feed-ticker">' + s.t + '</span>'
+      + '<span class="lb-feed-meta">' + s.m + '</span>'
+      + '</div>'
+      + '<div class="lb-feed-side">'
+      + (s.win
+        ? '<span class="lb-outcome lb-outcome-win"><i class="fa-solid fa-check"></i> WIN</span>'
+        : '<span class="lb-outcome lb-outcome-loss"><i class="fa-solid fa-xmark"></i> LOSS</span>')
+      + '<span class="lb-feed-ago">' + s.ago + '</span>'
+      + '</div>';
+    feed.prepend(li);
+    while (feed.children.length > 4) feed.removeChild(feed.lastChild);
+  }, 9000);
+})();
+</script>
+</body>
+</html>
