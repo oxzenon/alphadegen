@@ -1090,6 +1090,32 @@ let gmgnBreakerOpenUntil = 0;
 let gmgnConsecutiveErrors = 0;
 function gmgnBreakerOpen() { return Date.now() < gmgnBreakerOpenUntil; }
 
+// ── Smart-money → PRIVATE channel alerts ─────────────────────────────────────
+// The whale poller above only MATCHES smart-money buys against existing calls
+// (leaderboard proof) — it never posts on its own. This surface turns the same
+// buy feed into its own PRIVATE-channel alert: when ≥N distinct GMGN-classified
+// smart wallets buy the SAME token inside a rolling window, we post a "smart
+// money is buying" alert to the premium channel and log it as a graded
+// tg-private call (2x target / 0.5x invalidation, same as trending) so it shows
+// on the win-rate leaderboard. Dark until TG_SMART_MONEY_ENABLED=true — same
+// graceful-disable convention as the conviction pass (a missing/false env var
+// just means this surface stays silent, no crash).
+const TG_SMART_MONEY_ENABLED = String(process.env.TG_SMART_MONEY_ENABLED || '').toLowerCase() === 'true';
+// Distinct smart wallets that must buy one token before it's alert-worthy. A
+// single whale is noise; a cluster is signal. Overridable for tuning.
+const TG_SMART_MIN_WALLETS = Number(process.env.TG_SMART_MIN_WALLETS) > 0 ? Number(process.env.TG_SMART_MIN_WALLETS) : 2;
+const TG_SMART_MIN_USD = 500;                    // total buy USD across wallets must clear this (skip dust)
+const TG_SMART_DAILY_CAP = 12;                   // bound private-channel volume
+const TG_SMART_MCAP_FLOOR_USD = 20_000;          // below this = dust, no verifiable traction
+const TG_SMART_MCAP_CEILING_USD = 30_000_000;    // above this a 2x (the grading bar) is unrealistic
+// Rolling aggregation window: buys land per-wallet, per-tx across successive
+// 30s polls, so we accumulate wallets+USD per CA and only fire once the cluster
+// forms. `posted` guards against re-alerting within the window; cross-restart
+// dedup is handled by the callsByCA check in postSmartMoneyAlerts.
+const SMART_ACCUM_WINDOW_MS = 10 * 60 * 1000;
+const SMART_ACCUM_MAX = 500;                     // hard cap so the Map can't grow unbounded
+const smartMoneyAccum = new Map();               // ca -> { wallets:Set, usd, symbol, firstTs, lastTs, posted }
+
 function markTxSeen(hash) {
   if (!hash || whaleMatchTxSeen.has(hash)) return;
   whaleMatchTxSeen.add(hash);
@@ -1118,6 +1144,35 @@ function pushWhaleMatch(match) {
   whaleMatchesRecent.push(match);
   if (whaleMatchesRecent.length > WHALE_MATCHES_KEEP) {
     whaleMatchesRecent.splice(0, whaleMatchesRecent.length - WHALE_MATCHES_KEEP);
+  }
+}
+
+// Fold one smart-money buy into the per-CA accumulator. Returns nothing — the
+// poller reads smartMoneyAccum afterward to decide what's alert-ready. Prunes
+// windows that have gone stale so the Map stays bounded even on a hot feed.
+function accumulateSmartBuy({ ca, wallet, usd, symbol }) {
+  if (!ca || !wallet) return;
+  const now = Date.now();
+  let acc = smartMoneyAccum.get(ca);
+  // Reset a stale window (older than SMART_ACCUM_WINDOW_MS) so a slow drip of
+  // buys over hours doesn't masquerade as a fresh cluster.
+  if (acc && now - acc.firstTs > SMART_ACCUM_WINDOW_MS) {
+    smartMoneyAccum.delete(ca);
+    acc = null;
+  }
+  if (!acc) {
+    acc = { wallets: new Set(), usd: 0, symbol: symbol || '', firstTs: now, lastTs: now, posted: false };
+    smartMoneyAccum.set(ca, acc);
+  }
+  acc.wallets.add(wallet);
+  acc.usd += Number(usd) || 0;
+  acc.lastTs = now;
+  if (symbol && !acc.symbol) acc.symbol = symbol;
+  // Opportunistic prune: drop the oldest entries if we've blown past the cap.
+  if (smartMoneyAccum.size > SMART_ACCUM_MAX) {
+    for (const [k, v] of smartMoneyAccum) {
+      if (now - v.firstTs > SMART_ACCUM_WINDOW_MS) smartMoneyAccum.delete(k);
+    }
   }
 }
 
@@ -1170,6 +1225,15 @@ async function pollGmgnAndMatch() {
     if (GMGN_BLOCKLIST.has(ca)) { skippedBlocklist++; continue; }
     if (whaleMatchTxSeen.has(tx)) continue;
     markTxSeen(tx);
+    const buySymbol = (t.base_token && t.base_token.symbol) || '';
+    const buyWallet = t.maker || '';
+    const buyUsd = Number(t.amount_usd) || 0;
+    // Smart-money → private alert accumulator. Fold every fresh buy in; the
+    // poster (postSmartMoneyAlerts, called after this loop) decides when a
+    // cluster is alert-worthy. No-op surface-wise unless TG_SMART_MONEY_ENABLED.
+    if (TG_SMART_MONEY_ENABLED && !GMGN_BLOCKLIST.has(ca)) {
+      accumulateSmartBuy({ ca, wallet: buyWallet, usd: buyUsd, symbol: buySymbol });
+    }
     // Auto-trade: every fresh smart-money buy is a candidate signal, regardless
     // of whether it matches an existing call. Fire-and-forget so a slow scoring
     // pass never stalls the whale-match poll. No-op unless the bot is armed.
@@ -1177,9 +1241,9 @@ async function pollGmgnAndMatch() {
       maybeAutoTradeOnSignal({
         ca,
         txHash: tx,
-        wallet: t.maker || '',
-        symbol: (t.base_token && t.base_token.symbol) || '',
-        amountUsd: Number(t.amount_usd) || 0,
+        wallet: buyWallet,
+        symbol: buySymbol,
+        amountUsd: buyUsd,
       }).catch(err => console.warn('[auto-trade] signal handling failed:', err && err.message));
     }
     const call = pickCallForMatch(ca, now);
@@ -1209,6 +1273,12 @@ async function pollGmgnAndMatch() {
     console.log(`[gmgn] match: ${match.symbol} bought by ${match.wallet.slice(0, 4)}…${match.wallet.slice(-4)} ($${Math.round(match.amountUsd)}) — call was ${Math.round((now - call.ts) / 60000)}m ago [${call.verdict}]`);
   }
   console.log(`[gmgn] poll: ${trades.length} trades, ${matched} matches${skippedBlocklist ? `, ${skippedBlocklist} blocklisted` : ''}`);
+  // Smart-money → private alerts. Runs after the match loop so it sees this
+  // sweep's fresh buys folded into the accumulator. Self-disables unless armed.
+  if (TG_SMART_MONEY_ENABLED) {
+    try { await postSmartMoneyAlerts(); }
+    catch (err) { console.warn('[tg-smart] post error:', err && err.message); }
+  }
 }
 
 // ── Phase 3: Telegram bot autonomous scanner ────────────────────────────────
@@ -1305,6 +1375,7 @@ const TG_SCAN_SEEN_MAX = 2000;            // session cap so the Set doesn't grow
 // Separate daily counters so private cap doesn't starve public and vice versa.
 const tgPrivateDay = { date: '', count: 0 };
 const tgPublicDay = { date: '', count: 0 };
+const tgSmartDay = { date: '', count: 0 };   // smart-money → private alerts (own cap)
 const tgScanSeen = new Set();             // CAs we've already TRENDING-posted (public)
 const tgScanSeenOrder = [];
 const tgAiSeen = new Set();               // CAs we've already AI-evaluated for private
@@ -1365,6 +1436,16 @@ function tgBumpPublicDay() {
   if (tgPublicDay.date !== day) { tgPublicDay.date = day; tgPublicDay.count = 0; }
   tgPublicDay.count++;
   persistTgDailyState();
+}
+function tgSmartDailyRemaining() {
+  const day = tgTodayUtc();
+  if (tgSmartDay.date !== day) return TG_SMART_DAILY_CAP;
+  return Math.max(0, TG_SMART_DAILY_CAP - tgSmartDay.count);
+}
+function tgBumpSmartDay() {
+  const day = tgTodayUtc();
+  if (tgSmartDay.date !== day) { tgSmartDay.date = day; tgSmartDay.count = 0; }
+  tgSmartDay.count++;
 }
 
 // ── Durable daily-cap + pacing state ─────────────────────────────────────────
@@ -1514,6 +1595,10 @@ function tgFormatTrendingMessage({ item }) {
     smartLine = `🧠 ${item._gmgnBuyers} smart-money wallets bought${item._gmgnUsd > 0 ? ` · ${tgFormatMc(item._gmgnUsd)} in` : ''} (GMGN-classified)`;
   }
 
+  const footer = isGmgnBuys
+    ? `<i>Smart-money copy signal — GMGN-classified wallets are buying. Not a graded conviction call; DYOR. PnL replies (2x/5x/10x…) auto-tag this post when it runs.</i>`
+    : `<i>Early-entry surface — not a buy call. PnL replies (2x/5x/10x…) auto-tag this post when it runs. Premium channel runs AI conviction.</i>`;
+
   return [
     header,
     `<b>$${sym}</b> — ${name}`,
@@ -1523,7 +1608,7 @@ function tgFormatTrendingMessage({ item }) {
     socialLine ? `Socials: ${socialLine}` : null,
     caBlock,
     linksLine || null,
-    `<i>Early-entry surface — not a buy call. PnL replies (2x/5x/10x…) auto-tag this post when it runs. Premium channel runs AI conviction.</i>`,
+    footer,
   ].filter(Boolean).join('\n\n');
 }
 
@@ -1569,6 +1654,14 @@ async function tgPostToChannel({ item, kind, channelId, summary, parsed }) {
     try { logTrendingCall(item, { source, tgMessageUrl, tgMessageId: messageId, tgChannel: kind }); } catch (err) {
       console.warn('[tg-scan] logTrendingCall failed:', err && err.message);
     }
+  } else if (kind === 'smart') {
+    // Smart-money alerts have no AI thesis, but they DO have a real MC at post
+    // time, so they grade exactly like a trending call (2x target / 0.5x invalid).
+    // Logged as tg-private with a distinct 'SMART MONEY' verdict so the premium
+    // leaderboard counts them (per product decision) while staying labelable.
+    try { logTrendingCall(item, { source, tgMessageUrl, tgMessageId: messageId, tgChannel: 'private', verdict: 'SMART MONEY' }); } catch (err) {
+      console.warn('[tg-scan] logTrendingCall (smart) failed:', err && err.message);
+    }
   }
 
   try {
@@ -1600,10 +1693,15 @@ function logTrendingCall(annotated, meta) {
   const entryMc = Number(annotated.fdv) > 0 ? Math.round(Number(annotated.fdv)) : null;
   if (!entryMc) return null;
 
-  // Dedupe by CA — if we've already trending-posted this token recently, skip.
+  const verdict = meta?.verdict || 'TRENDING';
+  const source = meta?.source || 'tg-public';
+
+  // Dedupe by CA — if we've already posted a call for this token recently, skip.
+  // Trending guards against another OPEN trending post; smart-money guards
+  // against any OPEN call for the same CA (its poster also pre-checks callsByCA).
   const dup = findRecentOpenCall(annotated.baseTokenAddress);
-  if (dup && dup.source === 'tg-public') {
-    console.log(`[trending] skip dup public call for ${annotated.symbol} (existing OPEN ${Math.round((Date.now() - dup.ts) / 60000)}m old)`);
+  if (dup && (dup.source === source || verdict === 'SMART MONEY')) {
+    console.log(`[${verdict === 'SMART MONEY' ? 'tg-smart' : 'trending'}] skip dup call for ${annotated.symbol} (existing OPEN ${Math.round((Date.now() - dup.ts) / 60000)}m old)`);
     return null;
   }
 
@@ -1615,12 +1713,12 @@ function logTrendingCall(annotated, meta) {
     chain: annotated.chainId || 'solana',
     symbol: annotated.symbol || '',
     name: annotated.name || '',
-    verdict: 'TRENDING',  // distinct verdict so leaderboard rows can label it
+    verdict,  // distinct verdict so leaderboard rows can label it (TRENDING / SMART MONEY)
     score: null,
     entryMc,
-    // Public trending posts have no conditional entry trigger — the call IS made
-    // at the live MC, so mcAtPost === entryMc. Stored explicitly so the grader
-    // and the PnL reply share one base with the private path.
+    // Trending & smart-money posts have no conditional entry trigger — the call
+    // IS made at the live MC, so mcAtPost === entryMc. Stored explicitly so the
+    // grader and the PnL reply share one base with the private AI path.
     mcAtPost: entryMc,
     targetMc: entryMc * 2,
     invalidationMc: Math.round(entryMc * 0.5),
@@ -1628,7 +1726,7 @@ function logTrendingCall(annotated, meta) {
     peakMc: entryMc,
     outcome: 'OPEN',
     lastChecked: Date.now(),
-    source: meta?.source || 'tg-public',
+    source,
     tgMessageUrl: meta?.tgMessageUrl || null,
     tgMessageId: meta?.tgMessageId || null,   // numeric — required for milestone reply-tagging
     tgChannel: meta?.tgChannel || 'public',
@@ -1644,8 +1742,104 @@ function logTrendingCall(annotated, meta) {
   indexCallByCA(record);
   persistCall(record);   // durable mirror — survives redeploys
   leaderboardCache = null;
-  console.log(`[trending] logged TRENDING ${record.symbol} @ ${tgFormatMc(entryMc)} (inv <${tgFormatMc(record.invalidationMc)}) [tg-public msg ${record.tgMessageId || '?'}]`);
+  console.log(`[${verdict === 'SMART MONEY' ? 'tg-smart' : 'trending'}] logged ${verdict} ${record.symbol} @ ${tgFormatMc(entryMc)} (inv <${tgFormatMc(record.invalidationMc)}) [${source} msg ${record.tgMessageId || '?'}]`);
   return record;
+}
+
+// Smart-money → PRIVATE channel. Called by the whale poller each sweep after it
+// has folded fresh buys into smartMoneyAccum. Picks CAs where a cluster of
+// distinct smart wallets has formed, enriches with one batched DexScreener call
+// (needed for MC — both to render the alert and to grade it), and posts the
+// "smart money is buying" template to the private channel. Logged as a graded
+// tg-private call so it lands on the win-rate leaderboard. Posts at most one per
+// sweep to pace the channel; the rest carry over to the next sweep.
+async function postSmartMoneyAlerts() {
+  if (!TG_SMART_MONEY_ENABLED) return;
+  if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_PRIVATE_CHANNEL_ID) return;
+  if (tgSmartDailyRemaining() <= 0) return;
+  if (smartMoneyAccum.size === 0) return;
+
+  // Candidate = enough distinct wallets + enough USD, not already posted this
+  // window, and not already a tracked call (cross-restart dedup via callsByCA).
+  const now = Date.now();
+  const candidates = [];
+  for (const [ca, acc] of smartMoneyAccum) {
+    if (now - acc.firstTs > SMART_ACCUM_WINDOW_MS) { smartMoneyAccum.delete(ca); continue; }
+    if (acc.posted) continue;
+    if (acc.wallets.size < TG_SMART_MIN_WALLETS) continue;
+    if (acc.usd < TG_SMART_MIN_USD) continue;
+    if (GMGN_BLOCKLIST.has(ca) || callsByCA.has(ca)) { acc.posted = true; continue; }
+    candidates.push({ ca, acc });
+  }
+  if (candidates.length === 0) return;
+  // Strongest cluster first (most distinct wallets, then most USD).
+  candidates.sort((a, b) => (b.acc.wallets.size - a.acc.wallets.size) || (b.acc.usd - a.acc.usd));
+
+  // Batch-enrich all candidate CAs in one DexScreener call — we only need MC/liq
+  // to render + grade. Skipped entirely if the DEX breaker is open.
+  const byCa = new Map();
+  if (!dexBreakerOpen()) {
+    try {
+      const cas = candidates.map(c => c.ca).slice(0, 30);
+      const url = `https://api.dexscreener.com/latest/dex/tokens/${cas.join(',')}`;
+      const r = await fetch(url, { timeout: 10000 });
+      noteDexResponse(r.status);
+      if (r.ok) {
+        const data = await r.json();
+        const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+        for (const p of pairs) {
+          const addr = p && p.baseToken && p.baseToken.address;
+          if (!addr) continue;
+          const liq = Number(p.liquidity?.usd || 0);
+          const prev = byCa.get(addr);
+          if (!prev || liq > Number(prev.liquidity?.usd || 0)) byCa.set(addr, p);
+        }
+      }
+    } catch (err) {
+      console.warn('[tg-smart] DEX enrich failed:', err && err.message);
+    }
+  }
+
+  for (const { ca, acc } of candidates) {
+    const p = byCa.get(ca);
+    // No DEX data → can't verify MC or grade the call. Mark posted so we don't
+    // re-check it every sweep, and move on (fail-closed, same as trending age gate).
+    if (!p) { acc.posted = true; continue; }
+    const mcap = Number(p.fdv || p.marketCap || 0);
+    if (mcap < TG_SMART_MCAP_FLOOR_USD || mcap > TG_SMART_MCAP_CEILING_USD) { acc.posted = true; continue; }
+
+    const socials = (p.info && Array.isArray(p.info.socials)) ? p.info.socials : [];
+    const findSocial = (re) => { const s = socials.find(x => re.test(x.type || '')); return s ? s.url : null; };
+    const website = (p.info && Array.isArray(p.info.websites) && p.info.websites[0]) ? p.info.websites[0].url : null;
+
+    const item = {
+      baseTokenAddress: ca,
+      symbol: (p.baseToken && p.baseToken.symbol) || acc.symbol || '?',
+      name: (p.baseToken && p.baseToken.name) || acc.symbol || 'Unknown',
+      chainId: 'solana',
+      fdv: mcap,                                   // logTrendingCall grades off this
+      liquidityUsd: Number(p.liquidity?.usd || 0),
+      volume24h: Number(p.volume?.h24 || 0),
+      priceUsd: p.priceUsd || null,
+      pairCreatedAt: p.pairCreatedAt || null,
+      twitter: findSocial(/twitter|x/i),
+      telegram: findSocial(/telegram/i),
+      website,
+      hasDexData: true,
+      // Fields the trending template's SMART MONEY branch reads:
+      _gmgnBuyers: acc.wallets.size,
+      _gmgnUsd: acc.usd,
+    };
+    const ok = await tgPostToChannel({ item, kind: 'smart', channelId: process.env.TELEGRAM_PRIVATE_CHANNEL_ID });
+    if (ok) {
+      acc.posted = true;
+      tgBumpSmartDay();
+      leaderboardCache = null;
+      console.log(`[tg-smart] posted ${item.symbol} — ${acc.wallets.size} wallets, ${tgFormatMc(acc.usd)} in, MC ${tgFormatMc(mcap)}`);
+    }
+    // One post per sweep — pace the private channel; the rest carry over.
+    return;
+  }
 }
 
 async function scanAndPost() {
@@ -7325,6 +7519,15 @@ if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_PRIVATE_CHANNEL_ID) {
 try { loadWhaleMatchesFromDisk(); } catch (err) { console.warn('loadWhaleMatchesFromDisk failed:', err && err.message); }
 if (process.env.GMGN_API_KEY) {
   console.log(`[gmgn] poller started, interval ${GMGN_POLL_MS / 1000}s`);
+  if (TG_SMART_MONEY_ENABLED) {
+    if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_PRIVATE_CHANNEL_ID) {
+      console.log(`[tg-smart] smart-money → private alerts ARMED (≥${TG_SMART_MIN_WALLETS} wallets, cap ${TG_SMART_DAILY_CAP}/day)`);
+    } else {
+      console.log('[tg-smart] TG_SMART_MONEY_ENABLED set but missing TELEGRAM_BOT_TOKEN/TELEGRAM_PRIVATE_CHANNEL_ID — alerts will not post');
+    }
+  } else {
+    console.log('[tg-smart] smart-money → private alerts DISABLED (set TG_SMART_MONEY_ENABLED=true to arm)');
+  }
   // Stagger the first poll so it doesn't fire at the same instant as the grader.
   setTimeout(() => {
     pollGmgnAndMatch().catch(err => console.warn('[gmgn] poll error:', err && err.message));
