@@ -6943,7 +6943,61 @@ app.get('/api/debug/db', async (req, res) => {
   res.json(out);
 });
 
-// Env var presence check — never reveals values, just whether each is set.
+// ── Beta link: attach a Telegram chat id to an AlphaDegen account ────────────
+// Manual beta step (per build plan): links a user so the auto-trade DM bot
+// recognizes them. Creates the encrypted custodial wallet via the real
+// generateUserWallet() path (so the keypair is AES-encrypted with
+// WALLET_ENCRYPTION_KEY) and upserts a bot_settings row carrying the chat id.
+// Internal-secret-gated — NEVER expose without INTERNAL_INGEST_SECRET set.
+// Body: { email?: string, userId?: number, chatId: string }. Defaults stay
+// SAFE: auto_trade_enabled=false, paper_mode=true (user opts in via /resume,
+// /paper off). Idempotent: re-linking updates the chat id, keeps the wallet.
+app.post('/api/debug/link-tg', requireInternalSecret, async (req, res) => {
+  try {
+    if (!callsDbReady) return res.status(503).json({ error: 'db_not_ready' });
+    if (!process.env.WALLET_ENCRYPTION_KEY) {
+      return res.status(400).json({ error: 'WALLET_ENCRYPTION_KEY not set — cannot create an encrypted wallet' });
+    }
+    const { email, userId: bodyUserId, chatId } = req.body || {};
+    if (!chatId || !String(chatId).trim()) return res.status(400).json({ error: 'chatId required' });
+
+    // Resolve the AlphaDegen user id from email or an explicit id.
+    let userId = Number(bodyUserId) || null;
+    if (!userId && email) {
+      const { rows } = await pool.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1', [String(email).trim()]);
+      if (!rows.length) return res.status(404).json({ error: 'no user with that email' });
+      userId = rows[0].id;
+    }
+    if (!userId) return res.status(400).json({ error: 'provide email or userId' });
+
+    // 1) Custodial wallet via the real (encrypting) code path.
+    const wallet = await generateUserWallet(userId);
+
+    // 2) Upsert bot_settings with the chat id. Row defaults are safe (auto-trade
+    //    off, paper on) — this only links; it never arms live trading.
+    await pool.query(
+      `INSERT INTO bot_settings (user_id, telegram_chat_id)
+         VALUES ($1, $2)
+       ON CONFLICT (user_id)
+         DO UPDATE SET telegram_chat_id = EXCLUDED.telegram_chat_id, updated_at = NOW()`,
+      [userId, String(chatId).trim()]
+    );
+
+    res.json({
+      ok: true,
+      userId,
+      chatId: String(chatId).trim(),
+      walletPublicKey: wallet.publicKey,   // deposit address — safe to return (public key only)
+      walletCreated: wallet.created,
+      note: 'Linked. DM the bot /wallet to confirm. auto_trade stays OFF and paper mode ON until you opt in.',
+    });
+  } catch (err) {
+    console.warn('[link-tg] failed:', err && err.message);
+    res.status(500).json({ error: err && err.message });
+  }
+});
+
+
 // Tells us at a glance whether upstream APIs (Groq/Apify/Telegram/GMGN) will
 // actually function on the deployed instance.
 app.get('/api/debug/env', (req, res) => {
