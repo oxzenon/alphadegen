@@ -6960,6 +6960,13 @@ app.post('/api/debug/link-tg', requireInternalSecret, async (req, res) => {
     }
     const { email, userId: bodyUserId, chatId } = req.body || {};
     if (!chatId || !String(chatId).trim()) return res.status(400).json({ error: 'chatId required' });
+    // A Telegram chat id is a bare number (positive for a private DM). Reject
+    // anything else — this guards against a stray command like "/start" landing
+    // in the field and silently breaking the lookup.
+    const chatIdStr = String(chatId).trim();
+    if (!/^-?\d+$/.test(chatIdStr)) {
+      return res.status(400).json({ error: `chatId must be numeric, got "${chatIdStr}"` });
+    }
 
     // Resolve the AlphaDegen user id from email or an explicit id.
     let userId = Number(bodyUserId) || null;
@@ -6980,13 +6987,13 @@ app.post('/api/debug/link-tg', requireInternalSecret, async (req, res) => {
          VALUES ($1, $2)
        ON CONFLICT (user_id)
          DO UPDATE SET telegram_chat_id = EXCLUDED.telegram_chat_id, updated_at = NOW()`,
-      [userId, String(chatId).trim()]
+      [userId, chatIdStr]
     );
 
     res.json({
       ok: true,
       userId,
-      chatId: String(chatId).trim(),
+      chatId: chatIdStr,
       walletPublicKey: wallet.publicKey,   // deposit address — safe to return (public key only)
       walletCreated: wallet.created,
       note: 'Linked. DM the bot /wallet to confirm. auto_trade stays OFF and paper mode ON until you opt in.',

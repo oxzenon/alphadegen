@@ -12,6 +12,12 @@ echo "── Link Telegram → AlphaDegen ────────────�
 read -rp "Your AlphaDegen login email: " EMAIL
 read -rp "Your Telegram chat id [7264644885]: " CHATID
 CHATID="${CHATID:-7264644885}"
+# Guard: a chat id is a bare number. If a stray command (e.g. /start) or blank
+# lands here, stop before we save garbage into the DB.
+if ! [[ "$CHATID" =~ ^-?[0-9]+$ ]]; then
+  echo "✋ chat id must be numeric — you entered: '$CHATID'. Aborting (nothing saved)."
+  exit 1
+fi
 read -rp "INTERNAL_INGEST_SECRET (from pxxl env): " SECRET
 echo ""
 echo "Linking $EMAIL  ↔  chat $CHATID ..."
