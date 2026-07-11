@@ -8784,6 +8784,33 @@ async function tgCommandLoop() {
   try { await tgBotApi('deleteWebhook', {}); }
   catch (err) { console.warn('[tg-cmd] deleteWebhook failed (continuing):', err && err.message); }
 
+  // Register the tap-to-run command menu (the blue "Menu" button + the "/"
+  // autocomplete list), so users click instead of memorizing commands. One-time
+  // setup call; Telegram persists it server-side. Descriptions ≤256 chars, all
+  // lowercase command names (Telegram rejects uppercase / leading slash here).
+  // Kept in sync with the handleTgCommand() switch below.
+  try {
+    await tgBotApi('setMyCommands', {
+      commands: [
+        { command: 'wallet',    description: '💰 Deposit address + balance' },
+        { command: 'positions', description: '📊 Open + recent closed positions' },
+        { command: 'settings',  description: '⚙️ View/change buy size, TP, SL' },
+        { command: 'resume',    description: '▶️ Re-arm auto-entries' },
+        { command: 'pause',     description: '⏸️ Stop new auto-entries' },
+        { command: 'paper',     description: '🧪 Toggle paper mode (paper on|off)' },
+        { command: 'withdraw',  description: '💸 Send SOL out (asks to confirm)' },
+        { command: 'help',      description: '📋 List all commands' },
+        { command: 'start',     description: '👋 About the bot' },
+      ],
+      // scope defaults to all private chats — exactly where the DM bot lives.
+    });
+    // Make the blue "Menu" button open the command list (vs a web-app/nothing).
+    await tgBotApi('setChatMenuButton', { menu_button: { type: 'commands' } });
+    console.log('[tg-cmd] command menu registered (setMyCommands + menu button)');
+  } catch (err) {
+    console.warn('[tg-cmd] setMyCommands failed (non-fatal):', err && err.message);
+  }
+
   let offset = 0;
   for (;;) {
     try {
