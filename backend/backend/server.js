@@ -641,6 +641,11 @@ async function ensureCallsSchema() {
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
+  // One-time private-key reveal state. key_revealed_at guarantees the raw key is
+  // transmitted at most once (set atomically before the reveal DM); key_ack_at
+  // records that the user tapped "I've saved it". Idempotent for existing DBs.
+  await pool.query(`ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_revealed_at TIMESTAMPTZ`);
+  await pool.query(`ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_ack_at TIMESTAMPTZ`);
   await pool.query(`CREATE TABLE IF NOT EXISTS positions (
     id              SERIAL PRIMARY KEY,
     user_id         INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -8432,6 +8437,7 @@ async function tgCmdUserFor(chatId) {
   const { rows } = await pool.query(
     `SELECT bs.user_id, bs.buy_amount_sol, bs.tp_levels, bs.sl_percent,
             bs.auto_trade_enabled, bs.paper_mode, bs.min_conviction, bs.max_rug_risk,
+            bs.key_revealed_at, bs.key_ack_at,
             uw.public_key, uw.sol_balance_cached
        FROM bot_settings bs
   LEFT JOIN user_wallets uw ON uw.user_id = bs.user_id
@@ -8478,11 +8484,77 @@ const TG_CMD_HELP =
   `/resume — re-arm auto-entries\n` +
   `/paper on|off — toggle paper mode`;
 
+// ── One-time private-key reveal ──────────────────────────────────────────────
+// Shows the wallet's bs58 private key EXACTLY ONCE, at creation, so a user can
+// self-custody (import into Phantom). Security posture mirrors loadUserKeypair:
+// the decrypted key lives only inside this function's scope — never logged,
+// cached, returned, or placed in an error message.
+//
+// NEVER re-revealed. The `key_revealed_at IS NULL` guarded UPDATE is the atomic
+// gate: whoever flips it from NULL wins the right to send; everyone else (repeat
+// /wallet, concurrent taps, a future "resend" ask) gets nothing. The real exit
+// for a user who wants their own custody later is /withdraw all <their address>,
+// which moves the actual funds — not re-exposing the raw key.
+async function tgSendKeyReveal(chatId, userId) {
+  if (!process.env.WALLET_ENCRYPTION_KEY) return false;
+  // Atomic once-only claim: only the caller that flips key_revealed_at from NULL
+  // proceeds to decrypt + send. Concurrent taps / repeat calls return no row.
+  const claim = await pool.query(
+    `UPDATE bot_settings SET key_revealed_at = NOW(), updated_at = NOW()
+       WHERE user_id = $1 AND key_revealed_at IS NULL
+       RETURNING user_id`,
+    [userId]
+  );
+  if (!claim.rows.length) return false;   // already revealed once → never again
+
+  let secretB58;
+  try {
+    const { rows } = await pool.query(
+      'SELECT encrypted_privkey FROM user_wallets WHERE user_id = $1', [userId]);
+    if (!rows.length) return false;
+    // Decrypted material — scoped to this block, never logged or returned.
+    secretB58 = decryptSecret(rows[0].encrypted_privkey, process.env.WALLET_ENCRYPTION_KEY);
+
+    const text =
+      `🔑 <b>Your wallet's private key — shown ONCE</b>\n\n` +
+      `<span class="tg-spoiler">${tgEscapeHtml(secretB58)}</span>\n\n` +
+      `<i>Tap the blurred text above to reveal, then copy it.</i>\n\n` +
+      `⚠️ <b>This is the only time you'll ever see this key.</b>\n` +
+      `• It can't be recovered if lost — we don't store it in a readable form.\n` +
+      `• Save it in a password manager, <b>not</b> a screenshot or chat.\n` +
+      `• Anyone with this key controls the wallet. Never share it.\n\n` +
+      `You don't need it to use the bot — it's only for importing into Phantom ` +
+      `if you want to self-custody. You can always cash out with ` +
+      `<code>/withdraw all &lt;your address&gt;</code>.`;
+    const keyboard = { inline_keyboard: [[{ text: "✅ I've saved my private key", callback_data: 'ackkey' }]] };
+    await tgBotApi('sendMessage', {
+      chat_id: chatId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: keyboard,
+    });
+    return true;
+  } catch (err) {
+    // Log the message ONLY — never the inputs/secret.
+    console.warn('[tg-cmd] key reveal failed:', err && err.message);
+    return false;
+  } finally {
+    secretB58 = null;   // drop the reference promptly
+  }
+}
+
 async function tgCmdWallet(chatId, user) {
   let pubKey = user.public_key;
   if (!pubKey) {
     const w = await generateUserWallet(user.user_id);   // idempotent, encrypted at rest
     pubKey = w.publicKey;
+    // First-ever creation → reveal the private key ONCE, before the address
+    // message. tgSendKeyReveal is self-guarding (never sends twice), so calling
+    // it here is safe even if `created` racing ever slips through.
+    if (w.created) {
+      await tgSendKeyReveal(chatId, user.user_id);
+    }
   }
   // A user staring at /wallet deciding whether to deposit deserves the
   // on-chain truth, not a cache — one RPC read on an explicit user action.
@@ -8759,6 +8831,19 @@ async function handleTgCommand(chatId, text) {
     return;
   }
 
+  // Key-ack gate: once the private key has been revealed, hold trading/settings
+  // commands until the user confirms they've saved it. /start, /help and /wallet
+  // stay open (read-only orientation; /wallet never re-sends the key — the
+  // atomic guard in tgSendKeyReveal owns that). Soft gate: a nudge, not a lock.
+  const KEY_ACK_EXEMPT = new Set(['/start', '/help', '/wallet']);
+  if (user.key_revealed_at && !user.key_ack_at && !KEY_ACK_EXEMPT.has(cmd)) {
+    await tgCmdReply(chatId,
+      '🔑 One thing first — tap <b>"I\'ve saved my private key"</b> on the key message above.\n' +
+      'It was shown exactly once and can\'t be recovered later, so make sure it\'s stored ' +
+      'somewhere safe before trading. Then re-run your command.');
+    return;
+  }
+
   switch (cmd) {
     case '/start':     await tgCmdReply(chatId, TG_CMD_WELCOME); break;
     case '/help':      await tgCmdReply(chatId, TG_CMD_HELP); break;
@@ -8774,7 +8859,36 @@ async function handleTgCommand(chatId, text) {
   }
 }
 
-// The poll loop. Long-poll → dispatch → repeat; on error back off and retry
+// Inline-button taps (callback_query). Currently just the private-key ACK button.
+// Always answerCallbackQuery so Telegram clears the button's loading spinner.
+async function handleTgCallback(cbId, chatId, data, messageId) {
+  const ack = async (text) => {
+    try { await tgBotApi('answerCallbackQuery', { callback_query_id: cbId, text: text || '' }); }
+    catch (err) { console.warn('[tg-cmd] answerCallbackQuery failed:', err && err.message); }
+  };
+  const user = await tgCmdUserFor(chatId);
+  if (!user) { await ack(); return; }
+
+  if (data === 'ackkey') {
+    await pool.query(
+      'UPDATE bot_settings SET key_ack_at = NOW(), updated_at = NOW() WHERE user_id = $1 AND key_ack_at IS NULL',
+      [user.user_id]);
+    await ack('Saved — you\'re all set.');
+    // Remove the button so it can't be tapped again, and confirm in-chat. Honest
+    // copy: this only records that you tapped, not that you actually saved it.
+    if (messageId) {
+      try { await tgBotApi('editMessageReplyMarkup', { chat_id: chatId, message_id: messageId, reply_markup: { inline_keyboard: [] } }); }
+      catch (_) { /* non-fatal — the toast already confirmed */ }
+    }
+    await tgCmdReply(chatId,
+      '✅ Confirmed — you tapped "saved". (We can\'t verify you actually stored it, ' +
+      'so please double-check it\'s in your password manager.)\n\nYou\'re ready: /help for commands.');
+    return;
+  }
+  await ack();   // unknown callback → clear spinner, no-op
+}
+
+
 // (409 = another consumer/webhook holds the queue — back off longer and let
 // deleteWebhook on the next iteration clear a stale webhook). Runs forever;
 // in prod the process lifetime is owned by app.listen anyway, and the test
@@ -8817,11 +8931,27 @@ async function tgCommandLoop() {
       const updates = await tgBotApi('getUpdates', {
         offset,
         timeout: TG_CMD_POLL_TIMEOUT_S,
-        allowed_updates: ['message'],
+        allowed_updates: ['message', 'callback_query'],
       }, (TG_CMD_POLL_TIMEOUT_S + 10) * 1000);
 
       for (const u of updates) {
         offset = u.update_id + 1;
+
+        // Inline-button taps (e.g. the private-key ACK). Same private-chat-only
+        // rule as messages; cb.message is absent when the source message is too
+        // old, in which case we still answer the query to clear the spinner.
+        const cb = u.callback_query;
+        if (cb) {
+          const cbChat = cb.message && cb.message.chat;
+          if (cbChat && cbChat.type !== 'private') continue;
+          try {
+            await handleTgCallback(cb.id, cbChat ? cbChat.id : (cb.from && cb.from.id), String(cb.data || ''), cb.message && cb.message.message_id);
+          } catch (err) {
+            console.warn('[tg-cmd] callback failed:', err && err.message);
+          }
+          continue;
+        }
+
         const msg = u.message;
         // Private chats only — never react to channel/group traffic, which this
         // token also sees as admin of the public/premium channels.

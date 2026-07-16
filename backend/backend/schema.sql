@@ -160,6 +160,12 @@ CREATE TABLE IF NOT EXISTS bot_settings (
   created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+-- One-time private-key reveal state (idempotent — safe to re-run).
+-- key_revealed_at: set atomically the moment the raw bs58 key is DM'd, so it is
+--   transmitted at most once, ever (never re-sent, even on later /wallet calls).
+-- key_ack_at: set when the user taps "I've saved my private key".
+ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_revealed_at TIMESTAMPTZ;
+ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_ack_at TIMESTAMPTZ;
 
 -- One open position per token per user enforced via a partial unique index
 -- (below). Closed positions are unconstrained so re-entry history is preserved.
