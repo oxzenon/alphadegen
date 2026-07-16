@@ -452,7 +452,7 @@ function renderAlphaFeed() {
       ? `<span class="coin-avatar"><img src="${img}" alt="${sym}" loading="lazy" onerror="this.parentNode.textContent='${emojiForSymbol(sym)}'" style="width:100%;height:100%;object-fit:cover;border-radius:50%;"></span>`
       : `<span class="coin-avatar">${emojiForSymbol(sym)}</span>`;
     return `
-      <div class="feed-row" data-url="${url}" style="cursor:pointer;">
+      <div class="feed-row" data-url="${url}" data-pair="${p.pairAddress || ''}" data-ca="${p.baseToken?.address || ''}" data-sym="${sym}" style="cursor:pointer;">
         <div class="coin-name">
           ${avatar}$${sym}
         </div>
@@ -468,7 +468,168 @@ function renderAlphaFeed() {
       </div>`;
   }).join('');
   rowsEl.querySelectorAll('.feed-row[data-url]').forEach(row => {
-    row.addEventListener('click', () => window.open(row.dataset.url, '_blank', 'noopener'));
+    row.addEventListener('click', () => {
+      // Modal takes over from the old new-tab jump; the tab remains the
+      // fallback for any row that somehow lacks a pair address.
+      if (row.dataset.pair) {
+        openTokenModal({ pair: row.dataset.pair, ca: row.dataset.ca, sym: row.dataset.sym });
+      } else {
+        window.open(row.dataset.url, '_blank', 'noopener');
+      }
+    });
+  });
+}
+
+/* ═══ TOKEN MODAL — chart embed + auth-aware AI grading ═══════════════════
+   Chart iframe loads immediately and independently; the analysis pane runs
+   the EXISTING /api/ai pipeline (same one the dashboard lookup uses) for
+   signed-in users, and shows a sign-in CTA for anons. Analyses are cached
+   per-CA for the session so re-opening a card never re-burns one of the
+   user's daily AI chats. */
+const tokenModal = document.getElementById('tokenModal');
+const tmChartEl = document.getElementById('tmChart');
+const tmAnalysisEl = document.getElementById('tmAnalysis');
+const tmTitleEl = document.getElementById('tokenModalTitle');
+const tmAnalysisCache = new Map();   // ca -> rendered HTML (session-lifetime)
+let tmAbort = null;                  // in-flight /api/ai fetch, aborted on close
+
+function tmEscape(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+// Minimal markdown-lite for the AI summary: escape first, then **bold** and
+// line breaks. Deliberately no full renderer — terminal aesthetic is plain.
+function tmRenderSummary(text) {
+  return tmEscape(text)
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/\r?\n/g, '<br>');
+}
+function tmFmtMc(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '—';
+  return formatUsd(v);
+}
+
+function tmSkeleton() {
+  return `
+    <div class="tm-skel-wrap">
+      <div class="tm-skel" style="width:40%"></div>
+      <div class="tm-skel" style="width:70%"></div>
+      <div class="tm-skel" style="width:55%"></div>
+      <div class="tm-skel" style="width:85%"></div>
+      <div class="tm-skel" style="width:62%"></div>
+      <div class="tm-note">Running AI analysis — conviction, rug risk, levels. Can take a few seconds…</div>
+    </div>`;
+}
+
+function tmSignInCta() {
+  return `
+    <div class="tm-cta">
+      <div class="tm-cta-title">🔒 AI analysis is for members</div>
+      <p>Conviction score, rug risk, and entry/TP/SL levels — graded by the same AI that powers the premium calls.</p>
+      <button class="tm-cta-btn" id="tmSignInBtn">Sign in / Sign up free</button>
+    </div>`;
+}
+
+function tmUnavailable(msg) {
+  return `
+    <div class="tm-cta">
+      <div class="tm-cta-title">📡 Analysis unavailable</div>
+      <p>${tmEscape(msg || 'The AI grader didn’t respond in time. The live chart still works — try the analysis again in a minute.')}</p>
+    </div>`;
+}
+
+function tmRenderAnalysis(data) {
+  const t = (data.tokens && data.tokens[0]) || {};
+  const tldr = data.tldr || {};
+  const conviction = Number.isFinite(Number(t.score)) ? Math.round(Number(t.score)) : null;
+  const rugScore = Number.isFinite(Number(t.rugRiskScore)) ? Math.round(Number(t.rugRiskScore)) : null;
+  const convCls = conviction == null ? '' : conviction >= 70 ? 'tm-good' : conviction >= 50 ? 'tm-mid' : 'tm-bad';
+  const rugCls = rugScore == null ? '' : rugScore < 40 ? 'tm-good' : rugScore < 60 ? 'tm-mid' : 'tm-bad';
+  const verdict = tldr.verdict || t.convictionLevel || '—';
+  const rows = [
+    ['ENTRY', tmFmtMc(tldr.entryMc) + (tldr.entryMc ? ' MC' : '')],
+    ['TARGET', tmFmtMc(tldr.targetMc) + (tldr.targetMc ? ' MC' : '')],
+    ['INVALIDATION', tldr.invalidationMc ? '&lt;' + tmFmtMc(tldr.invalidationMc) + ' MC' : '—'],
+  ].map(([k, v]) => `<div class="tm-lvl"><span class="tm-lvl-k">${k}</span><span class="tm-lvl-v">${v}</span></div>`).join('');
+  return `
+    <div class="tm-verdict">${tmEscape(verdict)}</div>
+    <div class="tm-scores">
+      <div class="tm-score ${convCls}"><span class="tm-score-n">${conviction != null ? conviction : '—'}</span><span class="tm-score-l">CONVICTION</span></div>
+      <div class="tm-score ${rugCls}"><span class="tm-score-n">${rugScore != null ? rugScore : '—'}</span><span class="tm-score-l">RUG RISK</span></div>
+    </div>
+    <div class="tm-levels">${rows}</div>
+    <div class="tm-summary">${tmRenderSummary(data.summary || '')}</div>
+    <div class="tm-note">Not financial advice. Same grading pipeline as the premium calls.</div>`;
+}
+
+async function tmFetchAnalysis(ca) {
+  if (!ca) { tmAnalysisEl.innerHTML = tmUnavailable('No contract address on this pair.'); return; }
+  if (tmAnalysisCache.has(ca)) { tmAnalysisEl.innerHTML = tmAnalysisCache.get(ca); return; }
+  tmAnalysisEl.innerHTML = tmSkeleton();
+  tmAbort = new AbortController();
+  const timer = setTimeout(() => tmAbort && tmAbort.abort(), 60000);
+  try {
+    const res = await fetch('/api/ai', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ message: ca }),
+      signal: tmAbort.signal,
+    });
+    if (res.status === 401) { tmAnalysisEl.innerHTML = tmSignInCta(); tmWireCta(); return; }
+    const data = await res.json().catch(() => null);
+    if (res.status === 429 && data && data.message) { tmAnalysisEl.innerHTML = tmUnavailable(data.message); return; }
+    if (!res.ok || !data || !data.ok) { tmAnalysisEl.innerHTML = tmUnavailable(); return; }
+    const html = tmRenderAnalysis(data);
+    tmAnalysisCache.set(ca, html);
+    tmAnalysisEl.innerHTML = html;
+  } catch (_) {
+    // Abort (close/timeout) or network failure — chart stays useful regardless.
+    tmAnalysisEl.innerHTML = tmUnavailable();
+  } finally {
+    clearTimeout(timer);
+    tmAbort = null;
+  }
+}
+
+function tmWireCta() {
+  const btn = document.getElementById('tmSignInBtn');
+  if (btn) btn.addEventListener('click', () => { closeTokenModal(); openAuthModal(); });
+}
+
+function openTokenModal({ pair, ca, sym }) {
+  if (!tokenModal) return;
+  tmTitleEl.textContent = `$${sym || '?'}`;
+  // Chart loads immediately and independently of the analysis fetch.
+  const src = `https://dexscreener.com/solana/${encodeURIComponent(pair)}?embed=1&loadChartSettings=0&trades=0&tabs=0&info=0&chartLeftToolbar=0&chartTheme=dark&theme=dark&chartStyle=0&chartType=usd&interval=15`;
+  tmChartEl.innerHTML = `<iframe src="${src}" title="DexScreener chart" loading="eager" allow="clipboard-write"></iframe>`;
+  if (isAuthenticated) {
+    tmFetchAnalysis(ca);
+  } else {
+    tmAnalysisEl.innerHTML = tmSignInCta();
+    tmWireCta();
+  }
+  tokenModal.classList.add('open');
+  tokenModal.setAttribute('aria-hidden', 'false');
+  document.body.classList.add('modal-open');
+}
+
+function closeTokenModal() {
+  if (!tokenModal) return;
+  if (tmAbort) { try { tmAbort.abort(); } catch (_) {} tmAbort = null; }
+  tmChartEl.innerHTML = '';      // tear the iframe down — stops the live stream
+  tmAnalysisEl.innerHTML = '';
+  tokenModal.classList.remove('open');
+  tokenModal.setAttribute('aria-hidden', 'true');
+  document.body.classList.remove('modal-open');
+}
+
+if (tokenModal) {
+  document.getElementById('tokenModalClose').addEventListener('click', closeTokenModal);
+  tokenModal.addEventListener('click', (e) => { if (e.target === tokenModal) closeTokenModal(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && tokenModal.classList.contains('open')) closeTokenModal();
   });
 }
 

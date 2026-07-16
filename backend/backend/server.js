@@ -6099,6 +6099,11 @@ app.post('/api/ai', async (req, res) => {
         summary,
         reasoning,
         tokens: [annotated],
+        // Structured TL;DR (verdict/score/entry/target/invalidation MC) parsed by
+        // the same parseTldr the premium TG channel is graded with — so UI
+        // surfaces (landing token modal) render exact numbers without re-parsing
+        // the summary text client-side.
+        tldr: parseTldr(summary),
       });
     }
 
