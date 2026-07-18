@@ -769,10 +769,167 @@ function renderTokens(items){
         actions.appendChild(btnCopy);
 
         card.appendChild(actions);
+
+        // Whole card opens the chart + AI-grade modal; taps on the card's own
+        // buttons/links (socials, Copy CA) keep their behavior.
+        card.classList.add('token-card-clickable');
+        card.addEventListener('click', (e) => {
+            if (e.target.closest('a, button')) return;
+            openTokenModal({
+                pair: it.pairAddress || '',
+                ca: it.baseTokenAddress || '',
+                sym: it.baseSymbol || it.symbol || '?',
+                chain: it.chainId || 'solana',
+            });
+        });
+
         grid.appendChild(card);
     });
 
     main.appendChild(grid);
+}
+
+/* ═══ TOKEN MODAL — chart embed + AI grading ═══════════════════════════════
+   Chart iframe (DexScreener embed) loads immediately and independently; the
+   analysis pane reuses the EXISTING /api/ai pipeline — the same endpoint the
+   AI chat's CA lookup calls — and renders the tldr levels parsed server-side
+   by parseTldr (same parser the premium TG channel is graded with).
+   Analyses are cached per-CA for the session so re-opening a card never
+   re-burns one of the user's daily AI chats. */
+const tokenModalEl = document.getElementById('tokenModal');
+const tmChartEl = document.getElementById('tmChart');
+const tmAnalysisEl = document.getElementById('tmAnalysis');
+const tmTitleEl = document.getElementById('tokenModalTitle');
+const tmAnalysisCache = new Map();   // ca -> rendered HTML
+let tmAbort = null;                  // in-flight /api/ai fetch; aborted on close
+
+function tmEscape(s) {
+    return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+// Minimal markdown-lite: escape first, then **bold** + line breaks only.
+function tmRenderSummary(text) {
+    return tmEscape(text)
+        .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+        .replace(/\r?\n/g, '<br>');
+}
+function tmFmtMc(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v <= 0) return '—';
+    if (v >= 1e9) return '$' + (v / 1e9).toFixed(2) + 'B';
+    if (v >= 1e6) return '$' + (v / 1e6).toFixed(2) + 'M';
+    if (v >= 1e3) return '$' + (v / 1e3).toFixed(1) + 'K';
+    return '$' + v.toFixed(0);
+}
+
+function tmSkeleton() {
+    return `
+      <div class="tm-skel-wrap">
+        <div class="tm-skel" style="width:40%"></div>
+        <div class="tm-skel" style="width:70%"></div>
+        <div class="tm-skel" style="width:55%"></div>
+        <div class="tm-skel" style="width:85%"></div>
+        <div class="tm-skel" style="width:62%"></div>
+        <div class="tm-note">Running AI analysis — conviction, rug risk, levels. Can take a few seconds…</div>
+      </div>`;
+}
+
+function tmUnavailable(msg) {
+    return `
+      <div class="tm-card-msg">
+        <div class="tm-card-msg-title">📡 Analysis unavailable</div>
+        <p>${tmEscape(msg || 'The AI grader didn’t respond in time. The live chart still works — close and reopen to retry.')}</p>
+      </div>`;
+}
+
+function tmRenderAnalysis(data) {
+    const t = (data.tokens && data.tokens[0]) || {};
+    const tldr = data.tldr || {};
+    const conviction = Number.isFinite(Number(t.score)) ? Math.round(Number(t.score)) : null;
+    const rugScore = Number.isFinite(Number(t.rugRiskScore)) ? Math.round(Number(t.rugRiskScore)) : null;
+    const convCls = conviction == null ? '' : conviction >= 70 ? 'tm-good' : conviction >= 50 ? 'tm-mid' : 'tm-bad';
+    const rugCls = rugScore == null ? '' : rugScore < 40 ? 'tm-good' : rugScore < 60 ? 'tm-mid' : 'tm-bad';
+    const verdict = tldr.verdict || t.convictionLevel || '—';
+    const rows = [
+        ['ENTRY', tldr.entryMc ? tmFmtMc(tldr.entryMc) + ' MC' : '—'],
+        ['TARGET', tldr.targetMc ? tmFmtMc(tldr.targetMc) + ' MC' : '—'],
+        ['INVALIDATION', tldr.invalidationMc ? '&lt;' + tmFmtMc(tldr.invalidationMc) + ' MC' : '—'],
+    ].map(([k, v]) => `<div class="tm-lvl"><span class="tm-lvl-k">${k}</span><span class="tm-lvl-v">${v}</span></div>`).join('');
+    return `
+      <div class="tm-verdict">${tmEscape(verdict)}</div>
+      <div class="tm-scores">
+        <div class="tm-score ${convCls}"><span class="tm-score-n">${conviction != null ? conviction : '—'}</span><span class="tm-score-l">CONVICTION</span></div>
+        <div class="tm-score ${rugCls}"><span class="tm-score-n">${rugScore != null ? rugScore : '—'}</span><span class="tm-score-l">RUG RISK</span></div>
+      </div>
+      <div class="tm-levels">${rows}</div>
+      <div class="tm-summary">${tmRenderSummary(data.summary || '')}</div>
+      <div class="tm-note">Not financial advice. Same grading pipeline as the premium calls.</div>`;
+}
+
+async function tmFetchAnalysis(ca) {
+    if (!ca) { tmAnalysisEl.innerHTML = tmUnavailable('No contract address on this token.'); return; }
+    if (tmAnalysisCache.has(ca)) { tmAnalysisEl.innerHTML = tmAnalysisCache.get(ca); return; }
+    tmAnalysisEl.innerHTML = tmSkeleton();
+    tmAbort = new AbortController();
+    const timer = setTimeout(() => tmAbort && tmAbort.abort(), 60000);
+    try {
+        const res = await fetch('/api/ai', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            body: JSON.stringify({ message: ca }),
+            signal: tmAbort.signal,
+        });
+        const data = await res.json().catch(() => null);
+        if (res.status === 401) { tmAnalysisEl.innerHTML = tmUnavailable('Session expired — sign in again to run AI analysis.'); return; }
+        if (res.status === 429 && data && data.message) { tmAnalysisEl.innerHTML = tmUnavailable(data.message); return; }
+        if (!res.ok || !data || !data.ok) { tmAnalysisEl.innerHTML = tmUnavailable(); return; }
+        const html = tmRenderAnalysis(data);
+        tmAnalysisCache.set(ca, html);
+        tmAnalysisEl.innerHTML = html;
+    } catch (_) {
+        // Abort (close/timeout) or network failure — chart stays useful regardless.
+        tmAnalysisEl.innerHTML = tmUnavailable();
+    } finally {
+        clearTimeout(timer);
+        tmAbort = null;
+    }
+}
+
+function openTokenModal({ pair, ca, sym, chain }) {
+    if (!tokenModalEl) return;
+    tmTitleEl.textContent = `$${sym || '?'}`;
+    if (pair) {
+        // Chart loads immediately, independent of the analysis fetch.
+        const src = `https://dexscreener.com/${encodeURIComponent(chain || 'solana')}/${encodeURIComponent(pair)}?embed=1&loadChartSettings=0&trades=0&tabs=0&info=0&chartLeftToolbar=0&chartTheme=dark&theme=dark&chartStyle=0&chartType=usd&interval=15`;
+        tmChartEl.innerHTML = `<iframe src="${src}" title="DexScreener chart" loading="eager" allow="clipboard-write"></iframe>`;
+    } else {
+        // Fresh pump.fun bonding-curve tokens aren't DEX-indexed yet — no pair,
+        // no embeddable chart. The AI analysis still runs off the CA.
+        tmChartEl.innerHTML = `<div class="tm-card-msg tm-chart-empty"><div class="tm-card-msg-title">⏳ No chart yet</div><p>Pre-graduation token — DexScreener hasn't indexed a pair. Chart appears once it graduates.</p></div>`;
+    }
+    tmFetchAnalysis(ca);
+    tokenModalEl.classList.add('open');
+    tokenModalEl.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('tm-lock');
+}
+
+function closeTokenModal() {
+    if (!tokenModalEl) return;
+    if (tmAbort) { try { tmAbort.abort(); } catch (_) {} tmAbort = null; }
+    tmChartEl.innerHTML = '';    // tear the iframe down — stops the live stream
+    tmAnalysisEl.innerHTML = '';
+    tokenModalEl.classList.remove('open');
+    tokenModalEl.setAttribute('aria-hidden', 'true');
+    document.body.classList.remove('tm-lock');
+}
+
+if (tokenModalEl) {
+    document.getElementById('tokenModalClose').addEventListener('click', closeTokenModal);
+    tokenModalEl.addEventListener('click', (e) => { if (e.target === tokenModalEl) closeTokenModal(); });
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && tokenModalEl.classList.contains('open')) closeTokenModal();
+    });
 }
 
 function formatNumber(n){ if(n === null || n === undefined) return '-'; return Number(n).toLocaleString(undefined, { maximumFractionDigits: 2 }); }

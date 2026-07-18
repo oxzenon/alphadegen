@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AlphaDegens | Home of web3 jobbers and degenerates</title>
     <link rel="icon" type="image/png" href="/img/alpha-icon.png">
-    <link rel="stylesheet" type="text/css" href="style.css?v=3">
+    <link rel="stylesheet" type="text/css" href="style.css?v=2">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
     <!-- Hero wall typography: Anton (poster headline) + JetBrains Mono (data). tsParticles
          was removed with the old particle hero — the wall replaces it at near-zero JS cost. -->
@@ -558,28 +558,6 @@
             </label>
             <button class="auth-submit">Send verification code</button>
             <a href="#" class="auth-forgot" id="authBackToSignin">Back to sign in</a>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ═══ TOKEN MODAL — Alpha Terminal card click-through ═══════════════════
-         Chart pane loads the DexScreener embed immediately; the analysis pane
-         is auth-aware (full /api/ai grading for signed-in users, sign-in CTA
-         for anons). All content is filled by script.js (openTokenModal). -->
-    <div class="modal-overlay" id="tokenModal" aria-hidden="true">
-      <div class="token-modal" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle">
-        <button class="modal-close" id="tokenModalClose" aria-label="Close token details">×</button>
-        <div class="token-modal-head">
-          <span class="tm-sym" id="tokenModalTitle">$—</span>
-          <span class="tm-tag">LIVE CHART + AI GRADE</span>
-        </div>
-        <div class="token-modal-body">
-          <div class="tm-chart" id="tmChart">
-            <!-- iframe injected on open, removed on close (stops the stream) -->
-          </div>
-          <div class="tm-analysis" id="tmAnalysis" aria-live="polite">
-            <!-- skeleton / CTA / results injected by script.js -->
           </div>
         </div>
       </div>
