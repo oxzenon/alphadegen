@@ -7812,11 +7812,16 @@ async function getAutoTradeUsers() {
   return rows;
 }
 
-async function hasOpenPosition(userId, ca) {
-  // 'pending' counts as active: a live buy mid-flight holds the reservation.
-  // The partial unique index is the real guard; this pre-check just matches it.
+// Once-per-token entry guard. A single position (open, pending, OR already
+// closed) means this user has ALREADY traded this token — never buy it again,
+// even when a fresh whale buy fires a new signal. This is what stops the
+// spam loop of buy → TP/SL exit → whale re-buys → re-enter → repeat.
+// 'failed' rows are deliberately EXCLUDED: a failed buy never acquired the
+// token (expired tx, transient RPC error), so it must not permanently lock
+// the user out of a token they never actually held.
+async function hasEverBoughtToken(userId, ca) {
   const { rows } = await pool.query(
-    `SELECT 1 FROM positions WHERE user_id = $1 AND token_address = $2 AND status IN ('open','pending') LIMIT 1`,
+    `SELECT 1 FROM positions WHERE user_id = $1 AND token_address = $2 AND status IN ('open','pending','closed') LIMIT 1`,
     [userId, ca]
   );
   return rows.length > 0;
@@ -8281,7 +8286,10 @@ async function maybeAutoTradeOnSignal(signal) {
   for (const user of users) {
     try {
       if (!passesUserGate(scored, user)) continue;
-      if (await hasOpenPosition(user.user_id, signal.ca)) continue;   // no duplicate buys
+      // Never re-buy a token this user has already traded — a later whale buy on
+      // the same token (even after we TP'd/SL'd out) must not re-enter it. This
+      // supersedes the open/pending-only check: it also covers closed positions.
+      if (await hasEverBoughtToken(user.user_id, signal.ca)) continue;
       await executeBuy(user, scored, signal);
     } catch (err) {
       console.warn(`[auto-trade] user ${user.user_id} buy failed:`, err && err.message);
