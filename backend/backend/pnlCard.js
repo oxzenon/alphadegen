@@ -14,7 +14,20 @@
 
 const fs = require('fs');
 const path = require('path');
-const { Resvg } = require('@resvg/resvg-js');
+
+// @resvg/resvg-js is a NATIVE module — its .node binary is platform-specific
+// (win32/darwin/linux × x64/arm, gnu/musl). If the binary for the current
+// platform isn't present (e.g. node_modules built on a different OS, or an
+// npm-install that skipped the optional platform dep), requiring it THROWS.
+// The PnL card is a cosmetic nicety with a text fallback in the caller, so a
+// missing renderer must NEVER crash boot. Load it defensively: on failure,
+// Resvg stays null, pnlCardReady() returns false, and exits fall back to text.
+let Resvg = null;
+try {
+  ({ Resvg } = require('@resvg/resvg-js'));
+} catch (err) {
+  console.warn('[pnlCard] @resvg/resvg-js unavailable — PnL cards disabled, exits will use text DMs:', err && err.message);
+}
 
 const ASSET_DIR = path.join(__dirname, 'assets', 'pnl');
 
@@ -42,10 +55,12 @@ function emojiDataUri(hex) {
 }
 const LOGO_URI = LOGO ? `data:image/png;base64,${LOGO.toString('base64')}` : null;
 
-// True when the bundle is complete enough to render. Callers fall back to a
-// text-only DM when this is false (missing fonts on a bad deploy, etc.).
+// True only when EVERYTHING needed to render is present: the native renderer
+// loaded AND the fonts are bundled. Any missing piece → callers fall back to a
+// text-only DM. This is what keeps a broken/absent resvg binary from ever
+// reaching renderPnlCard() and throwing on a live exit.
 function pnlCardReady() {
-  return !!(FONT_INTER && FONT_MONO);
+  return !!(Resvg && FONT_INTER && FONT_MONO);
 }
 
 module.exports = { renderPnlCard, pnlCardReady, _EMOJI: EMOJI };
