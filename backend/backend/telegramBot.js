@@ -92,7 +92,7 @@ function buildMessageUrl({ channelId, channelUsername, messageId }) {
 // via native FormData/Blob (Node 18+), so no form-data dependency. Same 429 /
 // timeout / error posture as postMessage. Photo timeout is longer (20s) because
 // an image upload is heavier than a text POST.
-async function sendPhoto({ channelId, photo, caption = '', parseMode = 'HTML', filename = 'card.png' }) {
+async function sendPhoto({ channelId, photo, caption = '', parseMode = 'HTML', filename = 'card.jpg', replyToMessageId = null }) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) throw new Error('TELEGRAM_BOT_TOKEN not set');
   if (!channelId) throw new Error('channelId is required');
@@ -105,9 +105,15 @@ async function sendPhoto({ channelId, photo, caption = '', parseMode = 'HTML', f
     form.append('caption', caption);
     form.append('parse_mode', parseMode);
   }
+  // Same reply semantics as postMessage: quote the original call so milestone
+  // cards ride the win-chain; still send if the original was deleted.
+  if (replyToMessageId) {
+    form.append('reply_to_message_id', String(Number(replyToMessageId)));
+    form.append('allow_sending_without_reply', 'true');
+  }
   // Buffer → Uint8Array → Blob so the native FormData accepts it as a file part.
   const bytes = photo instanceof Uint8Array ? photo : new Uint8Array(photo);
-  form.append('photo', new Blob([bytes], { type: 'image/png' }), filename);
+  form.append('photo', new Blob([bytes], { type: 'image/jpeg' }), filename);
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20000);

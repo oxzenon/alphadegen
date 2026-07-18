@@ -913,7 +913,11 @@ function tgFormatPnlPct(multiple) {
 // against mcAtPost (the real MC when the token was shilled), not an aspirational
 // entry, so the number a subscriber sees matches what they could have made.
 async function tgPostMilestone({ rec, multiple, currentMc }) {
-  const channelId = process.env.TELEGRAM_PUBLIC_CHANNEL_ID;
+  // Milestones fire on both streams: public trending calls flex on the public
+  // channel, premium conviction calls on the private one.
+  const channelId = rec && rec.source === 'tg-private'
+    ? process.env.TELEGRAM_PRIVATE_CHANNEL_ID
+    : process.env.TELEGRAM_PUBLIC_CHANNEL_ID;
   if (!channelId) return false;
   const calledMc = rec && (rec.mcAtPost || rec.entryMc);
   if (!rec || !rec.tgMessageId || !calledMc) return false;
@@ -933,6 +937,22 @@ async function tgPostMilestone({ rec, multiple, currentMc }) {
     peakMc ? `Peak ${tgFormatMc(peakMc)} MC (${tgFormatPnlPct(peakMc / calledMc)})` : null,
     rec.ca ? `CA: <code>${tgEscapeHtml(rec.ca)}</code>` : null,
   ].filter(Boolean).join('\n');
+
+  // Flex-card image first (branded template + live numbers, caption = the same
+  // text). Card render/upload failure falls straight back to the text-only
+  // reply — the PnL feed itself must never depend on the image pipeline.
+  try {
+    const { renderMilestoneCard } = require('./pnl-card');   // lazy: sharp loads on first card
+    const photo = await renderMilestoneCard({
+      symbol: rec.symbol, multiple, pnlPct: livePnl,
+      calledMc, currentMc, calledAtTs: rec.ts,
+    });
+    await tgSendPhoto({ channelId, photo, caption: text, replyToMessageId: rec.tgMessageId });
+    console.log(`[pnl] ${multiple}x $${rec.symbol} ${livePnl} card posted (replied to msg ${rec.tgMessageId})`);
+    return true;
+  } catch (err) {
+    console.warn(`[pnl] card failed for ${multiple}x $${rec.symbol} (falling back to text):`, err && err.message);
+  }
 
   try {
     await tgPostMessage({
@@ -1013,12 +1033,13 @@ async function gradeOpenCalls() {
           // public PnL reply and the leaderboard outcome can never disagree.
           const gradeBase = rec.mcAtPost || rec.entryMc;
 
-          // PnL follow-ups for fresh tg-public pairs: every time the current MC
-          // crosses a new 2x/5x/10x... threshold, post a PnL reply tagging the
-          // original call. Gated at 2x+ by design (TG_MILESTONES starts at 2) —
-          // we never reply with a sub-2x or losing PnL on the public funnel.
-          // Fires once per threshold via the milestonesHit array.
-          if (rec.source === 'tg-public' && rec.tgMessageId && gradeBase) {
+          // PnL follow-ups for both Telegram streams: every time the current MC
+          // crosses a new 2x/5x/10x... threshold, post a PnL card replying to
+          // the original call (tgPostMilestone routes to the matching channel).
+          // Gated at 2x+ by design (TG_MILESTONES starts at 2) — we never reply
+          // with a sub-2x or losing PnL. Fires once per threshold via the
+          // milestonesHit array.
+          if ((rec.source === 'tg-public' || rec.source === 'tg-private') && rec.tgMessageId && gradeBase) {
             const multiple = mc / gradeBase;
             rec.milestonesHit = Array.isArray(rec.milestonesHit) ? rec.milestonesHit : [];
             for (const m of TG_MILESTONES) {
@@ -7249,7 +7270,13 @@ function buildWeeklyPrivateReport(weekKey) {
   if (otherLines.length) blocks.push(`📉 <b>Under 100%</b>\n${otherLines.join('\n')}`);
   blocks.push(`<i>Peak PnL measured from market cap at call time. Premium subscribers only — NFA.</i>`);
 
-  return { weekKey, text: blocks.join('\n\n'), total, winners: winners.length, hitRate, grade };
+  return {
+    weekKey, text: blocks.join('\n\n'), total, winners: winners.length, hitRate, grade,
+    // Extra fields for the recap flex card (renderWeeklyCard).
+    best: { symbol: best.symbol, mult: Math.round(best.peakMult * 10) / 10 },
+    losses: others.filter(c => c.outcome === 'LOSS').length,
+    weekLabel: `Week of ${fmtDayUTC(start)} – ${fmtDayUTC(end - 1)}, ${year}`,
+  };
 }
 
 async function sendWeeklyPrivateReport(weekKey) {
@@ -7257,6 +7284,23 @@ async function sendWeeklyPrivateReport(weekKey) {
   if (!channelId) { console.warn('[weekly] no TELEGRAM_PRIVATE_CHANNEL_ID — cannot send'); return false; }
   const report = buildWeeklyPrivateReport(weekKey);
   if (!report) { console.log(`[weekly] no private calls for week ${weekKey} — nothing to send`); return false; }
+  // Recap flex card first (fail-soft — the text report below is the record and
+  // must go out regardless). Full text can exceed Telegram's 1024-char caption
+  // limit, so the card goes photo-only and the report follows as its own message.
+  try {
+    const { renderWeeklyCard } = require('./pnl-card');
+    const photo = await renderWeeklyCard({
+      winRatePct: report.hitRate * 100,
+      wins: report.winners,
+      losses: report.losses,
+      bestSymbol: report.best && report.best.symbol,
+      bestMultiple: report.best && report.best.mult,
+      weekLabel: report.weekLabel,
+    });
+    await tgSendPhoto({ channelId, photo });
+  } catch (err) {
+    console.warn('[weekly] recap card failed (text still goes out):', err && err.message);
+  }
   try {
     await tgPostMessage({ channelId, text: report.text, disablePreview: true });
     console.log(`[weekly] sent week ${weekKey}: ${report.total} calls, ${report.winners} winners, grade ${report.grade}`);
