@@ -414,8 +414,18 @@ function parseTldr(summary) {
   const rcMatch = line.match(/RC\s*:\s*\[?\s*([0-9]+)\s*\/\s*5\s*\]?/i);
   if (rcMatch) out.runnerFactors = parseInt(rcMatch[1], 10);
 
-  const entryMatch = line.match(/Entry\s*:\s*\[?\s*\$?([0-9.,]+\s*[kmbKMB]?)/i);
-  if (entryMatch) out.entryMc = parseMcString(entryMatch[1]);
+  // Entry is ideally a bare MC ("Entry: $5.5k MC"), but the AI often writes a
+  // conditional in prose ("Entry: Enter when BSR holds above 2.49 (currently
+  // $163.3k MC)"). Try the bare form first; if that misses, recover the first
+  // $-prefixed MC anywhere in the Entry segment (up to the next | field).
+  const entrySegment = (line.match(/Entry\s*:([^|]*)/i) || [])[1] || '';
+  const entryBare = entrySegment.match(/^\s*\[?\s*\$?([0-9.,]+\s*[kmbKMB]?)\b/i);
+  if (entryBare) {
+    out.entryMc = parseMcString(entryBare[1]);
+  } else {
+    const entryDollar = entrySegment.match(/\$([0-9.,]+\s*[kmbKMB]?)/i);
+    if (entryDollar) out.entryMc = parseMcString(entryDollar[1]);
+  }
 
   // Target is "2x ($X→$Y MC)" or "3-5x ($X→$Y MC)" — capture the post-arrow
   // value ($Y) which is the actual target MC, not the multiple (2 / 3-5).
@@ -2608,6 +2618,8 @@ TL;DR: [LEVEL] | Score: [X/100] | Gate: [N/7 or RC: N/5] | Entry: [MC] | Target:
   LEVEL ∈ {VERY BULLISH, BULLISH, MODERATELY BULLISH, RUNNER CANDIDATE, NEUTRAL, BEARISH, VERY BEARISH, AVOID}
   Gate: "N/7" (Track A), "RC: N/5" (runner), or "—" (bearish/avoid/chat).
   Entry / Target / Invalidation: ALWAYS market cap (MC), NEVER raw token price. Real numbers from the data, never placeholders. Use "—" for Target/Invalidation on NEUTRAL/BEARISH/AVOID. Abbreviate MC ($5.5k MC, $1.2M MC).
+  ENTRY FIELD IS A BARE MC, NOT PROSE: the Entry field must START with the $MC number ("Entry: $163.3k MC" or "Entry: $163.3k MC on BSR>2.49 retest"). NEVER "Entry: Enter when…" — put any condition AFTER the number, never before it. If the setup is "buy now", use the current MC.
+  ON ANY BULLISH-FAMILY OR RUNNER-CANDIDATE VERDICT, Target AND Invalidation are MANDATORY numeric MCs — never omit them, never leave them as prose. Only NEUTRAL/BEARISH/AVOID may use "—".
   SCORE-CAP NOTE: when you cap LEVEL below what the raw CONVICTION SCORE band would imply (via any CONTRADICTION-FREE rule, the OVERRIDE, or a Gate cap), append a short parenthetical to the TL;DR stating why — e.g. "(score 80 but capped NEUTRAL: sells dominate, no lore)". A high score sitting under a NEUTRAL/BEARISH verdict WITHOUT this note reads as a contradiction — never do that.
 
 ═ Then, on the VERY NEXT line, this EXACT line:
@@ -6092,6 +6104,23 @@ app.post('/api/ai', async (req, res) => {
         `Deep analysis of ${annotated.name} (${annotated.symbol}) — CA: ${caMatch.address}`
       );
       try { logCall(annotated, summary); } catch (err) { console.warn('logCall failed:', err && err.message); }
+      // Structured TL;DR (verdict/score/entry/target/invalidation MC) parsed by
+      // the same parseTldr the premium TG channel is graded with — so UI surfaces
+      // (token modal) render exact numbers without re-parsing text client-side.
+      // Fresh Track-B calls often give a conditional entry and omit target/
+      // invalidation. Reuse logCall's fallbacks off the observable market cap so
+      // the modal shows real numbers instead of dashes:
+      //   entry → current MC (fdv) when the AI didn't state one
+      //   target → 2x the entry (the floor multiple the prompt's Target uses)
+      //   invalidation → -50% of entry (matches the default SL structure)
+      const tldr = parseTldr(summary);
+      const nowMc = Number(annotated.fdv) > 0 ? Math.round(Number(annotated.fdv)) : null;
+      if (tldr.entryMc == null && nowMc) tldr.entryMc = nowMc;
+      if (tldr.entryMc != null) {
+        if (tldr.targetMc == null) tldr.targetMc = Math.round(tldr.entryMc * 2);
+        if (tldr.invalidationMc == null) tldr.invalidationMc = Math.round(tldr.entryMc * 0.5);
+        tldr.derived = true;   // flag so the UI can mark these as estimated
+      }
       return res.json({
         ok: true,
         source: 'dexscreener',
@@ -6099,11 +6128,7 @@ app.post('/api/ai', async (req, res) => {
         summary,
         reasoning,
         tokens: [annotated],
-        // Structured TL;DR (verdict/score/entry/target/invalidation MC) parsed by
-        // the same parseTldr the premium TG channel is graded with — so UI
-        // surfaces (landing token modal) render exact numbers without re-parsing
-        // the summary text client-side.
-        tldr: parseTldr(summary),
+        tldr,
       });
     }
 

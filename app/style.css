@@ -3702,3 +3702,13 @@ body.tm-lock { overflow: hidden; }
   color: #ffd9a3;
 }
 .tm-honeypot-maybe .tm-honeypot-title { color: #ffc65c; }
+
+/* Estimated-levels disclaimer — when entry/target/invalidation were derived
+   from current MC rather than stated by the AI. */
+.tm-lvl-note {
+  margin-top: 6px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  font-style: italic;
+}

@@ -886,6 +886,11 @@ function tmRenderAnalysis(data) {
         ['TARGET', tldr.targetMc ? tmFmtMc(tldr.targetMc) + ' MC' : '—'],
         ['INVALIDATION', tldr.invalidationMc ? '&lt;' + tmFmtMc(tldr.invalidationMc) + ' MC' : '—'],
     ].map(([k, v]) => `<div class="tm-lvl"><span class="tm-lvl-k">${k}</span><span class="tm-lvl-v">${v}</span></div>`).join('');
+    // When any level was filled from the current-MC fallback (rather than stated
+    // by the AI), label it honestly instead of implying an exact AI target.
+    const levelsNote = tldr.derived
+        ? `<div class="tm-lvl-note">Estimated from current MC (2x target / −50% invalidation) — the AI gave a conditional entry.</div>`
+        : '';
     return `
       ${tmHoneypotBanner(t)}
       <div class="tm-verdict">${tmEscape(verdict)}</div>
@@ -893,7 +898,7 @@ function tmRenderAnalysis(data) {
         <div class="tm-score ${convCls}"><span class="tm-score-n">${conviction != null ? conviction : '—'}</span><span class="tm-score-l">CONVICTION</span></div>
         <div class="tm-score ${rugCls}"><span class="tm-score-n">${rugScore != null ? rugScore : '—'}</span><span class="tm-score-l">RUG RISK</span></div>
       </div>
-      ${isHoneypot ? '' : `<div class="tm-levels">${rows}</div>`}
+      ${isHoneypot ? '' : `<div class="tm-levels">${rows}</div>${levelsNote}`}
       <div class="tm-summary">${tmRenderSummary(data.summary || '')}</div>
       <div class="tm-note">Not financial advice. Same grading pipeline as the premium calls.</div>`;
 }
