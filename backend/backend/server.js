@@ -656,6 +656,9 @@ async function ensureCallsSchema() {
   // records that the user tapped "I've saved it". Idempotent for existing DBs.
   await pool.query(`ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_revealed_at TIMESTAMPTZ`);
   await pool.query(`ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_ack_at TIMESTAMPTZ`);
+  // Simulated paper-mode bankroll (SOL). Seeded 100; paper buys debit, paper
+  // exits credit proceeds back. /paper reset restores it. Idempotent.
+  await pool.query(`ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS paper_balance_sol NUMERIC(20,9) NOT NULL DEFAULT 100`);
   await pool.query(`CREATE TABLE IF NOT EXISTS positions (
     id              SERIAL PRIMARY KEY,
     user_id         INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -7798,13 +7801,58 @@ function passesUserGate(scored, settings) {
       && scored.rugRiskScore <= Number(settings.max_rug_risk);
 }
 
+// ── Paper bankroll ────────────────────────────────────────────────────────────
+// Simulated SOL balance for paper mode, held on bot_settings.paper_balance_sol.
+// It mirrors a real wallet: buys debit, exits credit proceeds back. All writes
+// are atomic single-statement UPDATEs so concurrent paper fills can't race.
+const PAPER_STARTING_SOL = 100;
+
+async function getPaperBalance(userId) {
+  const { rows } = await pool.query(
+    `SELECT paper_balance_sol FROM bot_settings WHERE user_id = $1`, [userId]);
+  return rows.length ? Number(rows[0].paper_balance_sol) : 0;
+}
+
+// Debit `amountSol` only if the balance covers it. Returns the new balance, or
+// null when funds are insufficient (the guarded WHERE returns no row) — the
+// caller must treat null as "declined" and not open a position.
+async function paperDebit(userId, amountSol) {
+  const { rows } = await pool.query(
+    `UPDATE bot_settings SET paper_balance_sol = paper_balance_sol - $1, updated_at = NOW()
+       WHERE user_id = $2 AND paper_balance_sol >= $1
+       RETURNING paper_balance_sol`,
+    [amountSol, userId]
+  );
+  return rows.length ? Number(rows[0].paper_balance_sol) : null;
+}
+
+// Credit proceeds back (entry basis + realized PnL) on a paper exit. Unguarded —
+// crediting can never fail on balance. Returns the new balance.
+async function paperCredit(userId, amountSol) {
+  const { rows } = await pool.query(
+    `UPDATE bot_settings SET paper_balance_sol = paper_balance_sol + $1, updated_at = NOW()
+       WHERE user_id = $2
+       RETURNING paper_balance_sol`,
+    [amountSol, userId]
+  );
+  return rows.length ? Number(rows[0].paper_balance_sol) : 0;
+}
+
+async function paperReset(userId) {
+  await pool.query(
+    `UPDATE bot_settings SET paper_balance_sol = $1, updated_at = NOW() WHERE user_id = $2`,
+    [PAPER_STARTING_SOL, userId]
+  );
+  return PAPER_STARTING_SOL;
+}
+
 // ── DB helpers ──────────────────────────────────────────────────────────────
 async function getAutoTradeUsers() {
   if (!callsDbReady) return [];
   const { rows } = await pool.query(
     `SELECT bs.user_id, bs.buy_amount_sol, bs.tp_levels, bs.sl_percent,
             bs.paper_mode, bs.min_conviction, bs.max_rug_risk, bs.telegram_chat_id,
-            uw.public_key, uw.sol_balance_cached
+            bs.paper_balance_sol, uw.public_key, uw.sol_balance_cached
        FROM bot_settings bs
        JOIN user_wallets uw ON uw.user_id = bs.user_id
       WHERE bs.auto_trade_enabled = TRUE`
@@ -7853,6 +7901,15 @@ async function executePaperBuy(user, scored, signal, buySol) {
   const usdIn = buySol * solPrice;
   const amountTokens = usdIn / scored.priceUsd;
 
+  // Debit the simulated bankroll BEFORE opening — a paper trade must respect the
+  // paper balance just like a real buy respects the wallet. Insufficient funds
+  // declines the buy (auto path stays quiet; manual path surfaces the message).
+  const newBal = await paperDebit(user.user_id, buySol);
+  if (newBal === null) {
+    console.log(`[auto-trade] 📝 PAPER BUY declined (insufficient paper balance) user ${user.user_id}: needs ${buySol} SOL`);
+    return { ok: false, reason: 'insufficient_paper_balance', balance: await getPaperBalance(user.user_id) };
+  }
+
   const { rows } = await pool.query(
     `INSERT INTO positions
        (user_id, token_address, token_symbol, entry_price_usd, entry_mc,
@@ -7861,20 +7918,24 @@ async function executePaperBuy(user, scored, signal, buySol) {
      ON CONFLICT (user_id, token_address) WHERE status IN ('open','pending') DO NOTHING
      RETURNING id`,
     [user.user_id, signal.ca, scored.symbol, scored.priceUsd, Math.round(scored.marketCap),
-     buySol, amountTokens, 'gmgn', JSON.stringify(signal)]
+     buySol, amountTokens, signal.source || 'gmgn', JSON.stringify(signal)]
   );
   if (!rows.length) {
-    // Lost the one-open-per-token race (concurrent signal) — nothing to do.
-    return;
+    // Lost the one-open-per-token race (concurrent signal) — refund the debit so
+    // the balance isn't silently drained by a buy that never opened.
+    await paperCredit(user.user_id, buySol);
+    return { ok: false, reason: 'already_open' };
   }
 
-  console.log(`[auto-trade] 📝 PAPER BUY user ${user.user_id}: ${buySol} SOL → ${scored.symbol} @ $${scored.priceUsd} (conv ${scored.conviction}, rug ${scored.rugRiskScore})`);
+  console.log(`[auto-trade] 📝 PAPER BUY user ${user.user_id}: ${buySol} SOL → ${scored.symbol} @ $${scored.priceUsd} (conv ${scored.conviction}, rug ${scored.rugRiskScore}) — paper bal ${newBal.toFixed(4)} SOL`);
   await notifyAutoTrade(user.telegram_chat_id,
     `🟢 <b>Paper buy</b> — ${tgEscapeHtml(scored.symbol)}\n` +
     `Size: ${buySol} SOL  |  Entry: $${scored.priceUsd}\n` +
     `Conviction ${scored.conviction} · Rug ${scored.rugRiskScore}\n` +
-    `Signal: smart-money buy${signal.amountUsd ? ` ($${Math.round(signal.amountUsd).toLocaleString()})` : ''}`
+    `Signal: ${signal.manual ? 'manual /buy' : `smart-money buy${signal.amountUsd ? ` ($${Math.round(signal.amountUsd).toLocaleString()})` : ''}`}\n` +
+    `📝 Paper balance: <b>${newBal.toFixed(4)} SOL</b>`
   );
+  return { ok: true, positionId: rows[0].id, balance: newBal };
 }
 
 // LIVE buy: reserve → verify → sign → send → confirm → open.
@@ -8150,7 +8211,7 @@ const sellFailNotified = new Set();   // position ids DM'd about a failing exit 
 // stays open and retries next tick — no slippage auto-escalation (that's how
 // bots buy the top of a rug's exit wick); repeated failures are exactly the
 // signal the founder should see manually during beta.
-async function executeLiveSell(pos, { reason, crossed, ctx }) {
+async function executeLiveSell(pos, { reason, crossed, ctx, full = false }) {
   const { price, gainPct, tpLevels, hit, solPrice } = ctx;
   try {
     const jup = getJupiter();
@@ -8166,7 +8227,8 @@ async function executeLiveSell(pos, { reason, crossed, ctx }) {
     // What this tick intends to sell, in raw units (the canonical unit).
     const rawRemaining = BigInt(String(pos.amount_tokens_raw || '0'));
     const unhitCount = tpLevels.filter(l => !hit.includes(l)).length;
-    const isFinal = reason === 'sl' || crossed.length >= unhitCount;
+    // `full` forces a complete exit (manual /sell) regardless of TP-ladder math.
+    const isFinal = full || reason === 'sl' || crossed.length >= unhitCount;
     const intendRaw = isFinal
       ? rawRemaining
       : rawRemaining * BigInt(crossed.length) / BigInt(unhitCount || 1);
@@ -8347,16 +8409,22 @@ async function monitorPositions() {
 
       let remaining = Number(pos.amount_tokens);
       let realized = Number(pos.pnl_sol) || 0;
+      let proceedsSol = 0;   // gross SOL from tranches sold this tick (paper bankroll credit)
 
       // Stop-loss: full exit of whatever remains.
       if (slPct > 0 && gainPct <= -slPct) {
         const pnl = (remaining * price - remaining * entry) / solPrice;
         realized += pnl;
         await closePosition(pos, price, 'sl', realized, 0, hit);
-        console.log(`[auto-trade] 🔴 PAPER SL user ${pos.user_id} ${pos.token_symbol} @ ${gainPct.toFixed(0)}%`);
+        // Credit gross proceeds (basis + PnL) of the sold tokens back to the
+        // simulated bankroll — the inverse of the debit taken at entry.
+        const proceeds = (remaining * price) / solPrice;
+        const paperBal = await paperCredit(pos.user_id, proceeds);
+        console.log(`[auto-trade] 🔴 PAPER SL user ${pos.user_id} ${pos.token_symbol} @ ${gainPct.toFixed(0)}% — paper bal ${paperBal.toFixed(4)} SOL`);
         await notifyAutoTradeCard(await chatIdFor(pos.user_id),
           `🔴 <b>Stop-loss</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
-          `Exit @ ${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`,
+          `Exit @ ${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
+          `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>`,
           { reason: 'sl', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: false });
         continue;
       }
@@ -8370,25 +8438,30 @@ async function monitorPositions() {
         const tranche = remainingLevels > 0 ? remaining / remainingLevels : remaining;
         const pnl = (tranche * price - tranche * entry) / solPrice;
         realized += pnl;
+        proceedsSol += (tranche * price) / solPrice;   // gross SOL back to bankroll
         remaining -= tranche;
         hit.push(level);
         didPartial = true;
         const isFinal = hit.length >= tpLevels.length || remaining <= 1e-9;
         if (isFinal) {
           await closePosition(pos, price, 'tp', realized, Math.max(0, remaining), hit);
-          console.log(`[auto-trade] 🟢 PAPER TP (final) user ${pos.user_id} ${pos.token_symbol} +${gainPct.toFixed(0)}%`);
+          const paperBal = await paperCredit(pos.user_id, proceedsSol);
+          console.log(`[auto-trade] 🟢 PAPER TP (final) user ${pos.user_id} ${pos.token_symbol} +${gainPct.toFixed(0)}% — paper bal ${paperBal.toFixed(4)} SOL`);
           await notifyAutoTradeCard(await chatIdFor(pos.user_id),
             `🟢 <b>Take-profit hit (${level}%) — position closed</b>\n${tgEscapeHtml(pos.token_symbol || '')}\n` +
-            `P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`,
+            `P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
+            `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>`,
             { reason: 'tp', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: false });
           break;
         }
       }
       if (didPartial && !(hit.length >= tpLevels.length)) {
         await partialExit(pos, realized, remaining, hit);
+        const paperBal = await paperCredit(pos.user_id, proceedsSol);
         await notifyAutoTradeCard(await chatIdFor(pos.user_id),
           `🟢 <b>Partial take-profit</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
-          `Sold a tranche @ +${gainPct.toFixed(0)}%  |  realized so far: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`,
+          `Sold a tranche @ +${gainPct.toFixed(0)}%  |  realized so far: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
+          `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>`,
           { reason: 'tp', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: true });
       }
     } catch (err) {
@@ -8454,6 +8527,10 @@ const WITHDRAW_CONFIRM_WINDOW_MS = 60 * 1000;
 // headroom (wSOL rent) — that constant arrives with live buys, don't reuse this.
 const FEE_HEADROOM_SOL = 0.005;
 const pendingWithdrawals = new Map();   // chatId → { userId, amount:'all'|number, toAddress, expiresAt }
+// Manual LIVE /buy needs a confirm (spends real SOL), same posture as /withdraw.
+// Paper /buy never lands here — it executes immediately.
+const MANUAL_BUY_CONFIRM_WINDOW_MS = 60 * 1000;
+const pendingManualBuys = new Map();    // chatId → { userId, ca, buySol, symbol, expiresAt }
 
 // ── Telegram DM command surface (auto-trade bot) ─────────────────────────────
 // getUpdates long-polling, NOT a webhook — inbound routing to the deploy host is
@@ -8500,7 +8577,7 @@ async function tgCmdUserFor(chatId) {
   const { rows } = await pool.query(
     `SELECT bs.user_id, bs.buy_amount_sol, bs.tp_levels, bs.sl_percent,
             bs.auto_trade_enabled, bs.paper_mode, bs.min_conviction, bs.max_rug_risk,
-            bs.key_revealed_at, bs.key_ack_at,
+            bs.key_revealed_at, bs.key_ack_at, bs.paper_balance_sol,
             uw.public_key, uw.sol_balance_cached
        FROM bot_settings bs
   LEFT JOIN user_wallets uw ON uw.user_id = bs.user_id
@@ -8531,21 +8608,29 @@ const TG_CMD_WELCOME =
   `buys a token that clears your conviction and rug-risk gates, it opens a position ` +
   `for you automatically and manages the exit (tiered take-profits + stop-loss).\n\n` +
   `🚀 Get started: /wallet — your deposit address and balance\n` +
+  `📝 New here? You start in <b>paper mode</b> with a ${PAPER_STARTING_SOL} SOL simulated bankroll — ` +
+  `try <code>/buy &lt;token&gt;</code> to test with no real money.\n` +
   `📋 All commands: /help\n\n` +
   `AlphaDegen is currently in <b>invite-only private beta</b>.`;
 
 const TG_CMD_HELP =
   `🤖 <b>AlphaDegen auto-trade commands</b>\n\n` +
-  `/wallet — deposit address + balance\n` +
+  `/wallet — real + paper balance, deposit address\n` +
   `/settings — view your bot settings\n` +
   `/settings buy 0.05 — set buy size (SOL)\n` +
   `/settings tp 40,50,100 — set take-profit %\n` +
   `/settings sl 20 — set stop-loss %\n` +
-  `/positions — open + recent closed positions\n` +
+  `/positions — open + recent closed positions\n\n` +
+  `<b>Manual trading</b>\n` +
+  `/buy &lt;token&gt; [amount] — buy a token now (paper, or live with confirm)\n` +
+  `/sell &lt;token|symbol&gt; — close a position now at market\n\n` +
+  `<b>Paper mode</b> (simulated ${PAPER_STARTING_SOL} SOL bankroll)\n` +
+  `/paper on|off — toggle paper mode\n` +
+  `/paper reset — restore paper balance to ${PAPER_STARTING_SOL} SOL\n\n` +
+  `<b>Account</b>\n` +
   `/withdraw &lt;amount|all&gt; &lt;address&gt; — send SOL out (asks to confirm)\n` +
   `/pause — stop new auto-entries\n` +
-  `/resume — re-arm auto-entries\n` +
-  `/paper on|off — toggle paper mode`;
+  `/resume — re-arm auto-entries`;
 
 // ── One-time private-key reveal ──────────────────────────────────────────────
 // Shows the wallet's bs58 private key EXACTLY ONCE, at creation, so a user can
@@ -8637,12 +8722,18 @@ async function tgCmdWallet(chatId, user) {
     ? `Mode: 📝 Paper — trades are simulated`
     : `Mode: 💸 LIVE — real SOL${process.env.AUTO_TRADE_LIVE_ENABLED === 'true'
         ? '' : ' (platform live trading not yet enabled — no live buys will fire)'}`;
+  // Paper bankroll shown alongside the real wallet so a paper-mode user sees the
+  // simulated balance their trades actually draw from (the real wallet balance
+  // is irrelevant to paper fills, but still shown for when they go live).
+  const paperBal = await getPaperBalance(user.user_id);
   await tgCmdReply(chatId,
     `💼 <b>Your deposit wallet</b>\n` +
     `<code>${tgEscapeHtml(pubKey)}</code>\n\n` +
-    `Balance: <b>${Number(bal).toFixed(4)} SOL</b>${balLabel}\n` +
-    `${modeLine}\n` +
-    `Send SOL to the address above to fund auto-trading. Tap the address to copy.`);
+    `Real balance: <b>${Number(bal).toFixed(4)} SOL</b>${balLabel}\n` +
+    `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>\n` +
+    `${modeLine}\n\n` +
+    `Send SOL to the address above to fund live auto-trading. Tap the address to copy.\n` +
+    `Paper balance is play money for testing — <code>/paper reset</code> restores it to ${PAPER_STARTING_SOL} SOL.`);
 }
 
 function tgCmdSettingsText(s) {
@@ -8707,12 +8798,15 @@ async function tgCmdPositions(chatId, user) {
     `SELECT * FROM positions WHERE user_id = $1 AND status = 'closed' ORDER BY closed_at DESC LIMIT 5`,
     [user.user_id]);
 
+  const paperBal = await getPaperBalance(user.user_id);
+  const paperLine = user.paper_mode ? `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>\n\n` : '';
+
   if (!open.length && !closed.length) {
-    await tgCmdReply(chatId, '📭 No positions yet. When a qualifying smart-money signal fires, entries show up here.');
+    await tgCmdReply(chatId, `${paperLine}📭 No positions yet. When a qualifying smart-money signal fires — or you <code>/buy</code> a token — entries show up here.`);
     return;
   }
 
-  let text = '';
+  let text = paperLine;
   if (open.length) {
     text += `📈 <b>Open (${open.length})</b>\n`;
     for (const p of open) {
@@ -8740,11 +8834,152 @@ async function tgCmdSetEnabled(chatId, user, enabled) {
     : '⏸ <b>Auto-trade paused.</b> No new entries will open. Your open positions are still managed — TP/SL exits keep firing.');
 }
 
+// Manual buy: /buy <ca> [amount_sol]. Paper mode executes immediately against
+// the simulated bankroll; live mode requires "/buy <ca> [amount] confirm" (real
+// SOL). Deliberately BYPASSES the conviction/rug gate and the never-rebuy guard
+// — the user explicitly chose this token, so let them test any meme. The
+// one-open-per-token unique index still prevents a duplicate OPEN position.
+async function tgCmdBuy(chatId, user, args) {
+  const ca = String(args[0] || '').trim();
+  if (!ca || ca.length < 32) {
+    await tgCmdReply(chatId,
+      `Usage: <code>/buy &lt;token address&gt; [amount in SOL]</code>\n` +
+      `Example: <code>/buy So1111…1112 0.5</code>\n\n` +
+      `Buys default to your configured size (${Number(user.buy_amount_sol)} SOL) if you omit the amount. ` +
+      `In paper mode it's simulated; in live mode you'll be asked to confirm real SOL.`);
+    return;
+  }
+  // Last arg may be "confirm" (live path). Amount is the first numeric arg.
+  const wantsConfirm = args.some(a => String(a).toLowerCase() === 'confirm');
+  const amountArg = args.slice(1).find(a => Number.isFinite(Number(a)) && Number(a) > 0);
+  const buySol = amountArg ? Number(amountArg) : Number(user.buy_amount_sol);
+  if (!(buySol > 0)) { await tgCmdReply(chatId, '⚠️ Buy amount must be greater than 0.'); return; }
+
+  // Price/score the token once (score is shown but NOT gated on for manual buys).
+  await tgCmdReply(chatId, `🔎 Looking up <code>${tgEscapeHtml(ca)}</code>…`);
+  const scored = await scoreTokenForAutoTrade(ca);
+  if (!scored) {
+    await tgCmdReply(chatId, `⚠️ Couldn't find live price data for that token. Double-check the contract address (Solana mint).`);
+    return;
+  }
+
+  if (user.paper_mode) {
+    const res = await executePaperBuy(user, scored, { ca, symbol: scored.symbol, manual: true, source: 'manual' }, buySol);
+    if (res && res.ok === false) {
+      if (res.reason === 'insufficient_paper_balance') {
+        await tgCmdReply(chatId, `⚠️ Not enough paper balance. You have <b>${Number(res.balance).toFixed(4)} SOL</b>, tried to buy ${buySol} SOL.\nTop up with <code>/paper reset</code>.`);
+      } else if (res.reason === 'already_open') {
+        await tgCmdReply(chatId, `⚠️ You already hold an open paper position in <b>${tgEscapeHtml(scored.symbol)}</b>. Use /sell to close it first.`);
+      } else {
+        await tgCmdReply(chatId, `⚠️ Buy didn't go through. Try again.`);
+      }
+    }
+    // Success DM is sent by executePaperBuy (with the new paper balance).
+    return;
+  }
+
+  // LIVE path — spends real SOL. Require an explicit confirm within 60s.
+  if (process.env.AUTO_TRADE_LIVE_ENABLED !== 'true') {
+    await tgCmdReply(chatId, `💸 Live trading isn't enabled on the platform yet, so manual live buys can't fire. You're in live mode though — switch to <code>/paper on</code> to test with the simulated bankroll.`);
+    return;
+  }
+  if (!wantsConfirm) {
+    pendingManualBuys.set(chatId, { userId: user.user_id, ca, buySol, symbol: scored.symbol, expiresAt: Date.now() + MANUAL_BUY_CONFIRM_WINDOW_MS });
+    await tgCmdReply(chatId,
+      `💸 <b>Confirm LIVE buy — real SOL</b>\n` +
+      `${tgEscapeHtml(scored.symbol)} · ${buySol} SOL @ $${scored.priceUsd}\n` +
+      `Conviction ${scored.conviction} · Rug ${scored.rugRiskScore}\n\n` +
+      `This spends real SOL from your wallet. Reply <code>/buy ${tgEscapeHtml(ca)} ${buySol} confirm</code> within 60s.`);
+    return;
+  }
+  const pending = pendingManualBuys.get(chatId);
+  pendingManualBuys.delete(chatId);
+  if (!pending || pending.ca !== ca || Date.now() > pending.expiresAt) {
+    await tgCmdReply(chatId, `⌛ No pending buy to confirm (or it expired). Start over with <code>/buy ${tgEscapeHtml(ca)} ${buySol}</code>.`);
+    return;
+  }
+  await tgCmdReply(chatId, `💸 Placing live buy for ${tgEscapeHtml(scored.symbol)}…`);
+  await executeLiveBuy(user, scored, { ca, symbol: scored.symbol, manual: true, source: 'manual' }, buySol);
+}
+
+// Manual sell: /sell <ca|symbol> — closes an OPEN position now, at market. Paper
+// closes in-DB and credits the bankroll; live routes through the same
+// executeLiveSell the monitor uses (full exit). Full close only (no partials) to
+// keep the manual surface simple — TP ladders remain the automated path.
+async function tgCmdSell(chatId, user, args) {
+  const key = String(args[0] || '').trim();
+  if (!key) {
+    await tgCmdReply(chatId, `Usage: <code>/sell &lt;token address or symbol&gt;</code>\nCloses your open position in that token at the current price. See open positions with /positions.`);
+    return;
+  }
+  // Match by exact CA, else case-insensitive symbol, among this user's OPEN rows.
+  const { rows } = await pool.query(
+    `SELECT * FROM positions
+       WHERE user_id = $1 AND status = 'open'
+         AND (token_address = $2 OR LOWER(token_symbol) = LOWER($2))
+       ORDER BY opened_at DESC LIMIT 1`,
+    [user.user_id, key]
+  );
+  const pos = rows[0];
+  if (!pos) {
+    await tgCmdReply(chatId, `📭 No open position matching "${tgEscapeHtml(key)}". Check /positions for what you're holding.`);
+    return;
+  }
+
+  const scored = await scoreTokenForAutoTrade(pos.token_address);
+  const solPrice = await getSolPrice();
+  if (!scored || !solPrice) {
+    await tgCmdReply(chatId, `⚠️ Couldn't fetch the current price to close ${tgEscapeHtml(pos.token_symbol || '')}. Try again shortly.`);
+    return;
+  }
+  const price = scored.priceUsd;
+  const entry = Number(pos.entry_price_usd);
+  const gainPct = entry > 0 ? (price / entry - 1) * 100 : 0;
+
+  if (pos.paper) {
+    const remaining = Number(pos.amount_tokens);
+    const pnl = (remaining * price - remaining * entry) / solPrice;
+    const realized = (Number(pos.pnl_sol) || 0) + pnl;
+    await closePosition(pos, price, 'manual', realized, 0, Array.isArray(pos.tp_levels_hit) ? pos.tp_levels_hit : []);
+    const proceeds = (remaining * price) / solPrice;
+    const paperBal = await paperCredit(user.user_id, proceeds);
+    const isWin = realized >= 0;
+    await notifyAutoTradeCard(chatId,
+      `${isWin ? '🟢' : '🔴'} <b>Manual sell</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+      `Exit @ ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
+      `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>`,
+      { reason: isWin ? 'tp' : 'sl', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: false });
+    return;
+  }
+
+  // LIVE full exit — reuse the monitor's swap path with a manual reason.
+  if (process.env.AUTO_TRADE_LIVE_ENABLED !== 'true') {
+    await tgCmdReply(chatId, `💸 Live trading isn't enabled on the platform, so this live position can't be manually sold here yet.`);
+    return;
+  }
+  await tgCmdReply(chatId, `💸 Closing live position in ${tgEscapeHtml(pos.token_symbol || '')}…`);
+  const tpLevels = await tpLevelsFor(user.user_id);
+  const hit = Array.isArray(pos.tp_levels_hit) ? pos.tp_levels_hit.slice() : [];
+  await executeLiveSell(pos, { reason: 'tp', crossed: [], full: true, ctx: { price, gainPct, tpLevels, hit, solPrice } });
+}
+
 async function tgCmdPaper(chatId, user, args) {
   const arg = String(args[0] || '').toLowerCase();
   const arg2 = String(args[1] || '').toLowerCase();
+  // /paper reset — restore the simulated bankroll to its seed. Only touches
+  // paper_balance_sol; open paper positions are left as-is (they still exit
+  // normally and credit back), so this is a bankroll top-up, not a wipe.
+  if (arg === 'reset') {
+    const bal = await paperReset(user.user_id);
+    await tgCmdReply(chatId, `📝 <b>Paper balance reset to ${bal.toFixed(0)} SOL.</b> Fresh bankroll — go test some memes with /buy.`);
+    return;
+  }
   if (arg !== 'on' && arg !== 'off') {
-    await tgCmdReply(chatId, `Paper mode is currently <b>${user.paper_mode ? 'ON 📝' : 'OFF 💸'}</b>. Use /paper on or /paper off.`);
+    const bal = await getPaperBalance(user.user_id);
+    await tgCmdReply(chatId,
+      `Paper mode is currently <b>${user.paper_mode ? 'ON 📝' : 'OFF 💸'}</b>.\n` +
+      `📝 Paper balance: <b>${bal.toFixed(4)} SOL</b>\n\n` +
+      `Use <code>/paper on</code>, <code>/paper off</code>, or <code>/paper reset</code>.`);
     return;
   }
   const liveArmed = process.env.AUTO_TRADE_LIVE_ENABLED === 'true';
@@ -8917,6 +9152,8 @@ async function handleTgCommand(chatId, text) {
     case '/pause':     await tgCmdSetEnabled(chatId, user, false); break;
     case '/resume':    await tgCmdSetEnabled(chatId, user, true); break;
     case '/paper':     await tgCmdPaper(chatId, user, args); break;
+    case '/buy':       await tgCmdBuy(chatId, user, args); break;
+    case '/sell':      await tgCmdSell(chatId, user, args); break;
     default:
       await tgCmdReply(chatId, `Unknown command.\n\n${TG_CMD_HELP}`);
   }

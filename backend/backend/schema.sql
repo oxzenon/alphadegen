@@ -167,6 +167,11 @@ CREATE TABLE IF NOT EXISTS bot_settings (
 ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_revealed_at TIMESTAMPTZ;
 ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_ack_at TIMESTAMPTZ;
 
+-- Simulated bankroll for paper mode. Seeded at 100 SOL; paper buys debit it and
+-- paper exits credit proceeds (entry basis + realized PnL) back. /paper reset
+-- restores it to the seed. Never touches the real on-chain wallet balance.
+ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS paper_balance_sol NUMERIC(20,9) NOT NULL DEFAULT 100;
+
 -- One open position per token per user enforced via a partial unique index
 -- (below). Closed positions are unconstrained so re-entry history is preserved.
 CREATE TABLE IF NOT EXISTS positions (
