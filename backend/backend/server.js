@@ -1325,7 +1325,8 @@ async function pollGmgnAndMatch() {
 // filter (buildLeaderboardPayload) still keys on tg-public — that's now the
 // trending stream, not the AI stream, which is exactly what the user wants
 // shown publicly.
-const { postMessage: tgPostMessage, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
+const { postMessage: tgPostMessage, sendPhoto: tgSendPhoto, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
+const { renderPnlCard, pnlCardReady } = require('./pnlCard');
 const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
 // Fresh-launch scanner config: catch tokens within the first 30 min of life
 // when MC is still sub-$15K and liq is in the $5-7K bonding-curve sweet spot.
@@ -8232,21 +8233,23 @@ async function executeLiveSell(pos, { reason, crossed, ctx }) {
       await closePosition(pos, price, reason, realized, 0, newHit);
       await pool.query(`UPDATE positions SET amount_tokens_raw='0' WHERE id=$1`, [pos.id]);
       console.log(`[auto-trade] ${reason === 'sl' ? '🔴 LIVE SL' : '🟢 LIVE TP (final)'} user ${pos.user_id} ${pos.token_symbol} @ ${gainPct.toFixed(0)}% (${result.signature})`);
-      await notifyAutoTrade(await chatIdFor(pos.user_id),
+      await notifyAutoTradeCard(await chatIdFor(pos.user_id),
         `${reason === 'sl' ? '🔴 <b>Stop-loss</b>' : `🟢 <b>Take-profit hit — position closed</b>`} — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
         `Exit @ ${gainPct.toFixed(0)}%  |  Received: ${solReceived.toFixed(4)} SOL  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
-        `https://solscan.io/tx/${result.signature}`);
+        `https://solscan.io/tx/${result.signature}`,
+        { reason, symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: false });
     } else {
       const newRaw = rawHeld - sellRaw;
       const newUi = Number(newRaw) / Math.pow(10, decimals);
       await partialExit(pos, realized, newUi, newHit);
       await pool.query(`UPDATE positions SET amount_tokens_raw=$1 WHERE id=$2`, [newRaw.toString(), pos.id]);
       console.log(`[auto-trade] 🟢 LIVE TP (partial ${crossed.join('/')}%) user ${pos.user_id} ${pos.token_symbol} +${gainPct.toFixed(0)}% (${result.signature})`);
-      await notifyAutoTrade(await chatIdFor(pos.user_id),
+      await notifyAutoTradeCard(await chatIdFor(pos.user_id),
         `🟢 <b>Partial take-profit</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
         `Sold ${crossed.length} tranche${crossed.length > 1 ? 's' : ''} @ +${gainPct.toFixed(0)}%  |  ` +
         `realized so far: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL\n` +
-        `https://solscan.io/tx/${result.signature}`);
+        `https://solscan.io/tx/${result.signature}`,
+        { reason: 'tp', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: true });
     }
 
     await refreshWalletBalance(pos.user_id);   // keep /wallet honest
@@ -8343,9 +8346,10 @@ async function monitorPositions() {
         realized += pnl;
         await closePosition(pos, price, 'sl', realized, 0, hit);
         console.log(`[auto-trade] 🔴 PAPER SL user ${pos.user_id} ${pos.token_symbol} @ ${gainPct.toFixed(0)}%`);
-        await notifyAutoTrade(await chatIdFor(pos.user_id),
+        await notifyAutoTradeCard(await chatIdFor(pos.user_id),
           `🔴 <b>Stop-loss</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
-          `Exit @ ${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
+          `Exit @ ${gainPct.toFixed(0)}%  |  P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`,
+          { reason: 'sl', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: false });
         continue;
       }
 
@@ -8365,17 +8369,19 @@ async function monitorPositions() {
         if (isFinal) {
           await closePosition(pos, price, 'tp', realized, Math.max(0, remaining), hit);
           console.log(`[auto-trade] 🟢 PAPER TP (final) user ${pos.user_id} ${pos.token_symbol} +${gainPct.toFixed(0)}%`);
-          await notifyAutoTrade(await chatIdFor(pos.user_id),
+          await notifyAutoTradeCard(await chatIdFor(pos.user_id),
             `🟢 <b>Take-profit hit (${level}%) — position closed</b>\n${tgEscapeHtml(pos.token_symbol || '')}\n` +
-            `P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
+            `P&L: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`,
+            { reason: 'tp', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: false });
           break;
         }
       }
       if (didPartial && !(hit.length >= tpLevels.length)) {
         await partialExit(pos, realized, remaining, hit);
-        await notifyAutoTrade(await chatIdFor(pos.user_id),
+        await notifyAutoTradeCard(await chatIdFor(pos.user_id),
           `🟢 <b>Partial take-profit</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
-          `Sold a tranche @ +${gainPct.toFixed(0)}%  |  realized so far: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`);
+          `Sold a tranche @ +${gainPct.toFixed(0)}%  |  realized so far: ${realized >= 0 ? '+' : ''}${realized.toFixed(4)} SOL`,
+          { reason: 'tp', symbol: pos.token_symbol, pnlSol: realized, gainPct, partial: true });
       }
     } catch (err) {
       console.warn(`[auto-trade] monitor error on position ${pos.id}:`, err && err.message);
@@ -8407,6 +8413,25 @@ async function notifyAutoTrade(chatId, text) {
   } catch (err) {
     console.warn('[auto-trade] DM failed:', err && err.message);
   }
+}
+
+// Exit notification WITH a branded PnL card (photo + caption). The card is a
+// nicety, never load-bearing: any failure to render or upload falls straight
+// back to the plain-text DM so the user is always told about the exit. `card`
+// is the renderPnlCard() input ({ reason, symbol, pnlSol, gainPct, partial }).
+async function notifyAutoTradeCard(chatId, text, card) {
+  if (!chatId || !process.env.TELEGRAM_BOT_TOKEN) return;
+  if (pnlCardReady()) {
+    try {
+      const png = renderPnlCard(card);
+      // Telegram caption cap is 1024 chars; our exit texts are well under.
+      await tgSendPhoto({ channelId: chatId, photo: png, caption: text, parseMode: 'HTML' });
+      return;
+    } catch (err) {
+      console.warn('[auto-trade] PnL card failed, falling back to text:', err && err.message);
+    }
+  }
+  await notifyAutoTrade(chatId, text);
 }
 
 // ── /withdraw ─────────────────────────────────────────────────────────────────

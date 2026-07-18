@@ -88,4 +88,51 @@ function buildMessageUrl({ channelId, channelUsername, messageId }) {
   return null;
 }
 
-module.exports = { postMessage, buildMessageUrl, TelegramRateLimitError };
+// Send a photo (PNG/JPEG buffer) with an optional HTML caption. Multipart upload
+// via native FormData/Blob (Node 18+), so no form-data dependency. Same 429 /
+// timeout / error posture as postMessage. Photo timeout is longer (20s) because
+// an image upload is heavier than a text POST.
+async function sendPhoto({ channelId, photo, caption = '', parseMode = 'HTML', filename = 'card.png' }) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new Error('TELEGRAM_BOT_TOKEN not set');
+  if (!channelId) throw new Error('channelId is required');
+  if (!photo || !photo.length) throw new Error('photo buffer is required');
+
+  const url = `https://api.telegram.org/bot${token}/sendPhoto`;
+  const form = new FormData();
+  form.append('chat_id', String(channelId));
+  if (caption) {
+    form.append('caption', caption);
+    form.append('parse_mode', parseMode);
+  }
+  // Buffer → Uint8Array → Blob so the native FormData accepts it as a file part.
+  const bytes = photo instanceof Uint8Array ? photo : new Uint8Array(photo);
+  form.append('photo', new Blob([bytes], { type: 'image/png' }), filename);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  let resp;
+  try {
+    // No explicit Content-Type — fetch sets the multipart boundary from FormData.
+    resp = await fetch(url, { method: 'POST', body: form, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const data = await resp.json().catch(() => null);
+  if (resp.status === 429) {
+    const retryAfter = (data && data.parameters && data.parameters.retry_after) || 30;
+    throw new TelegramRateLimitError(retryAfter);
+  }
+  if (!resp.ok || !data || !data.ok) {
+    const desc = (data && data.description) || `HTTP ${resp.status}`;
+    throw new Error(`Telegram sendPhoto failed: ${desc}`);
+  }
+  return {
+    ok: true,
+    messageId: data.result && data.result.message_id,
+    raw: data.result,
+  };
+}
+
+module.exports = { postMessage, sendPhoto, buildMessageUrl, TelegramRateLimitError };
