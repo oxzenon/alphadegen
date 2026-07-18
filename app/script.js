@@ -842,6 +842,33 @@ function tmUnavailable(msg) {
       </div>`;
 }
 
+// Honeypot warning — reuses the rug engine's own sell-side flags (rug-risk-engine.js
+// §2). HONEYPOT_PATTERN = "all buys, zero sells" (strong, cannot exit);
+// POSSIBLE_HONEYPOT / EXTREME_BUY_SKEW = suspicious sell restriction. We surface
+// the engine's matching riskWarning verbatim rather than re-deriving the reason.
+function tmHoneypotBanner(t) {
+    const flags = Array.isArray(t.riskFlags) ? t.riskFlags : [];
+    const warnings = Array.isArray(t.riskWarnings) ? t.riskWarnings : [];
+    const strong = flags.includes('HONEYPOT_PATTERN');
+    const maybe = flags.includes('POSSIBLE_HONEYPOT') || flags.includes('EXTREME_BUY_SKEW');
+    if (!strong && !maybe) return '';
+    // Pull the engine's own sentence for this flag family; fall back to a default.
+    const reason = warnings.find(w => /honeypot|sell|exit|buy skew/i.test(w))
+        || (strong ? 'All buys, zero sells detected — you may not be able to sell.'
+                   : 'Near-zero sell activity — sells may be restricted.');
+    const cls = strong ? 'tm-honeypot tm-honeypot-strong' : 'tm-honeypot tm-honeypot-maybe';
+    const title = strong ? '🍯 HONEYPOT — DO NOT BUY' : '⚠️ POSSIBLE HONEYPOT';
+    const tail = strong
+        ? 'Buyers are trapped: you can buy but likely cannot sell. Avoid this token.'
+        : 'Sells look restricted. Verify you can sell on DexScreener before buying.';
+    return `
+      <div class="${cls}" role="alert">
+        <div class="tm-honeypot-title">${title}</div>
+        <p>${tmEscape(reason)}</p>
+        <p class="tm-honeypot-tail">${tail}</p>
+      </div>`;
+}
+
 function tmRenderAnalysis(data) {
     const t = (data.tokens && data.tokens[0]) || {};
     const tldr = data.tldr || {};
@@ -850,18 +877,23 @@ function tmRenderAnalysis(data) {
     const convCls = conviction == null ? '' : conviction >= 70 ? 'tm-good' : conviction >= 50 ? 'tm-mid' : 'tm-bad';
     const rugCls = rugScore == null ? '' : rugScore < 40 ? 'tm-good' : rugScore < 60 ? 'tm-mid' : 'tm-bad';
     const verdict = tldr.verdict || t.convictionLevel || '—';
+    // A confirmed honeypot means "buy but can't sell" — showing buy-oriented
+    // entry/target levels next to a DO NOT BUY banner is contradictory, so we
+    // suppress the levels block entirely in that case (the banner says it all).
+    const isHoneypot = Array.isArray(t.riskFlags) && t.riskFlags.includes('HONEYPOT_PATTERN');
     const rows = [
         ['ENTRY', tldr.entryMc ? tmFmtMc(tldr.entryMc) + ' MC' : '—'],
         ['TARGET', tldr.targetMc ? tmFmtMc(tldr.targetMc) + ' MC' : '—'],
         ['INVALIDATION', tldr.invalidationMc ? '&lt;' + tmFmtMc(tldr.invalidationMc) + ' MC' : '—'],
     ].map(([k, v]) => `<div class="tm-lvl"><span class="tm-lvl-k">${k}</span><span class="tm-lvl-v">${v}</span></div>`).join('');
     return `
+      ${tmHoneypotBanner(t)}
       <div class="tm-verdict">${tmEscape(verdict)}</div>
       <div class="tm-scores">
         <div class="tm-score ${convCls}"><span class="tm-score-n">${conviction != null ? conviction : '—'}</span><span class="tm-score-l">CONVICTION</span></div>
         <div class="tm-score ${rugCls}"><span class="tm-score-n">${rugScore != null ? rugScore : '—'}</span><span class="tm-score-l">RUG RISK</span></div>
       </div>
-      <div class="tm-levels">${rows}</div>
+      ${isHoneypot ? '' : `<div class="tm-levels">${rows}</div>`}
       <div class="tm-summary">${tmRenderSummary(data.summary || '')}</div>
       <div class="tm-note">Not financial advice. Same grading pipeline as the premium calls.</div>`;
 }

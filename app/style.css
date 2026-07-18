@@ -3672,3 +3672,33 @@ body.tm-lock { overflow: hidden; }
   .tm-chart iframe { min-height: 300px; }
   .tm-analysis { max-height: none; }
 }
+
+/* Honeypot warning — loudest element in the analysis pane. Sits above the
+   verdict so it's the first thing seen. Strong (red) = confirmed pattern;
+   maybe (amber) = suspicious sell restriction. */
+.tm-honeypot {
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid;
+}
+.tm-honeypot p { margin: 4px 0 0; font-size: 12px; line-height: 1.5; }
+.tm-honeypot-title {
+  font-family: 'JetBrains Mono', 'Courier New', monospace;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: .04em;
+}
+.tm-honeypot-tail { font-weight: 600; }
+.tm-honeypot-strong {
+  background: rgba(255, 60, 90, .12);
+  border-color: #ff3c5a;
+  color: #ffb3c0;
+}
+.tm-honeypot-strong .tm-honeypot-title { color: #ff5c7a; }
+.tm-honeypot-maybe {
+  background: rgba(255, 176, 60, .10);
+  border-color: #d9962f;
+  color: #ffd9a3;
+}
+.tm-honeypot-maybe .tm-honeypot-title { color: #ffc65c; }
