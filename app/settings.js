@@ -2,7 +2,6 @@
   let _settingsData = null;
 
   function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;'); }
-  let _creditsData  = null;
   let _subData      = null;
 
   // ── Auth gate ───────────────────────────────────────────────────────────────
@@ -41,13 +40,11 @@
   // ── Data loading ────────────────────────────────────────────────────────────
   async function loadAll() {
     try {
-      const [s, c, sub] = await Promise.all([
+      const [s, sub] = await Promise.all([
         fetch('/api/settings',     { credentials: 'same-origin' }).then(r => r.json()),
-        fetch('/api/credits',      { credentials: 'same-origin' }).then(r => r.json()),
         fetch('/api/subscription', { credentials: 'same-origin' }).then(r => r.json()),
       ]);
       _settingsData = s;
-      _creditsData  = c;
       _subData      = sub;
     } catch {
       toast('Failed to load settings', 'error');
@@ -55,7 +52,6 @@
     }
     renderProfile();
     renderBilling();
-    renderCredits();
     renderJobber();
     renderPreferences();
     initNav();
@@ -70,7 +66,9 @@
       });
     });
     const hash = location.hash.replace('#', '');
-    if (hash) switchSection(hash);
+    // Only honor hashes that map to a real section — a stale bookmark (e.g. the
+    // removed #credits page) would otherwise deselect every section → blank page.
+    if (hash && document.getElementById('section-' + hash)) switchSection(hash);
   }
 
   function switchSection(name) {
@@ -198,12 +196,14 @@
     const isAnnual = !!sub.annualPlan;
     let annual = isAnnual;
 
+    // 3 paid tiers (founder pricing, Jul 2026): $5 / $15 / $20. Annual = 50% off
+    // the monthly total. Whale removed from sale — legacy whale accounts keep
+    // working (server tier logic untouched), it's just no longer offered.
     const plans = [
       { id: 'free',    label: 'Free',    price: 0,  annualPrice: 0,   features: ['10 AI chats/day', 'Basic token feed', 'Pump.fun + DexScreener'] },
-      { id: 'starter', label: 'Starter', price: 9,  annualPrice: 75,  features: ['20 AI chats/day', 'All data sources', 'Job Scanner'] },
-      { id: 'pro',     label: 'Pro',     price: 19, annualPrice: 158, features: ['30 AI chats/day', 'Everything in Starter', 'Priority support'] },
-      { id: 'alpha',   label: 'Alpha',   price: 29, annualPrice: 241, features: ['50 AI chats/day', 'Early-adopter lock', 'All future features'] },
-      { id: 'whale',   label: 'Whale',   price: 49, annualPrice: 406, features: ['Unlimited AI chats', 'Everything in Alpha', 'Priority queue'] },
+      { id: 'starter', label: 'Starter', price: 5,  annualPrice: 30,  features: ['20 AI chats/day', 'All data sources', 'Job Scanner'] },
+      { id: 'pro',     label: 'Pro',     price: 15, annualPrice: 90,  features: ['30 AI chats/day', 'Everything in Starter', 'Priority support'] },
+      { id: 'alpha',   label: 'Alpha',   price: 20, annualPrice: 120, features: ['50 AI chats/day', 'Early-adopter lock', 'All future features'] },
     ];
 
     function trialBadge() {
@@ -250,7 +250,7 @@
               <input type="checkbox" id="annualToggle" ${isAnnual ? 'checked' : ''} />
               <span class="s-switch-track"></span>
             </label>
-            <span class="s-toggle-label">Annual <span class="s-save-pill">2 months free</span></span>
+            <span class="s-toggle-label">Annual <span class="s-save-pill">50% off</span></span>
           </div>
         </div>
         <div class="s-plans-grid" id="plansGrid">${renderCards()}</div>
@@ -286,87 +286,6 @@
         });
       });
     }
-  }
-  function renderCredits() {
-    const c   = _creditsData  || {};
-    const balance   = c.balance   ?? 0;
-    const purchased = c.purchased ?? 0;
-    const total     = balance + purchased;
-    const resetDate = c.resetDate
-      ? new Date(c.resetDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-      : '—';
-
-    const history = (_settingsData && _settingsData.creditHistory) || [];
-
-    const packs = [
-      { credits: 5,  price: 5  },
-      { credits: 15, price: 12 },
-      { credits: 50, price: 35 },
-    ];
-
-    document.getElementById('creditsBody').innerHTML = `
-      <div class="s-card s-credits-hero">
-        <div class="s-credits-balance">${total}</div>
-        <div class="s-credits-label">credits remaining</div>
-        <div class="s-credits-meta">
-          <span>${balance} monthly &nbsp;+&nbsp; ${purchased} purchased</span>
-          <span>Resets <strong>${resetDate}</strong></span>
-        </div>
-      </div>
-
-      <div class="s-card">
-        <h3 style="font-size:14px;font-weight:600;margin-bottom:14px">Buy Credit Packs</h3>
-        <div class="s-packs-grid">
-          ${packs.map(p => `
-            <div class="s-pack-card">
-              <div class="s-pack-credits">${p.credits}</div>
-              <div class="s-pack-label">credits</div>
-              <div class="s-pack-price">$${p.price}</div>
-              <button class="s-btn s-btn-primary s-pack-btn" data-pack="${p.credits}">Buy</button>
-            </div>
-          `).join('')}
-        </div>
-        <p style="color:var(--text-muted);font-size:12px;margin-top:12px">
-          <i class="fa-solid fa-lock" style="margin-right:4px"></i>Payment integration coming soon. Purchased credits never expire.
-        </p>
-      </div>
-
-      <div class="s-card">
-        <h3 style="font-size:14px;font-weight:600;margin-bottom:14px">Credit History</h3>
-        ${history.length === 0
-          ? `<p style="color:var(--text-muted);font-size:14px">No credit usage yet.</p>`
-          : `<table class="s-history-table">
-              <thead><tr><th>Date</th><th>Project</th><th>Action</th></tr></thead>
-              <tbody>
-                ${history.slice(0, 10).map(h => `
-                  <tr>
-                    <td>${new Date(h.ts).toLocaleDateString()}</td>
-                    <td>@${esc(h.projectHandle)}</td>
-                    <td><span class="s-history-tag">${esc(h.action)}</span></td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>`
-        }
-      </div>
-    `;
-
-    document.querySelectorAll('.s-pack-btn').forEach(btn => {
-      btn.addEventListener('click', async () => {
-        const pack = btn.dataset.pack;
-        btn.disabled = true;
-        try {
-          const r = await fetch('/api/credits/purchase', {
-            method: 'POST', credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ pack }),
-          });
-          const d = await r.json();
-          toast(d.message || 'Payment coming soon', 'info');
-        } catch { toast('Payment coming soon', 'info'); }
-        btn.disabled = false;
-      });
-    });
   }
   function renderJobber() {
     const s = _settingsData || {};

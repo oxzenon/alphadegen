@@ -186,9 +186,25 @@ const OPENROUTER_MODELS = (process.env.OPENROUTER_MODELS || '')
 // Validated against the live OpenRouter /models list. :free model IDs churn —
 // if these 400, update via the OPENROUTER_MODELS env (no redeploy of code needed).
 const OPENROUTER_MODELS_DEFAULT = [
+  // ⚠ RETIRES JULY 21 2026 (free variant) — best format adherence of any free
+  // model tested (exact TL;DR echo, no reasoning leak, 262K ctx). After the
+  // retirement it 404s and the chain falls through to deepseek below — prune it then.
+  'tencent/hy3:free',
+  // Designated hy3 successor (founder choice). PAID — no :free variant exists
+  // (~$0.10/M blended ≈ $0.0004/call, needs OpenRouter credit loaded; paid calls
+  // bypass the 50/day free cap). Clean TL;DR echo; reasoning arrives in the
+  // separate `reasoning` field (REASONING_MODEL_RE already covers deepseek).
+  'deepseek/deepseek-v4-flash',
   'meta-llama/llama-3.3-70b-instruct:free',     // matches Groq primary's behaviour
   'qwen/qwen3-next-80b-a3b-instruct:free',      // strong 80B instruct, good format adherence
   'nousresearch/hermes-3-llama-3.1-405b:free',  // heavyweight final fallback
+  // Free pools congest in waves (test-openrouter.js showed all three above
+  // 429ing at once) — a deeper bench keeps the overflow alive. Gemma first
+  // (clean format adherence); nemotrons last (they leak reasoning preamble
+  // inline, which the TL;DR parser tolerates worst).
+  'google/gemma-4-26b-a4b-it:free',
+  'nvidia/nemotron-3-super-120b-a12b:free',
+  'nvidia/nemotron-3-ultra-550b-a55b:free',
 ];
 function getOpenRouterModels() {
   return OPENROUTER_MODELS.length ? OPENROUTER_MODELS : OPENROUTER_MODELS_DEFAULT;
@@ -929,14 +945,13 @@ async function tgPostMilestone({ rec, multiple, currentMc }) {
               : '✅';
   const sym = tgEscapeHtml(rec.symbol || '?');
   const livePnl = tgFormatPnlPct(currentMc / calledMc);
-  const peakMc  = rec.peakMc && rec.peakMc > currentMc ? rec.peakMc : null;
+  // ATH = highest MC seen since the call (falls back to current on fresh runs).
+  const athMc = Math.max(Number(rec.peakMc) || 0, currentMc);
   const text = [
-    `${emoji} <b>$${sym} — ${multiple}x CALL</b>`,
-    `📈 PnL: <b>${livePnl}</b> (${multiple}x from our call)`,
-    `Called at ${tgFormatMc(calledMc)} MC → Now ${tgFormatMc(currentMc)} MC`,
-    peakMc ? `Peak ${tgFormatMc(peakMc)} MC (${tgFormatPnlPct(peakMc / calledMc)})` : null,
+    `${emoji} <b>$${sym}</b> 💰 <b>${livePnl} AFTER CALL</b> (${multiple}x)`,
+    `📊 Call MC: ${tgFormatMc(calledMc)} → ATH: ${tgFormatMc(athMc)} 🏆`,
     rec.ca ? `CA: <code>${tgEscapeHtml(rec.ca)}</code>` : null,
-  ].filter(Boolean).join('\n');
+  ].filter(Boolean).join('\n\n');
 
   // Flex-card image first (branded template + live numbers, caption = the same
   // text). Card render/upload failure falls straight back to the text-only
@@ -2808,6 +2823,68 @@ function buildDevHistoryBlock(t) {
   return `DEV TRACK RECORD (creator wallet's prior pump.fun launches — weight heavily): ${d.rating} — ${d.reason}. Launches: ${d.total}, graduated: ${d.graduated} (${d.graduatedPct}%), dead/abandoned: ${d.dead}, best MC: ${tgFormatMc(d.bestMc)}.`;
 }
 
+// ── OHLCV candles (GeckoTerminal, free, no key) ──────────────────────────────
+// DexScreener's API only gives bucketed % changes — no candles — so real chart
+// reads need GeckoTerminal's OHLCV endpoint (works off the same pairAddress).
+// 40 × 5m candles ≈ 3.3h of structure: enough for swings/S-R on memecoin
+// timeframes. Fail-soft null — the prompt block then says "unavailable" and the
+// AI is explicitly forbidden from inventing chart reads (chart-analyst.md).
+async function fetchOhlcvCandles(pairAddress) {
+  if (!pairAddress) return null;
+  try {
+    const url = `https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(pairAddress)}/ohlcv/minute?aggregate=5&limit=40`;
+    const r = await fetch(url, { timeout: 8000, headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' } });
+    if (!r.ok) return null;
+    const j = await r.json().catch(() => null);
+    const list = j && j.data && j.data.attributes && j.data.attributes.ohlcv_list;
+    if (!Array.isArray(list) || list.length < 3) return null;
+    // API returns newest-first — flip to oldest→newest for natural reading.
+    return list.slice().reverse();
+  } catch (_) {
+    return null;
+  }
+}
+
+// Chart protocol prompt (entry/SL/TP derivation rules) — loaded once, fail-soft.
+let _chartPlaybook = null;
+function getChartPlaybook() {
+  if (_chartPlaybook === null) {
+    try { _chartPlaybook = fs.readFileSync(path.join(__dirname, 'prompts', 'chart-analyst.md'), 'utf8').trim(); }
+    catch (_) { _chartPlaybook = ''; }
+  }
+  return _chartPlaybook;
+}
+
+// Candle block for the AI prompt. Prices are converted to MARKET CAP terms
+// (× fdv/priceUsd) so every level the model reads or quotes is directly in the
+// same units as the TL;DR Entry/Target/Invalidation — no error-prone price→MC
+// arithmetic left to the model.
+function buildCandleBlock(t) {
+  const candles = t && t.ohlcvRaw;
+  const price = Number(t && t.priceUsd) || 0;
+  const mcap = Number(t && (t.fdv || t.marketCap)) || 0;
+  if (!Array.isArray(candles) || candles.length < 3 || !(price > 0) || !(mcap > 0)) {
+    return 'CANDLESTICK DATA: unavailable (pair not chart-indexed yet, or too young). Do NOT invent chart reads — say "chart data unavailable" and use the h1/h6/h24 buckets instead.';
+  }
+  const mcPer = mcap / price;                  // price → MC conversion factor
+  const mc = (v) => tgFormatMc(v * mcPer);
+  let rangeHi = -Infinity, rangeLo = Infinity;
+  const rows = candles.map((c, i) => {
+    const [, o, h, l, cl, vol] = c.map(Number);
+    if (h > rangeHi) rangeHi = h;
+    if (l < rangeLo) rangeLo = l;
+    const mins = (candles.length - 1 - i) * 5;
+    return `  -${String(mins).padStart(3)}m  o:${mc(o)} h:${mc(h)} l:${mc(l)} c:${mc(cl)} vol:${tgFormatMc(vol)}`;
+  });
+  const last = candles[candles.length - 1];
+  return [
+    `CANDLESTICK DATA (5-minute candles, oldest → newest, ALL VALUES IN MARKET CAP TERMS; vol in USD):`,
+    rows.join('\n'),
+    `  Window: ${(candles.length * 5)}m · range high ${mc(rangeHi)} · range low ${mc(rangeLo)} · last close ${mc(Number(last[4]))}`,
+    getChartPlaybook(),
+  ].filter(Boolean).join('\n');
+}
+
 function buildAiPrompt(tokens, query) {
   // Conversational path — no token data, the user is just chatting / asking generally
   if (!Array.isArray(tokens) || tokens.length === 0) {
@@ -3001,6 +3078,8 @@ SOCIAL & LEGITIMACY
   Jupiter Tier: ${jupTier}
   ${t.description ? `Dex Description: "${t.description.slice(0, 280).replace(/\n/g, ' ')}${t.description.length > 280 ? '...' : ''}"` : ''}
 
+${buildCandleBlock(t)}
+
 ${buildLoreIntelBlock(t, { bsr: Number.isFinite(bsrNum) ? bsrNum : (buys > 0 ? 5 : 0), m5: pcM5 != null ? Number(pcM5) : null, h1: pcH1 != null ? Number(pcH1) : null, txs })}
 
 ${buildDevHistoryBlock(t)}`;
@@ -3181,11 +3260,28 @@ async function callGroqCompletion(userContent, systemPromptOverride, opts = {}) 
 // Mirrors callGroqCompletion's interface ({ text, reasoning }) and honours the
 // same opts (temperature, maxTokens, modelOverride). Uses its OWN throttle
 // (openRouterThrottle) — a separate quota pool must not queue behind Groq.
+// Reasoning playbook prepended to every OpenRouter system prompt. The models
+// on this chain rotate (hy3 → deepseek → free bench) and the weaker ones guess
+// when left to hold all 18 contradiction rules at once — the playbook forces
+// the ordered protocol (age→track, override, gate, refute-yourself, coherence)
+// that keeps verdicts evidence-bound. Loaded once; missing file = no-op.
+let _orPlaybook = null;
+function getOpenRouterPlaybook() {
+  if (_orPlaybook === null) {
+    try {
+      _orPlaybook = fs.readFileSync(path.join(__dirname, 'prompts', 'fallback-analyst.md'), 'utf8').trim();
+    } catch (_) { _orPlaybook = ''; }
+  }
+  return _orPlaybook;
+}
+
 async function callOpenRouterCompletion(userContent, systemPromptOverride, opts = {}) {
   const apiKey = getOpenRouterApiKey();
   if (!apiKey) throw new Error('Missing OPENROUTER_API_KEY in backend environment');
 
-  const systemPrompt = systemPromptOverride || buildAiSystemPrompt();
+  const basePrompt = systemPromptOverride || buildAiSystemPrompt();
+  const playbook = getOpenRouterPlaybook();
+  const systemPrompt = playbook ? `${playbook}\n\n---\n\n${basePrompt}` : basePrompt;
   const TIMEOUT_MS = 45000; // OpenRouter free pools can be slower than Groq
   const temperature = Number.isFinite(opts.temperature) ? opts.temperature : 0.3;
   const maxTokens = Number.isFinite(opts.maxTokens) ? opts.maxTokens : 1000;
@@ -3315,7 +3411,11 @@ async function callQwenCompletion(prompt, opts = {}) {
 }
 
 async function callAiCompletion(userContent, opts = {}) {
-  const provider = (process.env.AI_PROVIDER || 'groq').toLowerCase();
+  // Default flipped to openrouter (founder decision, Jul 2026): Groq's per-org
+  // TPM ceiling was the root cause of the offline-mode fallbacks, while the
+  // OpenRouter pool (hy3/deepseek + free bench) proved deeper in practice.
+  // Groq remains the fallback leg — set AI_PROVIDER=groq to flip back anytime.
+  const provider = (process.env.AI_PROVIDER || 'openrouter').toLowerCase();
   const hasQwenKey = !!process.env.QWEN_API_KEY;
   const hasOpenRouter = !!getOpenRouterApiKey();
 
@@ -6113,6 +6213,10 @@ app.post('/api/ai', async (req, res) => {
       rawPairs.sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
       const token = normalizeDexPair(rawPairs[0]);
       const enriched = await enrichToken(token);
+      // Real OHLCV candles for the chart-reading protocol — fetched in parallel
+      // with the lore pull below (no data dependency). Fail-soft null → the
+      // prompt block says "unavailable" and the AI must not invent chart reads.
+      const ohlcvPromise = fetchOhlcvCandles(enriched.pairAddress).catch(() => null);
       // Pull real X lore so the NARRATIVE section can cite the project's own
       // bio + recent tweets + KOL pickups instead of guessing from the ticker.
       // Graceful degrade: any failure leaves narrativeIntel empty and the
@@ -6123,6 +6227,7 @@ app.post('/api/ai', async (req, res) => {
         console.warn('enrichTokenNarrative failed:', err && err.message);
         enriched.narrativeIntel = {};
       }
+      enriched.ohlcvRaw = await ohlcvPromise;
       const annotated = annotateToken(enriched);
       const { summary, reasoning } = await generateAiSummary(
         [annotated],
@@ -6712,7 +6817,9 @@ app.get('/api/subscription', requireAuth, (req, res) => {
 // TODO: integrate Stripe / Solana Pay here.
 app.post('/api/subscription/upgrade', requireAuth, (req, res) => {
   const { tier, annual } = req.body || {};
-  const valid = new Set(['starter', 'pro', 'alpha', 'whale']);
+  // Whale removed from sale (3-tier ladder: starter/pro/alpha). Existing whale
+  // accounts keep their tier — this endpoint only gates NEW upgrade requests.
+  const valid = new Set(['starter', 'pro', 'alpha']);
   if (!valid.has(String(tier))) return res.status(400).json({ error: 'invalid_tier' });
   res.json({ ok: true, message: 'Payment coming soon', requestedTier: tier, annual: !!annual });
 });
@@ -9037,7 +9144,8 @@ async function tgCmdPaper(chatId, user, args) {
       (liveArmed
         ? `Platform live trading is enabled — buys will fire on the next qualifying signal.\n`
         : `(Platform live trading is currently NOT enabled — no live buys will fire until it is, but your setting will already be armed.)\n`) +
-      `\nIf you're sure: <b>/paper off confirm</b>`);
+      `\n👉 If you just want the bot to STOP trading, use /pause instead.\n` +
+      `\nIf you're sure you want REAL-money mode: <b>/paper off confirm</b>`);
     return;
   }
   const on = arg === 'on';
@@ -9437,6 +9545,7 @@ module.exports = app;
 // path without booting the HTTP server or the schedulers.
 module.exports._test = {
   generateAiSummary, buildAiPrompt, buildAiSystemPrompt, detectAnalysisIssues,
+  normalizeDexPair, fetchOhlcvCandles, buildCandleBlock,
   // Auto-trade paper-mode harness hooks (inert in production — same pattern as
   // the AI exports above). Let a local test drive the real buy/monitor/close
   // functions against an in-memory DB. isDbReady reads the live callsDbReady
