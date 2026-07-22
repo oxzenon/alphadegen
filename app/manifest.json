@@ -1,0 +1,16 @@
+{
+  "name": "AlphaDegen — Memecoin Intelligence",
+  "short_name": "AlphaDegen",
+  "description": "Real-time memecoin scanner, AI conviction grading, and smart-money tracking on Solana.",
+  "start_url": "/dashboard",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#071018",
+  "theme_color": "#071018",
+  "icons": [
+    { "src": "/app/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/app/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/app/icons/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

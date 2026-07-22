@@ -102,7 +102,50 @@
 body{
     background: var(--bg-main);
     color: var(--text-main);
-    font-family: Arial, Helvetica, sans-serif;
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+}
+
+/* Score wrap — AI score + caption (used by token cards) */
+.score-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+}
+.score-caption {
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    white-space: nowrap;
+}
+.score-band-high {
+    background: rgba(57, 255, 136, 0.18);
+    color: var(--green-primary);
+    box-shadow: 0 0 12px rgba(57, 255, 136, 0.2);
+}
+.score-band-mid {
+    background: rgba(255, 198, 92, 0.14);
+    color: #ffc65c;
+}
+.score-band-low {
+    background: rgba(255, 92, 122, 0.12);
+    color: #ff7a92;
+}
+
+/* Tap hint on token cards — desktop hidden */
+.token-tap-hint {
+    display: none;
+}
+
+/* Mobile feed strip + hint toast — desktop hidden */
+.feed-strip,
+.feed-hint-toast {
+    display: none;
 }
 
 .logo{
@@ -1188,6 +1231,11 @@ body{
   letter-spacing: 0.06em;
   opacity: 0.5;
   text-transform: uppercase;
+}
+
+.token-stats .metric-value {
+  font-weight: 700;
+  color: var(--text-main);
 }
 
 .token-actions{
@@ -3467,7 +3515,6 @@ body.ai-panel-open .ai-bot {
   .settings-main { padding: 16px; max-width: 100%; }
   .settings-tabs { display: flex; }
 }
-}
 
 /* ═══ TOKEN MODAL — token-card click-through: chart embed + AI grade ════════
    Self-contained overlay (tm-overlay/tm-close) — dashboard has no shared
@@ -3711,4 +3758,665 @@ body.tm-lock { overflow: hidden; }
   line-height: 1.4;
   color: var(--text-muted);
   font-style: italic;
+}
+
+/* ═══ MOBILE V3 — 5-tab bottom nav, AI orb, touch polish, gap fixes ═════════
+   Finishes the mobile v2 layer: bottom nav grows to 5 tabs with the AI chat
+   as the raised center action (web3-app pattern), plus the responsive gaps
+   found in the audit (paywall modal, chat tables, sub-390px modal, jobber
+   chrome) and native-feel touch states. Appended last so it wins ties. */
+
+/* Touch feel — applies at every width (harmless on desktop) */
+* { -webkit-tap-highlight-color: transparent; }
+.token-card:active { transform: scale(.985); transition: transform .08s; }
+.btn:active, .bottom-nav-tab:active, .quick-action-btn:active,
+.suggestion-chip:active, .s-btn:active { transform: scale(.96); filter: brightness(1.15); }
+.ai-body, .tm-analysis, .filter-sheet, .settings-main { overscroll-behavior-y: contain; }
+
+@media (max-width: 768px) {
+  /* 5 tabs need tighter cells than the old 3 */
+  .bottom-nav { padding: 0 2px; }
+  .bottom-nav-tab { min-width: 0; flex: 1; padding: 6px 2px 8px; gap: 3px; }
+  .bottom-nav-tab span { font-size: 9px; letter-spacing: .02em; white-space: nowrap; }
+  .bottom-nav-tab svg { width: 21px; height: 21px; }
+
+  /* AI center tab — raised accent orb */
+  .bottom-nav-ai .bn-ai-orb {
+    display: flex; align-items: center; justify-content: center;
+    width: 42px; height: 42px; margin-top: -18px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--green-primary), var(--green-light, #4ADE80));
+    color: #04120a; font-size: 18px;
+    box-shadow: 0 4px 14px rgba(57, 255, 136, .35), 0 0 0 4px var(--bg-main);
+  }
+  .bottom-nav-ai.active .bn-ai-orb { box-shadow: 0 4px 18px rgba(57, 255, 136, .55), 0 0 0 4px var(--bg-main); }
+  .bottom-nav-ai span:last-child { color: var(--green-primary); }
+
+  /* AI tab replaces the FAB on phones; gear duplicated by the Settings tab */
+  .ai-bot { display: none !important; }
+  .nav-mobile-settings-btn { display: none !important; }
+
+  /* iOS: any input under 16px triggers auto-zoom on focus */
+  input, select, textarea { font-size: 16px !important; }
+
+  /* Paywall / confirm modal (.dm-*) had zero mobile handling */
+  .dm-modal { width: 92vw; max-width: 92vw; padding: 18px 14px; }
+  .dm-packs { grid-template-columns: 1fr !important; gap: 10px; }
+  .dm-modal .s-btn, .dm-modal button { width: 100%; }
+
+  /* Chat tables (dev-launch history) scroll instead of crushing */
+  .dev-launch-table { display: block; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .dev-launch-table table, table.dev-launch-table { min-width: 480px; }
+
+  /* Jobber chrome aligns with the 12px mobile gutter */
+  .jobber-header, .job-filter-bar, .xscan-terms-row, .job-source-filter { padding-left: 12px; padding-right: 12px; }
+  .job-filter-bar input[type="search"], .job-filter-bar input[type="text"] { width: 100%; }
+}
+
+/* Sub-390px: token modal score tiles stack instead of overflowing */
+@media (max-width: 390px) {
+  .tm-scores { flex-wrap: wrap; }
+  .tm-scores .tm-score { flex: 1 1 45%; }
+  .token-modal-head { padding: 12px 48px 12px 14px; }
+  .tm-analysis { padding: 12px; }
+}
+
+/* ═══ MOBILE V4 — Web3-native phone UX ═══════════════════════════════════════
+   Goals: scannable token cards, plain-language chrome, glass bottom nav,
+   full-height token sheet, clear hierarchy (ticker → MC → AI score → risk).
+   Desktop stays untouched; everything here is ≤768px or mobile-only classes. */
+
+.tm-sheet-handle { display: none; }
+
+@media (max-width: 768px) {
+  /* ── Base app chrome ── */
+  body.app-body {
+    background:
+      radial-gradient(120% 60% at 50% -10%, rgba(57, 255, 136, 0.07), transparent 55%),
+      radial-gradient(80% 40% at 100% 20%, rgba(0, 209, 255, 0.04), transparent 50%),
+      var(--bg-main);
+  }
+
+  /* Fixed top stack: navbar 56 + stats ~56 + feed strip ~40 */
+  .navbar {
+    background: rgba(11, 22, 34, 0.92) !important;
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid rgba(57, 255, 136, 0.08);
+    padding-top: env(safe-area-inset-top, 0px);
+    height: calc(56px + env(safe-area-inset-top, 0px));
+    min-height: calc(56px + env(safe-area-inset-top, 0px));
+  }
+
+  .stats-mobile {
+    top: calc(56px + env(safe-area-inset-top, 0px));
+    background: rgba(11, 22, 34, 0.94) !important;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    padding: 8px 14px 10px !important;
+    gap: 6px !important;
+  }
+
+  .stats-mobile .stats-box {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.05);
+    border-radius: 12px;
+    padding: 8px 6px 7px;
+  }
+
+  .stats-mobile .stat-value {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 1.15rem !important;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+
+  .stats-mobile .stat-value.green {
+    color: var(--green-primary);
+    text-shadow: 0 0 12px rgba(57, 255, 136, 0.35);
+  }
+
+  .stats-mobile .stat-icon {
+    font-size: 0.62rem !important;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted) !important;
+    margin-top: 3px !important;
+  }
+
+  /* Live pulse on logo subtitle */
+  .live-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--green-primary);
+    box-shadow: 0 0 0 0 rgba(57, 255, 136, 0.55);
+    animation: livePulse 1.8s ease-out infinite;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  @keyframes livePulse {
+    0%   { box-shadow: 0 0 0 0 rgba(57, 255, 136, 0.55); }
+    70%  { box-shadow: 0 0 0 7px rgba(57, 255, 136, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(57, 255, 136, 0); }
+  }
+
+  .nav-mobile-logo-text small {
+    display: flex;
+    align-items: center;
+    font-family: 'Inter', system-ui, sans-serif;
+  }
+
+  /* ── Feed context strip ── */
+  .feed-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    position: fixed;
+    top: calc(56px + 62px + env(safe-area-inset-top, 0px));
+    left: 0;
+    right: 0;
+    z-index: 998;
+    padding: 8px 14px;
+    background: rgba(8, 19, 29, 0.96);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+  }
+
+  .feed-strip-inner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .feed-strip-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(57, 255, 136, 0.1);
+    border: 1px solid rgba(57, 255, 136, 0.28);
+    color: var(--green-primary);
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .feed-strip-pill i { font-size: 0.72rem; }
+
+  body.src-pump .feed-strip-pill {
+    background: rgba(255, 140, 0, 0.12);
+    border-color: rgba(255, 140, 0, 0.35);
+    color: #ffb347;
+  }
+  body.src-xjob .feed-strip-pill {
+    background: rgba(0, 209, 255, 0.1);
+    border-color: rgba(0, 209, 255, 0.3);
+    color: var(--cyan);
+  }
+
+  .feed-strip-desc {
+    font-size: 0.75rem;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .feed-strip-hint {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    font-size: 14px;
+  }
+  .feed-strip-hint:active {
+    background: rgba(57, 255, 136, 0.1);
+    color: var(--green-primary);
+  }
+
+  .feed-hint-toast {
+    display: block;
+    position: fixed;
+    left: 14px;
+    right: 14px;
+    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    z-index: 2500;
+    padding: 14px 16px;
+    border-radius: 14px;
+    background: #0e1c29;
+    border: 1px solid rgba(57, 255, 136, 0.28);
+    color: var(--text-main);
+    font-size: 0.88rem;
+    line-height: 1.45;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+    opacity: 0;
+    transform: translateY(10px);
+    transition: opacity 220ms ease, transform 220ms ease;
+    pointer-events: none;
+  }
+  .feed-hint-toast.show {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  /* Main content clears fixed top stack + bottom nav */
+  .main-content {
+    padding-top: calc(56px + 62px + 44px + env(safe-area-inset-top, 0px) + 12px) !important;
+    padding-left: 12px !important;
+    padding-right: 12px !important;
+    padding-bottom: calc(88px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  /* ── Token cards — web3 degen scannable ── */
+  .tokens-grid {
+    gap: 10px !important;
+  }
+
+  .token-card {
+    padding: 14px 14px 12px !important;
+    border-radius: 16px !important;
+    background:
+      linear-gradient(165deg, rgba(18, 32, 46, 0.95), rgba(11, 22, 34, 0.98));
+    border: 1px solid rgba(255, 255, 255, 0.07) !important;
+    box-shadow:
+      0 0 0 1px rgba(0, 0, 0, 0.25),
+      0 8px 24px rgba(0, 0, 0, 0.28);
+    gap: 10px !important;
+  }
+
+  .token-card-clickable:active {
+    border-color: rgba(57, 255, 136, 0.35) !important;
+    box-shadow: 0 0 0 1px rgba(57, 255, 136, 0.15), 0 8px 28px rgba(0, 0, 0, 0.35);
+  }
+
+  .token-image {
+    width: 48px !important;
+    height: 48px !important;
+    min-width: 48px !important;
+    border-radius: 12px !important;
+    border: 1.5px solid rgba(57, 255, 136, 0.2) !important;
+  }
+
+  .token-name {
+    font-size: 0.98rem !important;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .token-meta {
+    gap: 6px !important;
+    font-size: 0.72rem !important;
+  }
+
+  .token-time {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    color: var(--text-muted);
+    font-size: 0.7rem;
+  }
+
+  .risk-pill {
+    border-radius: 6px !important;
+    padding: 2px 7px !important;
+    font-size: 10px !important;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+  }
+
+  .score-badge {
+    min-width: 48px !important;
+    padding: 7px 10px !important;
+    border-radius: 12px !important;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 1.05rem !important;
+    font-weight: 700;
+  }
+
+  .score-badge-too-new {
+    font-size: 0.65rem !important;
+    min-width: 58px !important;
+    letter-spacing: 0.04em;
+  }
+
+  /* Metric strip as 3 equal tiles */
+  .token-stats {
+    display: grid !important;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px !important;
+    padding: 8px;
+    background: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.04);
+    border-radius: 12px;
+  }
+
+  .token-stats .metric {
+    display: flex !important;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px !important;
+    min-width: 0;
+  }
+
+  .token-stats .metric-label {
+    font-size: 9px !important;
+    letter-spacing: 0.1em;
+    opacity: 0.55;
+  }
+
+  .token-stats .metric-value {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--text-main);
+    letter-spacing: -0.02em;
+  }
+
+  .token-tap-hint {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: rgba(57, 255, 136, 0.7);
+    letter-spacing: 0.02em;
+    padding: 2px 0 0;
+  }
+  .token-tap-hint i { font-size: 0.72rem; }
+
+  /* Actions: icon socials + primary Copy CA */
+  .token-actions {
+    gap: 6px !important;
+    flex-wrap: nowrap;
+  }
+
+  .token-actions .btn {
+    min-height: 40px;
+    border-radius: 10px !important;
+    padding: 8px 10px !important;
+    font-size: 0.78rem !important;
+    font-weight: 600;
+  }
+
+  /* Social buttons: icon-only to save space */
+  .token-actions .btn:not(.btn-copy-ca) .btn-label,
+  .token-actions a.btn {
+    /* keep icons; shorten labels via CSS when text nodes exist after icons */
+  }
+
+  .token-actions .btn-copy-ca {
+    flex: 1;
+    justify-content: center;
+    background: linear-gradient(135deg, rgba(57, 255, 136, 0.18), rgba(57, 255, 136, 0.08));
+    border-color: rgba(57, 255, 136, 0.4) !important;
+    color: var(--green-primary) !important;
+  }
+  .token-actions .btn-copy-ca.copied {
+    background: rgba(57, 255, 136, 0.22);
+    color: #fff !important;
+  }
+
+  /* Hide long social labels on very small widths — keep icons */
+  .token-actions a.btn {
+    min-width: 40px;
+    justify-content: center;
+    font-size: 0 !important; /* hide text nodes */
+    gap: 0 !important;
+  }
+  .token-actions a.btn i {
+    font-size: 0.95rem !important;
+  }
+
+  /* ── Bottom nav glass dock ── */
+  .bottom-nav {
+    height: 64px !important;
+    background: rgba(8, 19, 29, 0.94) !important;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-top: 1px solid rgba(57, 255, 136, 0.1) !important;
+    box-shadow: 0 -8px 32px rgba(0, 0, 0, 0.45) !important;
+    padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+  }
+
+  .bottom-nav-tab span {
+    font-size: 10px !important;
+    font-weight: 600;
+  }
+
+  .bottom-nav-ai .bn-ai-orb {
+    width: 46px !important;
+    height: 46px !important;
+    margin-top: -20px !important;
+    font-size: 19px !important;
+    box-shadow:
+      0 4px 18px rgba(57, 255, 136, 0.45),
+      0 0 0 4px rgba(7, 16, 24, 0.95) !important;
+  }
+
+  /* ── Filter sheet polish ── */
+  .filter-sheet {
+    background: #0b1622 !important;
+    border-top: 1px solid rgba(57, 255, 136, 0.12) !important;
+    border-radius: 20px 20px 0 0 !important;
+  }
+
+  /* ── AI chat sheet ── */
+  .ai-popup {
+    border-radius: 22px 22px 0 0 !important;
+    background: #0b1622 !important;
+    border-top: 1px solid rgba(57, 255, 136, 0.18) !important;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px)) !important;
+    max-height: calc(100dvh - 64px - env(safe-area-inset-bottom, 0px) - 8px) !important;
+  }
+
+  .ai-header {
+    background: linear-gradient(180deg, rgba(57, 255, 136, 0.08), transparent);
+  }
+
+  .ai-empty-state h4 {
+    font-size: 1.05rem;
+  }
+  .ai-empty-state p {
+    color: var(--text-muted);
+    font-size: 0.88rem;
+  }
+  .quick-action-btn {
+    min-height: 40px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+
+  /* ── Token modal as full-height bottom sheet ── */
+  .tm-overlay {
+    align-items: flex-end !important;
+    justify-content: stretch !important;
+    padding: 0 !important;
+    background: rgba(0, 0, 0, 0.72) !important;
+    z-index: 2000 !important;
+  }
+
+  .token-modal {
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: min(94dvh, 94vh) !important;
+    border-radius: 20px 20px 0 0 !important;
+    border-left: none !important;
+    border-right: none !important;
+    border-bottom: none !important;
+    border-top: 1px solid rgba(57, 255, 136, 0.15) !important;
+    animation: tmSheetUp 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes tmSheetUp {
+    from { transform: translateY(24px); opacity: 0.6; }
+    to   { transform: translateY(0); opacity: 1; }
+  }
+
+  .tm-sheet-handle {
+    display: block;
+    width: 36px;
+    height: 4px;
+    border-radius: 2px;
+    background: rgba(255, 255, 255, 0.2);
+    margin: 8px auto 0;
+    flex-shrink: 0;
+  }
+
+  .tm-close {
+    width: 40px !important;
+    height: 40px !important;
+    top: 14px !important;
+    right: 12px !important;
+    border-radius: 12px !important;
+    background: rgba(255, 255, 255, 0.05) !important;
+    font-size: 20px !important;
+  }
+
+  .token-modal-head {
+    padding: 10px 52px 12px 16px !important;
+  }
+
+  .tm-sym {
+    font-size: 1.15rem !important;
+  }
+
+  .tm-tag {
+    font-size: 9px !important;
+  }
+
+  .tm-chart {
+    min-height: 280px !important;
+  }
+  .tm-chart iframe {
+    min-height: 280px !important;
+  }
+
+  .tm-analysis {
+    padding: 14px 14px calc(20px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .tm-score-n {
+    font-size: 1.35rem !important;
+  }
+
+  /* Loading / empty states */
+  .loading-container,
+  .error-container {
+    padding: 48px 16px !important;
+  }
+
+  .loading-container div:not(.loading-spinner) {
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+  }
+
+  /* Jobber mobile */
+  .jobber-header {
+    border-radius: 14px !important;
+    background: linear-gradient(135deg, rgba(0, 209, 255, 0.08), rgba(57, 255, 136, 0.04)) !important;
+  }
+}
+
+/* Settings mobile polish */
+@media (max-width: 768px) {
+  .settings-page {
+    background:
+      radial-gradient(100% 50% at 50% 0%, rgba(57, 255, 136, 0.06), transparent 50%),
+      var(--bg-main);
+  }
+
+  .settings-main {
+    padding: 14px 14px calc(28px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+
+  .settings-mobile-bar {
+    padding: 4px 0 8px;
+  }
+
+  .settings-mobile-back {
+    font-size: 14px !important;
+    font-weight: 600;
+    min-height: 40px;
+  }
+
+  .settings-mobile-logout {
+    min-height: 40px;
+    border-radius: 10px !important;
+  }
+
+  .settings-tabs {
+    gap: 8px !important;
+    padding-bottom: 16px !important;
+    margin: 0 -2px;
+  }
+
+  .settings-tab {
+    padding: 10px 16px !important;
+    border-radius: 999px !important;
+    font-size: 13px !important;
+    font-weight: 600;
+    min-height: 40px;
+  }
+
+  .settings-section-title {
+    font-size: 1.25rem !important;
+    margin-bottom: 16px !important;
+  }
+
+  .s-card {
+    padding: 16px !important;
+    border-radius: 14px !important;
+    background: rgba(11, 22, 34, 0.9);
+  }
+
+  .s-btn {
+    min-height: 44px;
+    border-radius: 12px !important;
+    width: 100%;
+  }
+
+  .s-row {
+    flex-direction: column;
+    align-items: stretch !important;
+  }
+
+  .s-toast {
+    left: 14px !important;
+    right: 14px !important;
+    bottom: calc(18px + env(safe-area-inset-bottom, 0px)) !important;
+    text-align: center;
+  }
+
+  .s-source-option {
+    min-height: 48px;
+    border-radius: 12px !important;
+  }
+}
+
+/* Prefer dynamic viewport height where supported */
+@supports (height: 100dvh) {
+  @media (max-width: 768px) {
+    .ai-popup {
+      max-height: calc(100dvh - 64px - env(safe-area-inset-bottom, 0px) - 8px) !important;
+    }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot { animation: none; }
+  .token-modal { animation: none !important; }
 }

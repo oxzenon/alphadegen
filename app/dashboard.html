@@ -2,13 +2,26 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- viewport-fit=cover activates env(safe-area-inset-*) on iOS — the
+         bottom-nav/sheet safe-area CSS resolves to 0 without it. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>AlphaDegens | A web3 hub where memecoin trader and web3 jobber meet.</title>
     <link rel="icon" type="image/png" href="/img/alpha-icon.png">
-    <link rel="stylesheet"  type="text/css"   href="/app/style.css?v=2">
+    <!-- PWA install layer (no service worker — install experience only) -->
+    <link rel="manifest" href="/app/manifest.json">
+    <meta name="theme-color" content="#071018">
+    <link rel="apple-touch-icon" href="/app/icons/icon-192.png">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="AlphaDegen">
+    <!-- Web3 UI fonts: Inter for UI, JetBrains Mono for tickers/scores -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet"  type="text/css"   href="/app/style.css?v=4">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
 </head>
-<body>
+<body class="app-body">
     <!-- Sidebar Overlay -->
     <div class="sidebar-overlay" id="sidebarOverlay"></div>
 
@@ -142,14 +155,17 @@
             <img src="/img/logo.png" alt="AlphaDegen" style="height: 32px; width: auto;">
             <div class="nav-mobile-logo-text">
                 <strong>Alpha<span>Degen</span></strong>
-                <small>DexScreener · Live</small>
+                <small id="navMobileSourceLabel">
+                    <span class="live-dot" aria-hidden="true"></span>
+                    <span data-source-label>DexScreener · Live</span>
+                </small>
             </div>
         </div>
 
         <!-- search bar -->
         <div class="search">
             <span class="search-icon">🔍</span>
-            <input type="text" placeholder="Search tokens..." id="navSearchInput" />
+            <input type="text" placeholder="Search ticker or paste CA..." id="navSearchInput" enterkeyhint="search" autocomplete="off" />
         </div>
 
         <!-- Mobile-only search trigger (right) -->
@@ -173,30 +189,47 @@
         </div>
     </nav>
 
-    <!-- Mobile-only stats row (shown below navbar on small screens) -->
-    <div class="stats-mobile">
-        <div class="stats-box">
+    <!-- Mobile-only stats + feed context (shown below navbar on small screens) -->
+    <div class="stats-mobile" id="statsMobile">
+        <div class="stats-box" title="Tokens currently in the feed">
             <div class="stat-value" data-stat="total">0</div>
-            <div class="stat-icon">TOTAL</div>
+            <div class="stat-icon">In feed</div>
         </div>
-        <div class="stats-box">
+        <div class="stats-box" title="Tokens scoring high conviction">
             <div class="stat-value green" data-stat="high">0</div>
-            <div class="stat-icon">HIGH</div>
+            <div class="stat-icon">High AI</div>
         </div>
-        <div class="stats-box">
+        <div class="stats-box" title="New tokens arriving per minute">
             <div class="stat-value" data-stat="per-min">0</div>
-            <div class="stat-icon">Ø/MIN</div>
+            <div class="stat-icon">Per min</div>
         </div>
     </div>
 
+    <!-- Mobile feed context strip — plain language for which mode you're in -->
+    <div class="feed-strip" id="feedStrip" aria-live="polite">
+        <div class="feed-strip-inner">
+            <span class="feed-strip-pill" id="feedStripPill">
+                <i class="fa-solid fa-chart-line" aria-hidden="true"></i>
+                <span id="feedStripTitle">DexScreener</span>
+            </span>
+            <span class="feed-strip-desc" id="feedStripDesc">Live pairs · AI-scored</span>
+        </div>
+        <button type="button" class="feed-strip-hint" id="feedStripHint" aria-label="What am I looking at?">
+            <i class="fa-regular fa-circle-question"></i>
+        </button>
+    </div>
+
     <!-- Main content -->
-     <div class="main-content">
+     <div class="main-content" id="mainContent">
 
      </div>
 
-    <!-- Mobile-only bottom navigation (hidden on desktop via CSS) -->
-    <nav class="bottom-nav" id="bottomNav" aria-label="Data source">
-        <button class="bottom-nav-tab" data-source="pump" type="button" aria-label="Pump.fun">
+    <!-- Mobile-only bottom navigation (hidden on desktop via CSS).
+         5 tabs: two token sources, AI (center, accent-raised — the core paid
+         action gets the thumb spot), Jobs, Settings. Source tabs reuse
+         setSource(); the AI tab toggles the chat bottom sheet. -->
+    <nav class="bottom-nav" id="bottomNav" aria-label="App navigation">
+        <button class="bottom-nav-tab" data-source="pump" type="button" aria-label="Pump.fun tokens">
             <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                 <mask id="bnPumpMask">
                     <rect width="24" height="24" fill="white"/>
@@ -207,23 +240,33 @@
                 <rect x="2" y="7" width="20" height="10" rx="5"
                       fill="currentColor" mask="url(#bnPumpMask)" />
             </svg>
-            <span>Pump.fun</span>
+            <span>Pump</span>
         </button>
-        <button class="bottom-nav-tab" data-source="dex" type="button" aria-label="DexScreener">
+        <button class="bottom-nav-tab" data-source="dex" type="button" aria-label="DexScreener pairs">
             <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor" aria-hidden="true">
                 <rect x="6" y="5" width="1.5" height="14" />
                 <rect x="4" y="9" width="5.5" height="7" rx="0.5" />
                 <rect x="15" y="3" width="1.5" height="18" />
                 <rect x="13" y="6" width="5.5" height="10" rx="0.5" />
             </svg>
-            <span>DexScreener</span>
+            <span>Dex</span>
         </button>
-        <button class="bottom-nav-tab" data-source="xjob" type="button" aria-label="Job Scanner">
+        <button class="bottom-nav-tab bottom-nav-ai" id="bottomNavAi" type="button" aria-label="Alpha AI chat">
+            <span class="bn-ai-orb"><i class="fa-solid fa-robot" aria-hidden="true"></i></span>
+            <span>AI</span>
+        </button>
+        <button class="bottom-nav-tab" data-source="xjob" type="button" aria-label="Web3 job scanner">
             <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor" aria-hidden="true">
                 <path d="M10 2h4a2 2 0 0 1 2 2v2h4a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4V4a2 2 0 0 1 2-2zm4 4V4h-4v2h4zM4 8v11h16V8H4z"/>
             </svg>
             <span>Jobs</span>
         </button>
+        <a class="bottom-nav-tab" href="/settings" aria-label="Settings">
+            <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="currentColor" aria-hidden="true">
+                <path d="M12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7zm7.43-2.53c.04-.32.07-.64.07-.97s-.03-.66-.07-.97l2.11-1.65a.5.5 0 0 0 .12-.64l-2-3.46a.5.5 0 0 0-.61-.22l-2.49 1a7.3 7.3 0 0 0-1.68-.98l-.38-2.65A.49.49 0 0 0 14 2h-4a.49.49 0 0 0-.49.42l-.38 2.65c-.61.25-1.17.59-1.69.98l-2.49-1a.5.5 0 0 0-.6.22l-2 3.46a.5.5 0 0 0 .12.64l2.11 1.65c-.04.31-.07.64-.07.97s.03.65.07.97l-2.11 1.65a.5.5 0 0 0-.12.64l2 3.46c.14.24.42.34.66.22l2.49-1c.52.39 1.08.73 1.69.98l.38 2.65c.04.24.24.42.49.42h4c.25 0 .46-.18.49-.42l.38-2.65c.61-.25 1.17-.59 1.68-.98l2.49 1c.24.12.52.02.66-.22l2-3.46a.5.5 0 0 0-.12-.64l-2.11-1.65z"/>
+            </svg>
+            <span>You</span>
+        </a>
     </nav>
 
     <!-- FLOAT AI BUTTON -->
@@ -262,7 +305,7 @@
     </div>
 
     <div class="ai-input">
-        <input type="text" id="aiText" placeholder="Ask anything or paste a CA..." />
+        <input type="text" id="aiText" placeholder="Ask anything or paste a CA..." enterkeyhint="send" />
         <button id="sendAi" aria-label="Send">
             <i class="fa-solid fa-paper-plane"></i>
         </button>
@@ -324,6 +367,19 @@
                  </div>
              </section>
 
+             <!-- Mobile has no desktop Pause button — live refresh control lives here -->
+             <section class="fs-section">
+                 <h4>Live feed</h4>
+                 <div class="fs-toggle-row">
+                     <span>Pause auto-refresh</span>
+                     <label class="fs-switch">
+                         <input id="fsTogglePause" type="checkbox" />
+                         <span class="fs-slider"></span>
+                     </label>
+                 </div>
+                 <p class="fs-section-hint">Stops the 30s feed refresh so you can read without cards jumping.</p>
+             </section>
+
              <section class="fs-section fs-skills-section">
                  <h4>My Skills</h4>
                  <p class="fs-section-hint">Used by the AI in Job Scanner mode to tailor pitches to your strengths.</p>
@@ -342,6 +398,7 @@
          pipeline as the AI chat CA lookup). Filled by script.js openTokenModal. -->
     <div class="tm-overlay" id="tokenModal" aria-hidden="true">
       <div class="token-modal" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle">
+        <div class="tm-sheet-handle" aria-hidden="true"></div>
         <button class="tm-close" id="tokenModalClose" aria-label="Close token details">×</button>
         <div class="token-modal-head">
           <span class="tm-sym" id="tokenModalTitle">$—</span>
@@ -354,6 +411,6 @@
       </div>
     </div>
 
-    <script src="/app/script.js?v=2"></script>
+    <script src="/app/script.js?v=4"></script>
 </body>
 </html>

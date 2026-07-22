@@ -428,17 +428,25 @@ function stopAutoRefresh() {
     console.log('Auto-refresh stopped');
 }
 
-// PAUSE/RESUME BUTTON
-const pauseBtn = document.querySelector('.pause-resume-btn');
-if (pauseBtn) {
-    pauseBtn.addEventListener('click', () => {
-        isPaused = !isPaused;
+// PAUSE/RESUME — single source of truth for desktop button + mobile filter sheet
+function setPaused(next) {
+    isPaused = !!next;
+    const pauseBtn = document.querySelector('.pause-resume-btn');
+    if (pauseBtn) {
         pauseBtn.textContent = isPaused ? 'Resume' : 'Pause';
         pauseBtn.style.background = isPaused ? 'var(--green-dark)' : 'var(--button-bg)';
         pauseBtn.style.color = isPaused ? 'var(--green-primary)' : 'var(--text-secondary)';
-        updateRefreshTimer();
-        console.log(isPaused ? 'Paused auto-refresh' : 'Resumed auto-refresh');
-    });
+    }
+    // Keep the filter-sheet toggle in sync (mobile has no desktop Pause button)
+    const fsPause = document.getElementById('fsTogglePause');
+    if (fsPause && fsPause.checked !== isPaused) fsPause.checked = isPaused;
+    try { updateRefreshTimer(); } catch (_) {}
+    console.log(isPaused ? 'Paused auto-refresh' : 'Resumed auto-refresh');
+}
+
+const pauseBtn = document.querySelector('.pause-resume-btn');
+if (pauseBtn) {
+    pauseBtn.addEventListener('click', () => setPaused(!isPaused));
 }
 
 // DATA SOURCE SWITCHING (pump.fun <-> DexScreener <-> X Job Scanner)
@@ -446,11 +454,60 @@ const pumpBtn = document.querySelector('.pump-btn');
 const dexBtn = document.querySelector('.dex-btn');
 const xjobBtn = document.querySelector('.xjob-btn');
 
+/** Human labels for each feed — used by mobile feed strip + logo subtitle. */
+const SOURCE_UI = {
+    pump: {
+        title: 'Pump.fun',
+        short: 'Pump.fun · Live',
+        desc: 'Fresh launches · 0–60s window',
+        icon: 'fa-solid fa-rocket',
+        hint: 'Pump.fun shows brand-new memecoins as they launch. Scores can be thin early — wait for real volume before apeing.',
+    },
+    dex: {
+        title: 'DexScreener',
+        short: 'DexScreener · Live',
+        desc: 'Live pairs · AI-scored',
+        icon: 'fa-solid fa-chart-line',
+        hint: 'DexScreener is the live pair feed with AI conviction scores. Tap any card for chart + full AI grade. Green score = higher conviction.',
+    },
+    xjob: {
+        title: 'Job Scanner',
+        short: 'Jobs · Live',
+        desc: 'Web3 gigs · X · LinkedIn',
+        icon: 'fa-solid fa-briefcase',
+        hint: 'Job Scanner finds web3 roles and shill/mod gigs. Set your skills in Filters so Alpha AI can draft tailored pitches.',
+    },
+};
+
+function updateFeedChrome(src) {
+    const ui = SOURCE_UI[src] || SOURCE_UI.dex;
+
+    const pillTitle = document.getElementById('feedStripTitle');
+    const pillDesc = document.getElementById('feedStripDesc');
+    const pill = document.getElementById('feedStripPill');
+    if (pillTitle) pillTitle.textContent = ui.title;
+    if (pillDesc) pillDesc.textContent = ui.desc;
+    if (pill) {
+        const icon = pill.querySelector('i');
+        if (icon) icon.className = ui.icon;
+        pill.dataset.source = src;
+    }
+
+    document.querySelectorAll('[data-source-label]').forEach((el) => {
+        el.textContent = ui.short;
+    });
+
+    // Body class lets CSS tint the feed strip per mode
+    document.body.classList.remove('src-pump', 'src-dex', 'src-xjob');
+    document.body.classList.add('src-' + src);
+}
+
 function applySourceActive(src){
     if(pumpBtn) pumpBtn.classList.toggle('active', src === 'pump');
     if(dexBtn) dexBtn.classList.toggle('active', src === 'dex');
     if(xjobBtn) xjobBtn.classList.toggle('active', src === 'xjob');
     try { localStorage.setItem('alpha_data_source', src); } catch(e) {}
+    try { updateFeedChrome(src); } catch (_) {}
     // notify other parts of the app
     window.dispatchEvent(new CustomEvent('alpha:sourceChanged', { detail: { source: src } }));
 }
@@ -573,6 +630,9 @@ setTimeout(() => {
 function renderTokens(items){
     const main = document.querySelector('.main-content');
     if(!main) return;
+    // Auto-refresh rebuilds the whole grid via innerHTML — keep the user's
+    // scroll position so the feed doesn't jump back to the top every 30s.
+    const savedScrollY = window.scrollY || window.pageYOffset || 0;
     main.innerHTML = '';
     const grid = document.createElement('div');
     grid.className = 'tokens-grid';
@@ -672,20 +732,35 @@ function renderTokens(items){
         headerLeft.appendChild(title);
         header.appendChild(headerLeft);
 
-        // Score badge — TOO_NEW gets a neutral pill instead of a misleading number
+        // Score badge — wrap in .score-wrap so mobile can show "AI score" caption
+        const scoreWrap = document.createElement('div');
+        scoreWrap.className = 'score-wrap';
         if (it.convictionLevel === 'TOO_NEW') {
             const sb = document.createElement('div');
             sb.className = 'score-badge score-badge-too-new';
             sb.textContent = 'TOO NEW';
             sb.title = 'Not enough trading activity to score yet';
-            header.appendChild(sb);
+            scoreWrap.appendChild(sb);
+            const cap = document.createElement('span');
+            cap.className = 'score-caption';
+            cap.textContent = 'wait for trades';
+            scoreWrap.appendChild(cap);
         } else if (typeof it.score === 'number' && it.score > 0) {
             const sb = document.createElement('div');
-            sb.className = 'score-badge';
+            // Tint badge by conviction band so mobile users read score at a glance
+            let band = 'mid';
+            if (it.score >= 70) band = 'high';
+            else if (it.score < 40) band = 'low';
+            sb.className = 'score-badge score-band-' + band;
             sb.textContent = it.score;
             sb.title = `Conviction Score: ${it.score}/100`;
-            header.appendChild(sb);
+            scoreWrap.appendChild(sb);
+            const cap = document.createElement('span');
+            cap.className = 'score-caption';
+            cap.textContent = 'AI score';
+            scoreWrap.appendChild(cap);
         }
+        if (scoreWrap.childNodes.length) header.appendChild(scoreWrap);
 
         card.appendChild(header);
 
@@ -738,12 +813,12 @@ function renderTokens(items){
             actions.appendChild(btn);
         }
 
-        // Copy CA button — always present
+        // Copy CA button — always present; primary action on mobile
         const fullCa = it.baseTokenAddress || it.pairAddress || '';
         const btnCopy = document.createElement('button');
-        btnCopy.className = 'btn btn-sm';
+        btnCopy.className = 'btn btn-sm btn-copy-ca';
         btnCopy.dataset.ca = fullCa;
-        btnCopy.innerHTML = '<i class="fa-solid fa-clipboard"></i> Copy CA';
+        btnCopy.innerHTML = '<i class="fa-solid fa-clipboard"></i> <span class="btn-label">Copy CA</span>';
         btnCopy.addEventListener('click', async () => {
             const ca = btnCopy.dataset.ca;
             if (!ca) return;
@@ -760,8 +835,12 @@ function renderTokens(items){
                     document.execCommand('copy');
                     document.body.removeChild(ta);
                 }
-                btnCopy.innerHTML = '<i class="fa-solid fa-check"></i> Copied!';
-                setTimeout(() => { btnCopy.innerHTML = '<i class="fa-solid fa-clipboard"></i> Copy CA'; }, 2000);
+                btnCopy.innerHTML = '<i class="fa-solid fa-check"></i> <span class="btn-label">Copied!</span>';
+                btnCopy.classList.add('copied');
+                setTimeout(() => {
+                    btnCopy.innerHTML = '<i class="fa-solid fa-clipboard"></i> <span class="btn-label">Copy CA</span>';
+                    btnCopy.classList.remove('copied');
+                }, 2000);
             } catch (e) {
                 console.error('Copy CA failed', e);
             }
@@ -769,6 +848,12 @@ function renderTokens(items){
         actions.appendChild(btnCopy);
 
         card.appendChild(actions);
+
+        // Mobile-friendly tap affordance (hidden on desktop via CSS)
+        const tapHint = document.createElement('div');
+        tapHint.className = 'token-tap-hint';
+        tapHint.innerHTML = '<i class="fa-solid fa-chart-area" aria-hidden="true"></i> Tap for chart + AI grade';
+        card.appendChild(tapHint);
 
         // Whole card opens the chart + AI-grade modal; taps on the card's own
         // buttons/links (socials, Copy CA) keep their behavior.
@@ -787,6 +872,12 @@ function renderTokens(items){
     });
 
     main.appendChild(grid);
+    // Restore after layout so scrollY isn't clamped against a still-empty page
+    if (savedScrollY > 0) {
+        requestAnimationFrame(() => {
+            window.scrollTo(0, savedScrollY);
+        });
+    }
 }
 
 /* ═══ TOKEN MODAL — chart embed + AI grading ═══════════════════════════════
@@ -1003,29 +1094,38 @@ function openAiPanel() {
     // 1. Show panel
     aiPopup.classList.add("active");
     document.body.classList.add("ai-panel-open");
+    // Mirror open state on the bottom-nav AI tab (mobile)
+    document.getElementById("bottomNavAi")?.classList.add("active");
 
     // 2. Hide FAB (CSS handles it via body.ai-panel-open, JS is backup)
     aiBot.style.opacity = "0";
     aiBot.style.pointerEvents = "none";
 
     // 3. Tablet + mobile: add backdrop (desktop: overlay only, no layout shift)
-    if (!isAiDesktop()) {
-        let bd = document.getElementById("aiBackdrop");
-        if (!bd) {
-            bd = document.createElement("div");
-            bd.id = "aiBackdrop";
-            bd.addEventListener("click", closeAiPanel);
-            document.body.appendChild(bd);
-        }
-        bd.offsetHeight; // force reflow
-        bd.classList.add("active");
+    ensureAiBackdrop();
+}
+
+// Backdrop lives only on tablet/mobile widths. Split out so both openAiPanel
+// and the resize handler can call it (fixes: shrinking desktop→mobile with the
+// panel open used to leave it backdrop-less).
+function ensureAiBackdrop() {
+    if (isAiDesktop()) return;
+    let bd = document.getElementById("aiBackdrop");
+    if (!bd) {
+        bd = document.createElement("div");
+        bd.id = "aiBackdrop";
+        bd.addEventListener("click", closeAiPanel);
+        document.body.appendChild(bd);
     }
+    bd.offsetHeight; // force reflow
+    bd.classList.add("active");
 }
 
 function closeAiPanel() {
     // 1. Hide panel
     aiPopup.classList.remove("active");
     document.body.classList.remove("ai-panel-open");
+    document.getElementById("bottomNavAi")?.classList.remove("active");
 
     // 2. Remove backdrop
     const bd = document.getElementById("aiBackdrop");
@@ -1045,14 +1145,55 @@ function closeAiPanel() {
 aiBot.addEventListener("click", openAiPanel);
 closeAi.addEventListener("click", closeAiPanel);
 
-// Re-evaluate on resize: drop backdrop on desktop, the panel always overlays
+// Re-evaluate on resize: drop backdrop on desktop, add it when shrinking to
+// tablet/mobile with the panel open (previously one-directional).
 window.addEventListener("resize", () => {
     if (!document.body.classList.contains("ai-panel-open")) return;
     if (isAiDesktop()) {
         const bd = document.getElementById("aiBackdrop");
         if (bd) { bd.classList.remove("active"); setTimeout(() => { if (bd.parentNode) bd.parentNode.removeChild(bd); }, 300); }
+    } else {
+        ensureAiBackdrop();
     }
 });
+
+// Escape closes the sheet — parity with the token modal.
+document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && aiPopup.classList.contains("active")) closeAiPanel();
+});
+
+// ── Swipe-to-dismiss (mobile bottom sheet) ─────────────────────
+// Pointer-drag on the sheet HEADER only (dragging inside the chat body must
+// keep scrolling the messages). Drag >120px down or a fast flick closes;
+// anything less snaps back.
+(function aiSheetSwipe() {
+    const header = aiPopup.querySelector(".ai-header") || aiPopup;
+    let startY = null, lastY = 0, lastT = 0, velocity = 0;
+    header.addEventListener("pointerdown", (e) => {
+        if (window.innerWidth > 768 || !aiPopup.classList.contains("active")) return;
+        startY = e.clientY; lastY = e.clientY; lastT = performance.now(); velocity = 0;
+        aiPopup.style.transition = "none";
+        header.setPointerCapture(e.pointerId);
+    });
+    header.addEventListener("pointermove", (e) => {
+        if (startY === null) return;
+        const dy = Math.max(0, e.clientY - startY);
+        const now = performance.now();
+        velocity = (e.clientY - lastY) / Math.max(1, now - lastT); // px/ms, +down
+        lastY = e.clientY; lastT = now;
+        aiPopup.style.transform = `translateY(${dy}px)`;
+    });
+    function endDrag(e) {
+        if (startY === null) return;
+        const dy = Math.max(0, e.clientY - startY);
+        startY = null;
+        aiPopup.style.transition = "";
+        aiPopup.style.transform = "";
+        if (dy > 120 || velocity > 0.5) closeAiPanel();
+    }
+    header.addEventListener("pointerup", endDrag);
+    header.addEventListener("pointercancel", endDrag);
+})();
 // ── END AI PANEL OPEN / CLOSE ──────────────────────────────────
 
 const conversationKey = 'alphaDegenChatHistory';
@@ -2648,7 +2789,34 @@ function applyAiPanelMode(src) {
 try {
     const initSrc = (function(){ try{ return localStorage.getItem('alpha_data_source') || 'dex'; }catch(e){return 'dex';} })();
     applyAiPanelMode(initSrc);
+    try { updateFeedChrome(initSrc); } catch (_) {}
 } catch (_) {}
+
+/* Mobile feed-strip help — one-tap plain-language explainer for each mode */
+(function () {
+    const hintBtn = document.getElementById('feedStripHint');
+    if (!hintBtn) return;
+    hintBtn.addEventListener('click', () => {
+        let src = 'dex';
+        try { src = localStorage.getItem('alpha_data_source') || 'dex'; } catch (_) {}
+        const ui = (typeof SOURCE_UI !== 'undefined' && SOURCE_UI[src]) ? SOURCE_UI[src] : null;
+        const msg = ui ? ui.hint : 'Switch feeds with the bottom tabs. Tap a token for chart + AI grade.';
+        // Lightweight toast if available; otherwise alert is fine for beta
+        const existing = document.getElementById('feedHintToast');
+        if (existing) existing.remove();
+        const toast = document.createElement('div');
+        toast.id = 'feedHintToast';
+        toast.className = 'feed-hint-toast';
+        toast.setAttribute('role', 'status');
+        toast.textContent = msg;
+        document.body.appendChild(toast);
+        requestAnimationFrame(() => toast.classList.add('show'));
+        setTimeout(() => {
+            toast.classList.remove('show');
+            setTimeout(() => toast.remove(), 280);
+        }, 4200);
+    });
+})();
 
 /* ============================================================ */
 /* ============ Step 6 — Bottom nav: click → setSource() ====== */
@@ -2678,6 +2846,18 @@ try {
             }
         });
     });
+
+    // AI tab: toggles the chat bottom sheet. Active state is mirrored by
+    // openAiPanel/closeAiPanel so it stays correct however the sheet closes
+    // (X, backdrop, Escape, swipe).
+    const aiTab = document.getElementById('bottomNavAi');
+    if (aiTab) {
+        aiTab.addEventListener('click', () => {
+            const open = document.getElementById('aiPopup')?.classList.contains('active');
+            try { open ? closeAiPanel() : openAiPanel(); }
+            catch (err) { console.warn('bottom-nav AI toggle failed', err); }
+        });
+    }
 
     // Stay in sync with any source change (sidebar, programmatic, etc.)
     window.addEventListener('alpha:sourceChanged', (e) => {
@@ -2734,6 +2914,9 @@ try {
     function openSheet() {
         syncSheetTogglesFromSidebar();
         syncSkillChips();
+        // Mirror current pause state into the sheet toggle
+        const fsPause = document.getElementById('fsTogglePause');
+        if (fsPause) fsPause.checked = !!isPaused;
         sheet.setAttribute('aria-hidden', 'false');
         overlay.classList.add('open');
         sheet.classList.add('open');
@@ -2803,6 +2986,19 @@ try {
             if (fs && fs.checked !== sb.checked) fs.checked = sb.checked;
         });
     });
+
+    // Pause auto-refresh — mobile-only control (desktop uses .pause-resume-btn)
+    const fsPause = document.getElementById('fsTogglePause');
+    if (fsPause) {
+        fsPause.addEventListener('change', () => {
+            try {
+                if (typeof setPaused === 'function') setPaused(fsPause.checked);
+                else isPaused = fsPause.checked;
+            } catch (err) {
+                console.warn('filter-sheet pause toggle failed', err);
+            }
+        });
+    }
 })();
 
 /* ============================================================ */
