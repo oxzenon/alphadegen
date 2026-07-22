@@ -2847,6 +2847,18 @@ try {
         });
     });
 
+    // "You" tab is a plain <a href="/settings"> (no data-source), so the loop
+    // above skips it and it never lights up. Mark it active on click for
+    // feedback before the navigation lands, and clear any source-tab active.
+    const youTab = bottomNav.querySelector('a[href="/settings"], a[href^="/settings"]');
+    if (youTab) {
+        youTab.addEventListener('click', () => {
+            tabs.forEach(t => t.classList.remove('active'));
+            document.getElementById('bottomNavAi')?.classList.remove('active');
+            youTab.classList.add('active');
+        });
+    }
+
     // AI tab: toggles the chat bottom sheet. Active state is mirrored by
     // openAiPanel/closeAiPanel so it stays correct however the sheet closes
     // (X, backdrop, Escape, swipe).
