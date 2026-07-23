@@ -3854,8 +3854,10 @@ body.tm-lock { overflow: hidden; }
   }
 
   .stats-mobile {
-    /* Sits below the feed-strip pill, which now hugs the navbar directly */
-    top: calc(56px + 44px + env(safe-area-inset-top, 0px));
+    /* NOTE: currently hidden on mobile by the global `.stats-mobile{display:none}`
+       rule below the 768px block, so no vertical space is reserved for it in
+       .feed-strip / .main-content. If you re-enable it, restore the offsets. */
+    top: calc(56px + env(safe-area-inset-top, 0px));
     background: rgba(11, 22, 34, 0.94) !important;
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
@@ -3923,7 +3925,7 @@ body.tm-lock { overflow: hidden; }
     justify-content: space-between;
     gap: 10px;
     position: fixed;
-    /* Directly beneath the top nav; the stats row now stacks below this pill */
+    /* Hugs the navbar directly (the stats row is hidden on mobile) */
     top: calc(56px + env(safe-area-inset-top, 0px));
     left: 0;
     right: 0;
@@ -4021,9 +4023,10 @@ body.tm-lock { overflow: hidden; }
     transform: translateY(0);
   }
 
-  /* Main content clears fixed top stack + bottom nav */
+  /* Main content clears fixed top stack (navbar 56 + feed strip 44) + bottom nav.
+     The stats row is hidden on mobile, so its 62px is no longer reserved. */
   .main-content {
-    padding-top: calc(56px + 62px + 44px + env(safe-area-inset-top, 0px) + 12px) !important;
+    padding-top: calc(56px + 44px + env(safe-area-inset-top, 0px) + 12px) !important;
     padding-left: 12px !important;
     padding-right: 12px !important;
     padding-bottom: calc(104px + env(safe-area-inset-bottom, 0px)) !important;
