@@ -99,6 +99,52 @@
     line-height: 1.6;
 }
 
+/* Job Scanner offline diagnostic — one card per failed source (cause + fix),
+   replaces the old concatenated raw-error blob. */
+.error-container.job-diag .error-icon { color: #ff8c42; }
+.job-diag-list {
+    max-width: 560px;
+    margin: 22px auto 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    text-align: left;
+}
+.job-diag-row {
+    display: flex;
+    gap: 12px;
+    padding: 14px 16px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+}
+.job-diag-source {
+    flex-shrink: 0;
+    min-width: 84px;
+    font-weight: 700;
+    font-size: 0.82rem;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: var(--text-secondary, #cfd8e3);
+    padding-top: 1px;
+}
+.job-diag-body { min-width: 0; }
+.job-diag-cause {
+    font-size: 0.9rem;
+    color: var(--text-main, #e8eef5);
+    line-height: 1.45;
+}
+.job-diag-fix {
+    margin-top: 6px;
+    font-size: 0.82rem;
+    color: var(--green-primary, #39ff88);
+    line-height: 1.45;
+}
+.job-diag-fix i { margin-right: 5px; opacity: 0.85; }
+.job-diag-retry {
+    margin-top: 22px;
+}
+
 body{
     background: var(--bg-main);
     color: var(--text-main);

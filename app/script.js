@@ -2086,6 +2086,78 @@ function stopXScanPoll() {
     if (xScanPollInterval) { clearInterval(xScanPollInterval); xScanPollInterval = null; }
 }
 
+// Translate a raw backend job-source error into plain language + a concrete fix.
+// The scanner depends on external APIs (RapidAPI hosts + web3.career) that each
+// need their own subscription/token. When one isn't set up the upstream returns
+// terse gibberish ('HTTP 403 {"message":"You are not subscribed to this API"}',
+// '404 Endpoint /search does not exist', or web3.career's API help text). Users
+// can't act on that, so map the known signatures to what actually needs doing.
+function explainJobError(source, rawMsg) {
+    const raw = String(rawMsg || '');
+    const low = raw.toLowerCase();
+
+    // Not-subscribed / wrong-host signatures from RapidAPI-backed sources.
+    const notSubscribed = low.includes('not subscribed')
+        || low.includes("endpoint '/search' does not exist")
+        || low.includes('endpoint /search does not exist')
+        || (low.includes('403') && (source === 'x'))
+        || (low.includes('404') && (source === 'linkedin'));
+    // web3.career hands back its usage/help text when the token is bad.
+    const badWeb3Token = source === 'web3jobs'
+        && (low.includes('api help text') || low.includes('missing or invalid') || low.includes('web3 jobs api'));
+    const notConfigured = low.includes('not configured') || low.includes('not set') || low.includes('missing');
+
+    if (source === 'x' && (notSubscribed || notConfigured)) {
+        return { cause: 'X search API isn’t active on the server’s RapidAPI key.',
+                 fix: 'Subscribe the RapidAPI key to “twitter-api45” (free tier) and set RAPIDAPI_KEY.' };
+    }
+    if (source === 'linkedin' && (notSubscribed || notConfigured)) {
+        return { cause: 'JSearch (which powers LinkedIn results) isn’t active on the RapidAPI key.',
+                 fix: 'Subscribe the RapidAPI key to “JSearch” (free tier) and set JSEARCH_API_KEY.' };
+    }
+    if (source === 'web3jobs' && (badWeb3Token || notConfigured)) {
+        return { cause: 'The web3.career API token is missing or invalid.',
+                 fix: 'Generate a token at web3.career/api and set WEB3_JOBS_API_KEY.' };
+    }
+    if (low.includes('network') || low.includes('fetch') || low.includes('timeout') || low.includes('abort')) {
+        return { cause: 'Couldn’t reach the source (network/timeout).',
+                 fix: 'Usually transient — hit Refresh in a moment.' };
+    }
+    // Fallback: show the raw message but still framed as a source status line.
+    return { cause: raw || 'Unknown error.', fix: null };
+}
+
+// Build the "all sources down" diagnostic screen: one clear card per failed
+// source with cause + fix, instead of a single concatenated raw-error blob.
+function renderJobsErrorScreen(main, errors, sources) {
+    const rows = sources
+        .filter(s => errors[s])
+        .map(s => {
+            const { cause, fix } = explainJobError(s, errors[s]);
+            return `
+                <div class="job-diag-row">
+                    <div class="job-diag-source">${escapeJobHtml(JOB_SOURCE_LABELS[s] || s)}</div>
+                    <div class="job-diag-body">
+                        <div class="job-diag-cause">${escapeJobHtml(cause)}</div>
+                        ${fix ? `<div class="job-diag-fix"><i class="fa-solid fa-wrench"></i> ${escapeJobHtml(fix)}</div>` : ''}
+                    </div>
+                </div>`;
+        }).join('');
+
+    main.innerHTML = `
+        <div class="error-container job-diag">
+            <div class="error-icon"><i class="fa-solid fa-plug-circle-xmark"></i></div>
+            <div class="error-title">Job Scanner is offline</div>
+            <div class="error-details">None of the selected sources returned results. Here’s what each needs:</div>
+            <div class="job-diag-list">${rows}</div>
+            <button class="jobber-refresh-btn job-diag-retry" id="jobDiagRetry">
+                <i class="fa-solid fa-rotate"></i> Try again
+            </button>
+        </div>`;
+    const retry = main.querySelector('#jobDiagRetry');
+    if (retry) retry.addEventListener('click', () => fetchJobs(false));
+}
+
 function fetchJobs(silent = false) {
     const main = document.querySelector('.main-content');
     const sources = getJobSources();
@@ -2147,13 +2219,7 @@ function fetchJobs(silent = false) {
             try { window.lastJobItems = items; } catch (_) {}
 
             if (!items.length && Object.keys(errors).length) {
-                const msg = Object.entries(errors).map(([s, e]) => `${JOB_SOURCE_LABELS[s] || s}: ${e}`).join(' · ');
-                if (main) main.innerHTML = `
-                    <div class="error-container">
-                        <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
-                        <div class="error-title">Job Scanner unavailable</div>
-                        <div class="error-details">${escapeJobHtml(msg)}</div>
-                    </div>`;
+                if (main) renderJobsErrorScreen(main, errors, sources);
                 return;
             }
             renderJobs(items, new Date().toISOString(), false, errors);
@@ -2235,7 +2301,10 @@ function renderJobs(items, fetchedAt, cached, errors = {}) {
         const note = document.createElement('div');
         note.className = 'job-source-error';
         note.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> ` +
-            errKeys.map(s => `${escapeJobHtml(JOB_SOURCE_LABELS[s] || s)}: ${escapeJobHtml(errors[s])}`).join(' · ');
+            errKeys.map(s => {
+                const { cause } = explainJobError(s, errors[s]);
+                return `${escapeJobHtml(JOB_SOURCE_LABELS[s] || s)}: ${escapeJobHtml(cause)}`;
+            }).join(' · ');
         main.appendChild(note);
     }
 
