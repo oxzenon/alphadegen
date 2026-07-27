@@ -5166,7 +5166,15 @@ async function fetchJSearchJobs({ query = 'web3 developer', page = 1, remote = t
   // host of the exact API the key is subscribed to, or the gateway 404s with
   // "Endpoint '/search' does not exist" before ever reaching JSearch.
   const host = (process.env.JSEARCH_API_HOST || 'jsearch.p.rapidapi.com').trim();
-  const url = `https://${host}/search?${params.toString()}`;
+  // JSearch deprecated the flat `/search` endpoint (it now 404s with
+  // "Endpoint '/search' does not exist" even on a valid, subscribed key —
+  // confirmed against a live key where /job-details + /estimated-salary return
+  // 200 but /search 404s). The replacement is `/search-v2`, which returns jobs
+  // under `data.jobs` instead of a flat `data` array. Overridable via env in
+  // case the account is on an older variant. See fetchWeb3Jobs for the analogous
+  // shape-normalization pattern.
+  const endpoint = (process.env.JSEARCH_SEARCH_ENDPOINT || 'search-v2').trim().replace(/^\/+/, '');
+  const url = `https://${host}/${endpoint}?${params.toString()}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -5183,7 +5191,11 @@ async function fetchJSearchJobs({ query = 'web3 developer', page = 1, remote = t
       throw new Error(`JSearch HTTP ${r.status}: ${txt.slice(0, 200)}`);
     }
     const data = await r.json();
-    let rows = Array.isArray(data && data.data) ? data.data : [];
+    // /search-v2 nests jobs under data.jobs; the legacy /search returned a flat
+    // data array. Accept both so an env override to the old endpoint still works.
+    let rows = Array.isArray(data && data.data && data.data.jobs) ? data.data.jobs
+             : Array.isArray(data && data.data) ? data.data
+             : [];
     // Publisher filter (used by the LinkedIn source): JSearch aggregates many
     // boards, so narrow to rows whose job_publisher matches. Case-insensitive
     // substring so "LinkedIn"/"LinkedIn Jobs" both match.
