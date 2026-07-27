@@ -2173,9 +2173,59 @@ function fetchJobs(silent = false) {
     // Fan out: X hiring posts (/api/x-scan) and/or job boards (/api/jobs-scan).
     // Each source is tagged so renderJobs can pick the right card, and a failure
     // on one source becomes a notice rather than blanking the whole page.
+    //
+    // PROGRESSIVE LOAD: render each source the moment it resolves instead of
+    // blocking on the slowest. /api/x-scan runs an AI classification pass on
+    // ambiguous tweets (slow + throttled by the shared Groq budget), while the
+    // job boards return in ~1-2s. Waiting for Promise.all made the whole tab feel
+    // as slow as X even when boards were ready. We accumulate into `collected`,
+    // dedupe, and re-render on each arrival, with a "still scanning" note for the
+    // sources not back yet.
     const wantX = sources.includes('x');
     const boardSources = sources.filter(s => s === 'web3jobs' || s === 'linkedin');
     const errors = {};
+
+    const collected = [];
+    const seen = new Set();
+    const pending = new Set();
+    if (wantX) pending.add('x');
+    boardSources.forEach(s => pending.add(s));
+    let anyRendered = false;
+
+    const keyOf = it => `${it._source || ''}:${it.sourceJobId || it.id || it.applyUrl || it.url || it.text || ''}`;
+    function addItems(list) {
+        for (const it of (list || [])) {
+            const k = keyOf(it);
+            if (seen.has(k)) continue;
+            seen.add(k);
+            collected.push(it);
+        }
+    }
+    function flush() {
+        const done = pending.size === 0;
+        collected.sort((a, b) => (Date.parse(b.postedAt || 0) || 0) - (Date.parse(a.postedAt || 0) || 0));
+        lastJobItems = collected.slice();
+        try { window.lastJobItems = lastJobItems; } catch (_) {}
+        if (!main) return;
+        // Silent background refreshes render once, atomically, at the end — the
+        // list is already on screen and progressive re-renders would make it
+        // flicker (shrink to one source, then grow). The initial spinner load
+        // renders progressively for perceived speed.
+        if (silent && !done) return;
+        if (collected.length) {
+            const pendingLabels = [...pending].map(s => JOB_SOURCE_LABELS[s] || s);
+            renderJobs(collected, new Date().toISOString(), false, errors, pendingLabels);
+            updateJobberStats(collected);
+            anyRendered = true;
+        } else if (done) {
+            // Everything settled with nothing to show.
+            if (Object.keys(errors).length) renderJobsErrorScreen(main, errors, sources);
+            else renderJobs([], new Date().toISOString(), false, errors, []);
+            anyRendered = true;
+        }
+        // else: still pending with nothing yet — leave the spinner up.
+    }
+
     const tasks = [];
 
     if (wantX) {
@@ -2190,6 +2240,7 @@ function fetchJobs(silent = false) {
                     return (Array.isArray(data.items) ? data.items : []).map(it => ({ ...it, _kind: 'x', _source: 'x' }));
                 })
                 .catch(err => { errors.x = err.message || 'network error'; return []; })
+                .then(items => { pending.delete('x'); addItems(items); flush(); })
         );
     }
     if (boardSources.length) {
@@ -2207,29 +2258,20 @@ function fetchJobs(silent = false) {
                     return (Array.isArray(data.items) ? data.items : []).map(it => ({ ...it, _kind: 'job', _source: it.source || 'web3jobs' }));
                 })
                 .catch(err => { boardSources.forEach(s => { errors[s] = err.message || 'network error'; }); return []; })
+                .then(items => { boardSources.forEach(s => pending.delete(s)); addItems(items); flush(); })
         );
     }
 
     Promise.all(tasks)
-        .then(results => {
-            const items = results.flat();
-            // Newest first when a timestamp is available; undated items sink down.
-            items.sort((a, b) => (Date.parse(b.postedAt || 0) || 0) - (Date.parse(a.postedAt || 0) || 0));
-            lastJobItems = items;
-            try { window.lastJobItems = items; } catch (_) {}
-
-            if (!items.length && Object.keys(errors).length) {
-                if (main) renderJobsErrorScreen(main, errors, sources);
-                return;
-            }
-            renderJobs(items, new Date().toISOString(), false, errors);
-            updateJobberStats(items);
-            // Poll only when X is selected — boards rely on the 10-min backend cache.
+        .then(() => {
+            // Safety net: guarantee a terminal render even if flush() was skipped.
+            if (!anyRendered) flush();
+            // Poll only when X is selected — boards rely on the backend cache.
             if (wantX) startXScanPoll(); else stopXScanPoll();
         })
         .catch(err => {
             console.error('job scan fetch failed', err);
-            if (!silent && main) main.innerHTML = `
+            if (!anyRendered && !silent && main) main.innerHTML = `
                 <div class="error-container">
                     <div class="error-icon"><i class="fa-solid fa-triangle-exclamation"></i></div>
                     <div class="error-title">Failed to reach Job Scanner</div>
@@ -2244,7 +2286,7 @@ const XSCAN_DEFAULT_TERMS = [
     "Let's collaborate","When tg?","Let's collab",
 ];
 
-function renderJobs(items, fetchedAt, cached, errors = {}) {
+function renderJobs(items, fetchedAt, cached, errors = {}, pendingLabels = []) {
     const main = document.querySelector('.main-content');
     if (!main) return;
     main.innerHTML = '';
@@ -2280,6 +2322,15 @@ function renderJobs(items, fetchedAt, cached, errors = {}) {
             </button>
         </div>`;
     main.appendChild(header);
+
+    // Progressive-load indicator: sources not back yet (e.g. X still running its
+    // AI classification) show here so partial results don't look like the finished set.
+    if (Array.isArray(pendingLabels) && pendingLabels.length) {
+        const scanning = document.createElement('div');
+        scanning.className = 'job-scanning-note';
+        scanning.innerHTML = `<div class="loading-spinner small"></div> <span>Still scanning ${escapeJobHtml(pendingLabels.join(' · '))}…</span>`;
+        main.appendChild(scanning);
+    }
 
     // Source filter chips (multi-select)
     const filterRow = document.createElement('div');

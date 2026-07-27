@@ -2616,6 +2616,22 @@ body.ai-panel-open .ai-bot {
 }
 .loading-spinner.small { width: 16px; height: 16px; border-width: 2px; }
 
+/* Progressive-load banner shown while a slower source (usually X's AI pass)
+   is still running, after faster sources have already rendered. */
+.job-scanning-note {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0 0 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: rgba(0, 209, 255, 0.06);
+    border: 1px solid rgba(0, 209, 255, 0.18);
+    color: var(--text-secondary, #cfd8e3);
+    font-size: 0.85rem;
+}
+.job-scanning-note .loading-spinner { margin: 0; flex-shrink: 0; }
+
 .jobber-ai-head {
     display: flex;
     align-items: center;
