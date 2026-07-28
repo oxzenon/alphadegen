@@ -7739,6 +7739,76 @@ app.get('/api/debug/calls', async (req, res) => {
   res.json(out);
 });
 
+// ── Admin dashboard stats ───────────────────────────────────────────────────
+// Admin-only overview: total users, active paid subscribers, and estimated
+// revenue. Gated by requireAuth + isAdmin (the same email-allowlist used
+// everywhere else — there is no is_admin DB column).
+//
+// Revenue is an ESTIMATE, not a real ledger: there is no payment system yet
+// (POST /api/subscription/upgrade is a "Payment coming soon" stub that doesn't
+// even persist the tier). Prices below mirror the founder pricing in
+// app/settings.js. MRR = sum over active paid subs of the tier's monthly price
+// (annual accounts pay 50% off the monthly total, so monthly-equivalent =
+// annualPrice/12). This reads ~$0 until real upgrades land, which is honest.
+const TIER_PRICES = { starter: 5,  pro: 15, alpha: 20 };  // $/month
+const TIER_ANNUAL = { starter: 30, pro: 90, alpha: 120 }; // $/year (50% off)
+
+app.get('/api/admin/stats', requireAuth, async (req, res) => {
+  if (!isAdmin(req.user)) return res.status(403).json({ error: 'forbidden' });
+  try {
+    const totalUsers = (await pool.query('SELECT COUNT(*)::int AS n FROM users')).rows[0].n;
+
+    // Breakdown by plan + status + billing cadence. NOTE: the ADMIN_EMAILS
+    // accounts are force-reported as alpha/active at the API layer but remain
+    // free/trial in the DB — these counts come straight from the DB (raw
+    // truth), so admins do NOT inflate the paid/revenue numbers. Don't "fix"
+    // this to use the API-layer tier; the DB is the intended source here.
+    const { rows: breakdown } = await pool.query(`
+      SELECT s.plan, s.status, u.annual_plan, COUNT(*)::int AS n
+      FROM subscriptions s
+      JOIN users u ON u.id = s.user_id
+      GROUP BY s.plan, s.status, u.annual_plan`);
+
+    let subscribedUsers = 0, trialingUsers = 0, freeUsers = 0, mrr = 0;
+    const byTierMap = {}; // plan -> active paid subscriber count
+
+    for (const row of breakdown) {
+      const plan = String(row.plan || 'free');
+      const status = String(row.status || 'trial');
+      const isPaidTier = plan !== 'free' && (plan in TIER_PRICES);
+
+      if (status === 'trial') trialingUsers += row.n;
+      if (plan === 'free') freeUsers += row.n;
+
+      if (isPaidTier && status === 'active') {
+        subscribedUsers += row.n;
+        byTierMap[plan] = (byTierMap[plan] || 0) + row.n;
+        const monthly = row.annual_plan ? TIER_ANNUAL[plan] / 12 : TIER_PRICES[plan];
+        mrr += monthly * row.n;
+      }
+    }
+
+    mrr = Math.round(mrr * 100) / 100;
+    const byTier = Object.keys(TIER_PRICES).map(plan => ({
+      plan,
+      subscribers: byTierMap[plan] || 0,
+      monthlyPrice: TIER_PRICES[plan],
+    }));
+
+    res.json({
+      ok: true,
+      totalUsers, subscribedUsers, trialingUsers, freeUsers,
+      mrr, arr: Math.round(mrr * 12 * 100) / 100,
+      revenueIsEstimate: true,
+      byTier,
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    console.error('[api/admin/stats] error:', err.message);
+    res.status(500).json({ error: 'admin_stats_failed' });
+  }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Boot-time: hydrate callsIndex from Postgres (durable, survives redeploys),

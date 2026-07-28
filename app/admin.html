@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Admin — AlphaDegen</title>
+  <link rel="icon" type="image/png" href="/img/alpha-icon.png">
+  <meta name="theme-color" content="#071018">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/app/style.css?v=4" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
+  <style>
+    /* Self-contained admin styles so the page doesn't depend on dashboard-
+       specific class names. Palette mirrors the app dark theme. */
+    .adm-body { background: #071018; color: #e6edf3; font-family: 'Inter', system-ui, sans-serif; margin: 0; min-height: 100vh; }
+    .adm-wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
+    .adm-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 8px; }
+    .adm-title { font-size: 1.5rem; font-weight: 800; letter-spacing: -0.02em; margin: 0; }
+    .adm-title .dot { color: #16c784; }
+    .adm-back { color: #8b98a5; text-decoration: none; font-size: 0.9rem; font-weight: 600; }
+    .adm-back:hover { color: #e6edf3; }
+    .adm-meta { color: #6b7785; font-size: 0.8rem; margin: 0 0 24px; display: flex; align-items: center; gap: 8px; }
+    .adm-live { display: inline-flex; align-items: center; gap: 6px; color: #16c784; }
+    .adm-live .pulse { width: 8px; height: 8px; border-radius: 50%; background: #16c784; box-shadow: 0 0 0 0 rgba(22,199,132,.6); animation: admpulse 1.8s infinite; }
+    @keyframes admpulse { 0% { box-shadow: 0 0 0 0 rgba(22,199,132,.5); } 70% { box-shadow: 0 0 0 8px rgba(22,199,132,0); } 100% { box-shadow: 0 0 0 0 rgba(22,199,132,0); } }
+    .adm-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 28px; }
+    @media (max-width: 720px) { .adm-cards { grid-template-columns: 1fr; } }
+    .adm-card { background: #0e1a24; border: 1px solid #1c2b38; border-radius: 14px; padding: 22px; }
+    .adm-card .lbl { color: #8b98a5; font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; display: flex; align-items: center; gap: 8px; }
+    .adm-card .val { font-size: 2.4rem; font-weight: 800; letter-spacing: -0.03em; margin-top: 10px; font-family: 'JetBrains Mono', monospace; }
+    .adm-card .sub { color: #6b7785; font-size: 0.8rem; margin-top: 6px; }
+    .adm-card.rev .val { color: #16c784; }
+    .adm-panel { background: #0e1a24; border: 1px solid #1c2b38; border-radius: 14px; padding: 22px; }
+    .adm-panel h2 { font-size: 1rem; font-weight: 700; margin: 0 0 4px; }
+    .adm-panel .hint { color: #6b7785; font-size: 0.8rem; margin: 0 0 16px; }
+    .adm-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    .adm-table th { text-align: left; color: #8b98a5; font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; padding: 8px 10px; border-bottom: 1px solid #1c2b38; }
+    .adm-table td { padding: 10px; border-bottom: 1px solid #14222e; font-family: 'JetBrains Mono', monospace; }
+    .adm-table td:first-child, .adm-table th:first-child { text-transform: capitalize; font-family: 'Inter', sans-serif; }
+    .adm-table tr:last-child td { border-bottom: none; }
+    .adm-note { color: #6b7785; font-size: 0.78rem; margin-top: 18px; line-height: 1.5; }
+    .adm-state { padding: 60px 20px; text-align: center; color: #8b98a5; }
+    .adm-state.err { color: #f0616d; }
+    .adm-hidden { display: none !important; }
+  </style>
+</head>
+<body class="adm-body">
+  <div class="adm-wrap">
+    <div class="adm-top">
+      <h1 class="adm-title">AlphaDegen <span class="dot">Admin</span></h1>
+      <a href="/dashboard" class="adm-back"><i class="fa-solid fa-arrow-left"></i> Dashboard</a>
+    </div>
+    <p class="adm-meta">
+      <span class="adm-live"><span class="pulse"></span> Live</span>
+      <span id="admUpdated">— loading…</span>
+    </p>
+
+    <!-- Loading / access states -->
+    <div id="admLoading" class="adm-state"><i class="fa-solid fa-spinner fa-spin"></i> Loading admin stats…</div>
+    <div id="admDenied" class="adm-state err adm-hidden"><i class="fa-solid fa-lock"></i> Admins only. You don’t have access to this page.</div>
+    <div id="admError" class="adm-state err adm-hidden"><i class="fa-solid fa-triangle-exclamation"></i> <span id="admErrorMsg">Failed to load stats.</span></div>
+
+    <!-- Content -->
+    <div id="admContent" class="adm-hidden">
+      <div class="adm-cards">
+        <div class="adm-card">
+          <div class="lbl"><i class="fa-solid fa-users"></i> Total Users</div>
+          <div class="val" id="admTotalUsers">—</div>
+          <div class="sub" id="admFreeUsers">—</div>
+        </div>
+        <div class="adm-card">
+          <div class="lbl"><i class="fa-solid fa-star"></i> Subscribed</div>
+          <div class="val" id="admSubscribed">—</div>
+          <div class="sub" id="admTrialing">—</div>
+        </div>
+        <div class="adm-card rev">
+          <div class="lbl"><i class="fa-solid fa-sack-dollar"></i> Est. Revenue</div>
+          <div class="val" id="admMrr">—</div>
+          <div class="sub" id="admArr">—</div>
+        </div>
+      </div>
+
+      <div class="adm-panel">
+        <h2>Subscribers by tier</h2>
+        <p class="hint">Active paid subscriptions only.</p>
+        <table class="adm-table">
+          <thead>
+            <tr><th>Tier</th><th>Subscribers</th><th>Price / mo</th></tr>
+          </thead>
+          <tbody id="admTierBody"></tbody>
+        </table>
+        <p class="adm-note" id="admEstimateNote"></p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app/admin.js?v=1"></script>
+</body>
+</html>
