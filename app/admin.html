@@ -8,77 +8,156 @@
   <meta name="theme-color" content="#071018">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/app/style.css?v=4" />
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700;800&display=swap" rel="stylesheet">
+  <!-- reuse the app design tokens (:root vars) + base resets -->
+  <link rel="stylesheet" href="/app/style.css?v=8" />
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css" />
   <style>
-    /* Self-contained admin styles so the page doesn't depend on dashboard-
-       specific class names. Palette mirrors the app dark theme. */
-    .adm-body { background: #071018; color: #e6edf3; font-family: 'Inter', system-ui, sans-serif; margin: 0; min-height: 100vh; }
-    .adm-wrap { max-width: 960px; margin: 0 auto; padding: 32px 20px 64px; }
-    .adm-top { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 8px; }
-    .adm-title { font-size: 1.5rem; font-weight: 800; letter-spacing: -0.02em; margin: 0; }
-    .adm-title .dot { color: #16c784; }
-    .adm-back { color: #8b98a5; text-decoration: none; font-size: 0.9rem; font-weight: 600; }
-    .adm-back:hover { color: #e6edf3; }
-    .adm-meta { color: #6b7785; font-size: 0.8rem; margin: 0 0 24px; display: flex; align-items: center; gap: 8px; }
-    .adm-live { display: inline-flex; align-items: center; gap: 6px; color: #16c784; }
-    .adm-live .pulse { width: 8px; height: 8px; border-radius: 50%; background: #16c784; box-shadow: 0 0 0 0 rgba(22,199,132,.6); animation: admpulse 1.8s infinite; }
-    @keyframes admpulse { 0% { box-shadow: 0 0 0 0 rgba(22,199,132,.5); } 70% { box-shadow: 0 0 0 8px rgba(22,199,132,0); } 100% { box-shadow: 0 0 0 0 rgba(22,199,132,0); } }
-    .adm-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 28px; }
-    @media (max-width: 720px) { .adm-cards { grid-template-columns: 1fr; } }
-    .adm-card { background: #0e1a24; border: 1px solid #1c2b38; border-radius: 14px; padding: 22px; }
-    .adm-card .lbl { color: #8b98a5; font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; display: flex; align-items: center; gap: 8px; }
-    .adm-card .val { font-size: 2.4rem; font-weight: 800; letter-spacing: -0.03em; margin-top: 10px; font-family: 'JetBrains Mono', monospace; }
-    .adm-card .sub { color: #6b7785; font-size: 0.8rem; margin-top: 6px; }
-    .adm-card.rev .val { color: #16c784; }
-    .adm-panel { background: #0e1a24; border: 1px solid #1c2b38; border-radius: 14px; padding: 22px; }
-    .adm-panel h2 { font-size: 1rem; font-weight: 700; margin: 0 0 4px; }
-    .adm-panel .hint { color: #6b7785; font-size: 0.8rem; margin: 0 0 16px; }
+    /* Admin — dark theme, matches the dashboard palette exactly
+       (--bg-main #071018, --bg-card #0B1622, --green-primary #39FF88). */
+    .adm-body {
+      background:
+        radial-gradient(900px 460px at 85% -8%, rgba(57,255,136,0.05), transparent 60%),
+        var(--bg-main);
+      color: var(--text-main);
+      font-family: 'Inter', system-ui, sans-serif;
+      margin: 0; min-height: 100vh; -webkit-font-smoothing: antialiased;
+    }
+    .adm-wrap { max-width: 980px; margin: 0 auto; padding: 40px 24px 80px; }
+
+    /* Header */
+    .adm-head { display: flex; align-items: center; justify-content: space-between; gap: 20px; margin-bottom: 30px; }
+    .adm-brand { display: flex; align-items: center; gap: 13px; }
+    .adm-brand img { width: 38px; height: 38px; border-radius: 10px; }
+    .adm-brand h1 { font-size: 1.3rem; font-weight: 800; letter-spacing: -0.02em; margin: 0; line-height: 1.1; }
+    .adm-brand h1 span { color: var(--green-primary); }
+    .adm-brand .kicker { color: var(--text-muted); font-size: 0.78rem; font-weight: 500; margin-top: 3px; text-transform: uppercase; letter-spacing: 0.06em; }
+    .adm-head-r { display: flex; align-items: center; gap: 12px; }
+    .adm-live { display: inline-flex; align-items: center; gap: 8px; font-size: 0.78rem; font-weight: 600; color: var(--green-light); padding: 6px 12px; border-radius: 999px; background: rgba(57,255,136,0.10); border: 1px solid rgba(57,255,136,0.22); }
+    .adm-live #admUpdated { color: var(--text-secondary); font-weight: 500; }
+    .adm-live .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--green-primary); box-shadow: 0 0 0 0 rgba(57,255,136,.6); animation: admpulse 1.9s infinite; }
+    @keyframes admpulse { 0% { box-shadow: 0 0 0 0 rgba(57,255,136,.5);} 70% { box-shadow: 0 0 0 7px rgba(57,255,136,0);} 100% { box-shadow: 0 0 0 0 rgba(57,255,136,0);} }
+    .adm-back { color: var(--text-secondary); text-decoration: none; font-size: 0.85rem; font-weight: 600; padding: 8px 14px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--button-bg); transition: .15s; display: inline-flex; align-items: center; gap: 7px; }
+    .adm-back:hover { color: var(--text-main); border-color: var(--border-light); background: var(--button-hover); }
+
+    /* Stat cards */
+    .adm-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-bottom: 26px; }
+    @media (max-width: 720px) { .adm-cards { grid-template-columns: 1fr; } .adm-head { flex-direction: column; align-items: flex-start; } }
+    .adm-card { position: relative; overflow: hidden; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 14px; padding: 20px 22px 22px; box-shadow: var(--card-shadow); transition: transform .18s ease, border-color .18s ease; }
+    .adm-card:hover { transform: translateY(-2px); border-color: var(--border-light); }
+    .adm-card .top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+    .adm-card .lbl { color: var(--text-muted); font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; }
+    .adm-card .ico { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; font-size: 0.85rem; background: rgba(255,255,255,0.04); color: var(--text-secondary); }
+    .adm-card.c-rev .ico { background: rgba(57,255,136,0.12); color: var(--green-primary); }
+    .adm-card .val { font-family: 'JetBrains Mono', monospace; font-size: 2.5rem; font-weight: 800; letter-spacing: -0.03em; line-height: 1; }
+    .adm-card.c-rev .val { color: var(--green-primary); text-shadow: 0 0 16px rgba(57,255,136,0.30); }
+    .adm-card .delta { color: var(--text-muted); font-size: 0.8rem; margin-top: 13px; }
+    .adm-card .delta .tag { color: var(--text-secondary); font-weight: 700; font-family: 'JetBrains Mono', monospace; }
+    .adm-card .delta .tag.up { color: var(--green-light); }
+
+    /* Tier panel */
+    .adm-panel { background: var(--bg-card); border: 1px solid var(--border-color); border-radius: 14px; padding: 8px 22px 20px; box-shadow: var(--card-shadow); }
+    .adm-panel + .adm-panel { margin-top: 16px; }
+    .adm-panel h2 { font-size: 0.95rem; font-weight: 700; margin: 20px 0 2px; }
+    .adm-panel .hint { color: var(--text-muted); font-size: 0.78rem; margin: 0 0 6px; }
+
+    /* Growth chart */
+    .adm-chart-panel { padding-bottom: 16px; }
+    .adm-chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+    .adm-chart-cur { text-align: right; margin-top: 18px; }
+    .adm-chart-cur .n { font-family: 'JetBrains Mono', monospace; font-size: 1.5rem; font-weight: 800; letter-spacing: -0.02em; display: block; }
+    .adm-chart-cur .d { font-size: 0.78rem; font-weight: 600; color: var(--green-light); }
+    .adm-chart-wrap { position: relative; }
+    .adm-chart { margin-top: 14px; width: 100%; }
+    .adm-chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+    .adm-chart .grid { stroke: var(--border-color); stroke-width: 1; }
+    .adm-chart .area { fill: url(#admGrad); }
+    .adm-chart .line { fill: none; stroke: var(--green-primary); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; filter: drop-shadow(0 0 6px rgba(57,255,136,0.35)); }
+    .adm-chart .end-dot { fill: var(--green-primary); filter: drop-shadow(0 0 6px rgba(57,255,136,0.6)); }
+    .adm-chart .xlab { fill: var(--text-muted); font-size: 11px; font-family: 'Inter', sans-serif; }
+    .adm-chart .hover-dot { fill: var(--green-primary); opacity: 0; }
+    .adm-chart .hover-line { stroke: var(--border-light); stroke-width: 1; stroke-dasharray: 3 3; opacity: 0; }
+    .adm-chart-tip { position: absolute; pointer-events: none; background: var(--bg-input, #0D1A26); border: 1px solid var(--border-light); border-radius: 8px; padding: 7px 10px; font-size: 0.75rem; opacity: 0; transform: translate(-50%, -120%); transition: opacity .1s; white-space: nowrap; z-index: 5; }
+    .adm-chart-tip .tv { font-family: 'JetBrains Mono', monospace; font-weight: 700; color: var(--text-main); }
+    .adm-chart-tip .td { color: var(--text-muted); }
+
     .adm-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    .adm-table th { text-align: left; color: #8b98a5; font-weight: 600; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; padding: 8px 10px; border-bottom: 1px solid #1c2b38; }
-    .adm-table td { padding: 10px; border-bottom: 1px solid #14222e; font-family: 'JetBrains Mono', monospace; }
-    .adm-table td:first-child, .adm-table th:first-child { text-transform: capitalize; font-family: 'Inter', sans-serif; }
+    .adm-table th { text-align: left; color: var(--text-muted); font-weight: 700; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.06em; padding: 12px 0; border-bottom: 1px solid var(--border-color); }
+    .adm-table th:not(:first-child), .adm-table td:not(:first-child) { text-align: right; }
+    .adm-table td { padding: 14px 0; border-bottom: 1px solid var(--border-color); font-family: 'JetBrains Mono', monospace; font-weight: 700; color: var(--text-main); }
     .adm-table tr:last-child td { border-bottom: none; }
-    .adm-note { color: #6b7785; font-size: 0.78rem; margin-top: 18px; line-height: 1.5; }
-    .adm-state { padding: 60px 20px; text-align: center; color: #8b98a5; }
-    .adm-state.err { color: #f0616d; }
+    .adm-table td.tier { font-family: 'Inter', sans-serif; font-weight: 600; text-transform: capitalize; }
+    .adm-table td.tier .dot { width: 8px; height: 8px; border-radius: 3px; display: inline-block; margin-right: 9px; vertical-align: middle; }
+    .adm-table tr[data-plan="starter"] .dot { background: var(--cyan); }
+    .adm-table tr[data-plan="pro"] .dot     { background: var(--purple); }
+    .adm-table tr[data-plan="alpha"] .dot   { background: var(--green-primary); }
+    .adm-table td .muted { color: var(--text-muted); font-family: 'Inter', sans-serif; font-weight: 500; }
+    .adm-note { color: var(--text-muted); font-size: 0.77rem; margin: 18px 0 0; line-height: 1.5; display: flex; gap: 8px; padding-top: 16px; border-top: 1px solid var(--border-color); }
+    .adm-note i { color: var(--text-secondary); margin-top: 2px; }
+
+    /* States */
+    .adm-state { padding: 90px 20px; text-align: center; color: var(--text-secondary); font-size: 0.92rem; }
+    .adm-state i { font-size: 1.5rem; display: block; margin-bottom: 12px; color: var(--text-muted); }
+    .adm-state.err i { color: #ff5c7a; }
     .adm-hidden { display: none !important; }
+    .sk { color: transparent !important; position: relative; border-radius: 7px; }
+    .sk::after { content: ""; position: absolute; inset: 0; border-radius: 7px; background: linear-gradient(90deg, rgba(255,255,255,0.03), rgba(255,255,255,0.08), rgba(255,255,255,0.03)); background-size: 200% 100%; animation: skwave 1.3s infinite; }
+    @keyframes skwave { to { background-position: -200% 0; } }
   </style>
 </head>
 <body class="adm-body">
   <div class="adm-wrap">
-    <div class="adm-top">
-      <h1 class="adm-title">AlphaDegen <span class="dot">Admin</span></h1>
-      <a href="/dashboard" class="adm-back"><i class="fa-solid fa-arrow-left"></i> Dashboard</a>
-    </div>
-    <p class="adm-meta">
-      <span class="adm-live"><span class="pulse"></span> Live</span>
-      <span id="admUpdated">— loading…</span>
-    </p>
 
-    <!-- Loading / access states -->
-    <div id="admLoading" class="adm-state"><i class="fa-solid fa-spinner fa-spin"></i> Loading admin stats…</div>
-    <div id="admDenied" class="adm-state err adm-hidden"><i class="fa-solid fa-lock"></i> Admins only. You don’t have access to this page.</div>
-    <div id="admError" class="adm-state err adm-hidden"><i class="fa-solid fa-triangle-exclamation"></i> <span id="admErrorMsg">Failed to load stats.</span></div>
+    <header class="adm-head">
+      <div class="adm-brand">
+        <img src="/img/logo.png" alt="AlphaDegen" onerror="this.style.display='none'">
+        <div>
+          <h1>Alpha<span>Degen</span> Admin</h1>
+          <div class="kicker">Internal metrics</div>
+        </div>
+      </div>
+      <div class="adm-head-r">
+        <span class="adm-live"><span class="pulse"></span> Live <span id="admUpdated">·&nbsp;syncing…</span></span>
+        <a href="/dashboard" class="adm-back"><i class="fa-solid fa-arrow-left"></i> Dashboard</a>
+      </div>
+    </header>
 
-    <!-- Content -->
-    <div id="admContent" class="adm-hidden">
+    <div id="admDenied" class="adm-state err adm-hidden"><i class="fa-solid fa-lock"></i> Admins only — you don’t have access to this page.</div>
+    <div id="admError" class="adm-state err adm-hidden"><i class="fa-solid fa-triangle-exclamation"></i><span id="admErrorMsg">Failed to load stats.</span></div>
+
+    <div id="admContent">
       <div class="adm-cards">
         <div class="adm-card">
-          <div class="lbl"><i class="fa-solid fa-users"></i> Total Users</div>
-          <div class="val" id="admTotalUsers">—</div>
-          <div class="sub" id="admFreeUsers">—</div>
+          <div class="top"><span class="lbl">Total Users</span><span class="ico"><i class="fa-solid fa-users"></i></span></div>
+          <div class="val sk" id="admTotalUsers">0000</div>
+          <div class="delta"><span class="tag up" id="admNewUsers">—</span> in the last 7 days</div>
         </div>
         <div class="adm-card">
-          <div class="lbl"><i class="fa-solid fa-star"></i> Subscribed</div>
-          <div class="val" id="admSubscribed">—</div>
-          <div class="sub" id="admTrialing">—</div>
+          <div class="top"><span class="lbl">Subscribed</span><span class="ico"><i class="fa-solid fa-crown"></i></span></div>
+          <div class="val sk" id="admSubscribed">0000</div>
+          <div class="delta"><span class="tag" id="admConversion">—</span> conversion · <span id="admTrialing">—</span> on trial</div>
         </div>
-        <div class="adm-card rev">
-          <div class="lbl"><i class="fa-solid fa-sack-dollar"></i> Est. Revenue</div>
-          <div class="val" id="admMrr">—</div>
-          <div class="sub" id="admArr">—</div>
+        <div class="adm-card c-rev">
+          <div class="top"><span class="lbl">Est. Revenue</span><span class="ico"><i class="fa-solid fa-sack-dollar"></i></span></div>
+          <div class="val sk" id="admMrr">$000</div>
+          <div class="delta"><span class="tag" id="admArr">—</span> projected annually</div>
+        </div>
+      </div>
+
+      <div class="adm-panel adm-chart-panel">
+        <div class="adm-chart-head">
+          <div>
+            <h2>User growth</h2>
+            <p class="hint">Cumulative total users · last 30 days</p>
+          </div>
+          <div class="adm-chart-cur">
+            <span class="n sk" id="admGrowthTotal">0000</span>
+            <span class="d" id="admGrowthDelta">—</span>
+          </div>
+        </div>
+        <div class="adm-chart-wrap">
+          <div class="adm-chart" id="admChart"><!-- SVG injected by admin.js --></div>
+          <div class="adm-chart-tip" id="admChartTip"></div>
         </div>
       </div>
 
@@ -86,16 +165,17 @@
         <h2>Subscribers by tier</h2>
         <p class="hint">Active paid subscriptions only.</p>
         <table class="adm-table">
-          <thead>
-            <tr><th>Tier</th><th>Subscribers</th><th>Price / mo</th></tr>
-          </thead>
+          <thead><tr><th>Tier</th><th>Subscribers</th><th>Price / mo</th><th>Est. MRR</th></tr></thead>
           <tbody id="admTierBody"></tbody>
         </table>
-        <p class="adm-note" id="admEstimateNote"></p>
+        <p class="adm-note">
+          <i class="fa-solid fa-circle-info"></i>
+          <span>Revenue is an estimate (subscribers × tier price). No payment system is wired up yet, so these figures reflect subscription records, not collected funds.</span>
+        </p>
       </div>
     </div>
-  </div>
 
-  <script src="/app/admin.js?v=1"></script>
+  </div>
+  <script src="/app/admin.js?v=5"></script>
 </body>
 </html>

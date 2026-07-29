@@ -7757,6 +7757,29 @@ app.get('/api/admin/stats', requireAuth, async (req, res) => {
   if (!isAdmin(req.user)) return res.status(403).json({ error: 'forbidden' });
   try {
     const totalUsers = (await pool.query('SELECT COUNT(*)::int AS n FROM users')).rows[0].n;
+    const newUsersThisWeek = (await pool.query(
+      "SELECT COUNT(*)::int AS n FROM users WHERE created_at > NOW() - INTERVAL '7 days'"
+    )).rows[0].n;
+
+    // Daily new-signup counts for the last 30 days, gap-filled via
+    // generate_series so every day has a row (even zero-signup days). The
+    // client turns this into a cumulative growth line.
+    const { rows: growthRows } = await pool.query(`
+      SELECT d::date AS day, COALESCE(c.n, 0)::int AS n
+      FROM generate_series(CURRENT_DATE - INTERVAL '29 days', CURRENT_DATE, INTERVAL '1 day') d
+      LEFT JOIN (
+        SELECT date_trunc('day', created_at)::date AS day, COUNT(*) AS n
+        FROM users GROUP BY 1
+      ) c ON c.day = d::date
+      ORDER BY day`);
+    // Cumulative total at each day: seed with the user count that predates the
+    // window, then accumulate daily signups forward.
+    const windowSum = growthRows.reduce((s, r) => s + r.n, 0);
+    let running = totalUsers - windowSum;
+    const userGrowth = growthRows.map((r) => {
+      running += r.n;
+      return { day: r.day.toISOString().slice(0, 10), newUsers: r.n, total: running };
+    });
 
     // Breakdown by plan + status + billing cadence. NOTE: the ADMIN_EMAILS
     // accounts are force-reported as alpha/active at the API layer but remain
@@ -7797,10 +7820,11 @@ app.get('/api/admin/stats', requireAuth, async (req, res) => {
 
     res.json({
       ok: true,
-      totalUsers, subscribedUsers, trialingUsers, freeUsers,
+      totalUsers, newUsersThisWeek,
+      subscribedUsers, trialingUsers, freeUsers,
       mrr, arr: Math.round(mrr * 12 * 100) / 100,
       revenueIsEstimate: true,
-      byTier,
+      byTier, userGrowth,
       generatedAt: new Date().toISOString(),
     });
   } catch (err) {
