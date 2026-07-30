@@ -79,7 +79,7 @@
       };
     })(),
     terminal() {
-      return `$ alphadegen --live <span class="fcursor"></span>`;
+      return `$ alphadegen --live <span class="cursor"></span>`;
     },
   };
 
@@ -172,30 +172,8 @@
     setInterval(renderMovers, 10000);
   }
 
-  // ── 3D depth pass (fine-pointer devices only) ─────────────────────────
-  // (Hero-wall parallax removed at the founder's request — cards only.)
-  const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
-
-  // feature cards: pointer-following tilt + glow position
-  if (finePointer && !reduced) {
-    document.querySelectorAll('.fcard').forEach((card) => {
-      card.addEventListener('mouseenter', () => {
-        card.style.transition = 'transform 0.08s ease-out';
-      });
-      card.addEventListener('mousemove', (e) => {
-        const r = card.getBoundingClientRect();
-        const px = (e.clientX - r.left) / r.width;
-        const py = (e.clientY - r.top) / r.height;
-        card.style.transform =
-          'perspective(700px) rotateX(' + ((0.5 - py) * 6).toFixed(2) + 'deg)' +
-          ' rotateY(' + ((px - 0.5) * 8).toFixed(2) + 'deg) translateY(-2px)';
-        card.style.setProperty('--mx', (px * 100).toFixed(1) + '%');
-        card.style.setProperty('--my', (py * 100).toFixed(1) + '%');
-      });
-      card.addEventListener('mouseleave', () => {
-        card.style.transition = '';
-        card.style.transform = ''; // fall back to the CSS hover/rest state
-      });
-    });
-  }
+  // Feature cards became the Features-B "one system" console (.mod cells in a
+  // shared-border frame). Their hover is a flat inset-bar (CSS .mod:hover); a
+  // pointer-following 3D tilt would lift a cell out of the frame, so the old
+  // .fcard tilt pass was removed.
 })();

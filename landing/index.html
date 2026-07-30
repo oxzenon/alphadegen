@@ -128,17 +128,111 @@
     </section>
 
 
-    <!-- ═══ NETWORK — 3D smart-money node graph (full-bleed, Network A) ═══
-         Live map of tracked wallets (green) and the tokens they rotate
-         into (cyan); pulses along edges are transactions. Rendered by
-         /landing/netgraph.js — Canvas 2D with manual perspective, no
-         libraries. Degrades: reduced-motion → static frame; low-end →
-         fewer nodes; offscreen → loop paused. Labels are illustrative
-         ambient data, same treatment as the hero wall. -->
+    <!-- ═══ FEATURES — "ONE SYSTEM" console (Features B) ══════════════════
+         Status row absorbs the old statbar. 8 modules in a shared-border
+         grid. Terminal footer. All [data-live] hooks wired to features-live.js.
+         [data-count]/[data-fmt] wired to the count-up in features-live.js. -->
+    <section id="feature">
+      <div class="sec-head">
+        <div>
+          <div class="sec-eyebrow">SYSTEM CAPABILITIES</div>
+          <h2 class="sec-title">Everything a Degen Needs</h2>
+        </div>
+        <div class="sec-note">ONE STACK · 8 MODULES · <b>ALL LIVE</b></div>
+      </div>
+
+      <div class="system">
+        <div class="sys-head">
+          <div class="sys-dots"><span></span><span></span><span></span></div>
+          <span class="sys-t">alphadegen — intelligence stack · solana-mainnet</span>
+          <span class="sys-spacer"></span>
+          <span class="sys-live"><span class="sys-live-dot"></span>ALL SYSTEMS LIVE</span>
+        </div>
+
+        <div class="sys-status">
+          <div class="sys-stat">
+            <div class="sys-stat-l">Wallets Tracked</div>
+            <div class="sys-stat-v"><span data-count="1200000" data-fmt="M">1.2M</span><span class="sys-u">+</span></div>
+            <div class="sys-meter"><i style="transform:scaleX(.86)"></i></div>
+          </div>
+          <div class="sys-stat">
+            <div class="sys-stat-l">Tokens Scanned Daily</div>
+            <div class="sys-stat-v"><span data-count="40000" data-fmt="K">40K</span><span class="sys-u">+</span></div>
+            <div class="sys-meter"><i style="transform:scaleX(.62)"></i></div>
+          </div>
+          <div class="sys-stat">
+            <div class="sys-stat-l"><span class="sys-live-dot"></span>Real-Time Scanning</div>
+            <div class="sys-stat-v">24<span class="sys-u">/</span>7</div>
+            <div class="sys-meter"><i style="transform:scaleX(1)"></i></div>
+          </div>
+          <div class="sys-stat">
+            <div class="sys-stat-l">Uptime</div>
+            <div class="sys-stat-v"><span data-count="99.9" data-fmt="%">99.9</span><span class="sys-u">%</span></div>
+            <div class="sys-meter"><i style="transform:scaleX(.999)"></i></div>
+          </div>
+        </div>
+
+        <div class="sys-grid">
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-01</span>TRACKING<span class="mod-led"></span></div>
+            <h4>Smart Wallet Tracking</h4>
+            <p>Track profitable wallets before the crowd notices.</p>
+            <div class="flive" data-live="wallet"></div>
+          </div>
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-02</span>SCANNER<span class="mod-led"></span></div>
+            <h4>Memecoin Scanner</h4>
+            <p>Detect newly launched tokens across multiple chains.</p>
+            <div class="flive" data-live="scan"></div>
+          </div>
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-03</span>ALERTS<span class="mod-led"></span></div>
+            <h4>Whale Alerts</h4>
+            <p>Get notified when large wallets buy or sell.</p>
+            <div class="flive" data-live="whale"></div>
+          </div>
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-04</span>RISK<span class="mod-led"></span></div>
+            <h4>Rug Risk Detection</h4>
+            <p>Analyze contract safety and suspicious activity.</p>
+            <div class="flive" data-live="rug"></div>
+          </div>
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-05</span>SENTIMENT<span class="mod-led"></span></div>
+            <h4>Social Sentiment Engine</h4>
+            <p>Track hype velocity across X and Telegram.</p>
+            <div class="flive" data-live="sentiment"></div>
+          </div>
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-06</span>AI<span class="mod-led"></span></div>
+            <h4>AI Alpha Signals</h4>
+            <p>AI-generated insights based on wallet behavior and momentum.</p>
+            <div class="flive" data-live="ai"></div>
+          </div>
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-07</span>NARRATIVES<span class="mod-led"></span></div>
+            <h4>Trending Narratives</h4>
+            <p>Monitor narrative rotations before they trend publicly.</p>
+            <div class="flive" data-live="narrative"></div>
+          </div>
+          <div class="mod">
+            <div class="mod-top"><span class="mod-id">MOD-08</span>TERMINAL<span class="mod-led"></span></div>
+            <h4>Degen Terminal</h4>
+            <p>A complete intelligence dashboard for memecoin hunters.</p>
+            <div class="flive" data-live="terminal"></div>
+          </div>
+        </div>
+
+        <div class="sys-foot">
+          <span class="sys-foot-p">$</span> alphadegen --status <span class="sys-foot-w">→ 8/8 modules online · feed latency 41ms · next scan in 2s</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══ NETWORK — 3D smart-money node graph (full-bleed, Network A) ═══ -->
     <section class="net-section">
         <canvas class="net-canvas" id="netCanvas" aria-hidden="true"></canvas>
         <div class="net-scrim" aria-hidden="true"></div>
-
         <div class="net-content">
             <div class="net-inner">
                 <div class="net-eyebrow">LIVE NETWORK — SOLANA MAINNET</div>
@@ -152,7 +246,6 @@
                 </div>
             </div>
         </div>
-
         <div class="net-readout">
             <div><span class="net-live"><span class="net-live-dot"></span>LIVE</span></div>
             <div>WALLETS TRACKED <b>5,721</b></div>
@@ -160,95 +253,6 @@
         </div>
     </section>
 
-    <!-- ═══ STATS BAR — terminal data strip (matches the wall hero) ═══
-         Counter animation lives in features-live.js ([data-count]/[data-fmt],
-         scroll-triggered). The unit (+ / % / /) sits in its own green span so
-         it survives the count-up, unlike the old data-target textContent swap. -->
-    <div class="statbar">
-        <div class="stat">
-            <div class="v"><span data-count="1200000" data-fmt="M">1.2M</span><span class="u">+</span></div>
-            <div class="l">Wallets Tracked</div>
-        </div>
-        <div class="stat">
-            <div class="v"><span data-count="40000" data-fmt="K">40K</span><span class="u">+</span></div>
-            <div class="l">Tokens Scanned Daily</div>
-        </div>
-        <div class="stat">
-            <span class="stat-live-dot"></span>
-            <div class="v">24<span class="u">/</span>7</div>
-            <div class="l">Real-Time Scanning</div>
-        </div>
-        <div class="stat">
-            <div class="v"><span data-count="99.9" data-fmt="%">99.9</span><span class="u">%</span></div>
-            <div class="l">Uptime</div>
-        </div>
-    </div>
-
-   <!-- ═══ FEATURES — terminal module grid (Features A) ═══════════════════
-        Same 8 features/copy as before, reskinned to the hero's language:
-        sharp corners, hairline borders, mono module labels, and a live
-        output line per card driven by features-live.js ([data-live]).
-        Output lines are illustrative ambient samples of each module's
-        output — no fabricated call claims. -->
-   <section id="feature">
-        <div class="sec-head">
-          <div>
-            <div class="sec-eyebrow">SYSTEM CAPABILITIES</div>
-            <h2 class="sec-title">Everything a Degen Needs</h2>
-          </div>
-          <div class="sec-note">8 MODULES · <b>ALL LIVE</b></div>
-        </div>
-        <div class="fgrid">
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-wallet"></i>01 / TRACKING<span class="fdot"></span></div>
-            <h4>Smart Wallet Tracking</h4>
-            <p>Track profitable wallets before the crowd notices.</p>
-            <div class="flive" data-live="wallet"></div>
-          </div>
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-magnifying-glass-chart"></i>02 / SCANNER<span class="fdot"></span></div>
-            <h4>Memecoin Scanner</h4>
-            <p>Detect newly launched tokens across multiple chains.</p>
-            <div class="flive" data-live="scan"></div>
-          </div>
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-fish-fins"></i>03 / ALERTS<span class="fdot"></span></div>
-            <h4>Whale Alerts</h4>
-            <p>Get notified when large wallets buy or sell.</p>
-            <div class="flive" data-live="whale"></div>
-          </div>
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-shield-halved"></i>04 / RISK<span class="fdot"></span></div>
-            <h4>Rug Risk Detection</h4>
-            <p>Analyze contract safety and suspicious activity.</p>
-            <div class="flive" data-live="rug"></div>
-          </div>
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-comments"></i>05 / SENTIMENT<span class="fdot"></span></div>
-            <h4>Social Sentiment Engine</h4>
-            <p>Track hype velocity across X and Telegram.</p>
-            <div class="flive" data-live="sentiment"></div>
-          </div>
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-robot"></i>06 / AI<span class="fdot"></span></div>
-            <h4>AI Alpha Signals</h4>
-            <p>AI-generated insights based on wallet behavior and momentum.</p>
-            <div class="flive" data-live="ai"></div>
-          </div>
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-fire-flame-curved"></i>07 / NARRATIVES<span class="fdot"></span></div>
-            <h4>Trending Narratives</h4>
-            <p>Monitor narrative rotations before they trend publicly.</p>
-            <div class="flive" data-live="narrative"></div>
-          </div>
-          <div class="fcard">
-            <div class="fhead"><i class="fa-solid fa-terminal"></i>08 / TERMINAL<span class="fdot"></span></div>
-            <h4>Degen Terminal</h4>
-            <p>A complete intelligence dashboard for memecoin hunters.</p>
-            <div class="flive" data-live="terminal"></div>
-          </div>
-        </div>
-</section>
         <!-- ═══ MARKET PULSE — restyled to the Track Record's lb-card language.
              The fabricated results card ($FROG +2,340%) and testimonial
              carousel are gone: they contradicted the honest "0 calls yet"

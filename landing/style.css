@@ -3389,49 +3389,78 @@ footer {
    (those rules are now unused). Live readouts: landing/features-live.js.
    ═══════════════════════════════════════════════════════════════════════ */
 
-/* ── stats bar ── */
-.statbar {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
+/* ═══ FEATURES B — "one system" console ═══════════════════════════════
+   Stats bar and feature grid are a single bordered unit: the stats are the
+   system's status row, the features its modules. Shared hairline borders,
+   zero gap — one machine, eight readouts. */
+.system {
+  margin-top: 2.4em;
   border: 1px solid var(--border-color);
-  border-left: none;
-  border-right: none;
-  margin-top: 3em;
-  background: rgba(11, 22, 34, 0.3);
+  background:
+    repeating-linear-gradient(0deg, rgba(255,255,255,.011) 0 1px, transparent 1px 3px),
+    rgba(11, 22, 34, 0.35);
 }
-.statbar .stat {
-  padding: 22px 26px;
-  border-right: 1px solid var(--border-color);
-  position: relative;
-}
-.statbar .stat:last-child { border-right: none; }
-.statbar .v {
+.sys-head {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border-color);
   font-family: 'JetBrains Mono', monospace;
-  font-variant-numeric: tabular-nums;
-  font-size: 26px;
-  font-weight: 700;
-  color: var(--text-main);
-  letter-spacing: -0.02em;
-  margin-bottom: 6px;
-}
-.statbar .v .u { color: var(--green-primary); }
-.statbar .l {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 10px;
-  letter-spacing: 0.18em;
+  font-size: 11px;
+  letter-spacing: 0.14em;
   color: var(--text-muted);
-  text-transform: uppercase;
 }
-.stat-live-dot {
-  position: absolute;
-  top: 24px;
-  right: 22px;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+.sys-dots { display: flex; gap: 6px; }
+.sys-dots span { width: 8px; height: 8px; border-radius: 50%; background: #15242f; border: 1px solid #1e3543; }
+.sys-t { color: var(--text-secondary); }
+.sys-spacer { flex: 1; }
+.sys-live { color: var(--green-primary); display: flex; align-items: center; gap: 8px; }
+.sys-live-dot {
+  width: 6px; height: 6px; border-radius: 50%;
   background: var(--green-primary);
   animation: hwPulse 1.6s ease-in-out infinite;
 }
+
+/* status row = the old statbar, now the machine's vitals */
+.sys-status {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  border-bottom: 1px solid var(--border-color);
+}
+.sys-stat {
+  padding: 18px 20px;
+  border-right: 1px solid var(--border-color);
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+.sys-stat:last-child { border-right: none; }
+.sys-stat-l {
+  font-size: 10px; letter-spacing: 0.18em; color: var(--text-muted);
+  text-transform: uppercase; margin-bottom: 8px;
+  display: flex; align-items: center; gap: 8px;
+}
+.sys-stat-v { font-size: 24px; font-weight: 700; color: var(--text-main); letter-spacing: -0.02em; }
+.sys-u { color: var(--green-primary); }
+.sys-meter { margin-top: 10px; height: 2px; background: rgba(22,48,64,.8); position: relative; overflow: hidden; }
+.sys-meter i { position: absolute; inset: 0; transform-origin: left; background: var(--green-dark); }
+.sys-meter i::after {
+  content: ""; position: absolute; top: 0; bottom: 0; width: 30%;
+  background: linear-gradient(90deg, transparent, rgba(57,255,136,.7), transparent);
+  animation: sysSweep 3.2s linear infinite;
+}
+@keyframes sysSweep { from { left: -30%; } to { left: 100%; } }
+
+/* footer prompt line — the system talks back */
+.sys-foot {
+  border-top: 1px solid var(--border-color);
+  padding: 12px 20px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.sys-foot-p { color: var(--green-primary); }
+.sys-foot-w { color: var(--text-secondary); }
 
 /* ── features section header ── */
 .sec-head {
@@ -3477,29 +3506,29 @@ footer {
 }
 .sec-note b { color: var(--green-light); font-weight: 500; }
 
-/* ── feature module cards ── */
-.fgrid {
+/* ── module grid — shared borders, zero gap ── */
+.sys-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 14px;
 }
-.fcard {
-  background: rgba(11, 22, 34, 0.4);
-  border: 1px solid var(--border-color);
-  border-radius: 0; /* sharp — no template softness */
-  padding: 18px;
+.mod {
+  padding: 20px;
+  border-right: 1px solid var(--border-color);
+  border-bottom: 1px solid var(--border-color);
   display: flex;
   flex-direction: column;
   gap: 10px;
-  min-height: 190px;
-  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+  min-height: 200px;
+  transition: background 0.18s ease, box-shadow 0.18s ease;
+  position: relative;
 }
-.fcard:hover {
-  border-color: var(--green-dark);
-  background: rgba(57, 255, 136, 0.03);
-  transform: translateY(-2px);
+.sys-grid .mod:nth-child(4n) { border-right: none; }
+.sys-grid .mod:nth-child(n+5) { border-bottom: none; }
+.mod:hover {
+  background: rgba(57, 255, 136, 0.035);
+  box-shadow: inset 2px 0 0 var(--green-primary);
 }
-.fhead {
+.mod-top {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -3508,17 +3537,14 @@ footer {
   letter-spacing: 0.16em;
   color: var(--text-muted);
 }
-.fhead i { color: var(--green-light); font-size: 12px; }
-.fhead .fdot {
+.mod-id { color: var(--green-light); }
+.mod-led {
   margin-left: auto;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
+  width: 5px; height: 5px; border-radius: 50%;
   background: var(--green-primary);
-  opacity: 0.8;
   animation: hwPulse 1.6s ease-in-out infinite;
 }
-.fcard h4 {
+.mod h4 {
   font-family: 'JetBrains Mono', monospace;
   font-size: 13px;
   font-weight: 700;
@@ -3526,13 +3552,13 @@ footer {
   text-transform: uppercase;
   color: var(--text-main);
 }
-.fcard > p {
+.mod > p {
   font-size: 12px;
   line-height: 1.6;
   color: var(--text-muted);
   flex: 1;
 }
-/* live readout footer — each card ends in output, not decoration */
+/* live readout footer — each module ends in output, not decoration */
 .flive {
   border-top: 1px solid rgba(22, 48, 64, 0.6);
   padding-top: 10px;
@@ -3554,7 +3580,7 @@ footer {
 .flive .a { color: #FFC24B; }
 .flive .w { color: var(--text-main); }
 .flive .bars { letter-spacing: 1px; color: var(--green-light); }
-.fcursor {
+.cursor {
   display: inline-block;
   width: 0.55em;
   height: 1em;
@@ -3566,19 +3592,24 @@ footer {
 
 /* ── responsive ── */
 @media (max-width: 900px) {
-  .fgrid { grid-template-columns: repeat(2, 1fr); }
-  .statbar { grid-template-columns: repeat(2, 1fr); }
-  .statbar .stat:nth-child(2) { border-right: none; }
-  .statbar .stat:nth-child(-n+2) { border-bottom: 1px solid var(--border-color); }
+  .sys-grid { grid-template-columns: repeat(2, 1fr); }
+  .sys-grid .mod:nth-child(4n) { border-right: 1px solid var(--border-color); }
+  .sys-grid .mod:nth-child(2n) { border-right: none; }
+  .sys-grid .mod:nth-child(n+5) { border-bottom: 1px solid var(--border-color); }
+  .sys-grid .mod:nth-child(n+7) { border-bottom: none; }
+  .sys-status { grid-template-columns: repeat(2, 1fr); }
+  .sys-stat:nth-child(2) { border-right: none; }
+  .sys-stat:nth-child(-n+2) { border-bottom: 1px solid var(--border-color); }
+  .sys-t { display: none; }
 }
 @media (max-width: 520px) {
-  .fgrid { grid-template-columns: 1fr; }
+  .sys-grid { grid-template-columns: 1fr; }
+  .sys-grid .mod { border-right: none !important; border-bottom: 1px solid var(--border-color) !important; }
+  .sys-grid .mod:last-child { border-bottom: none !important; }
   .sec-note { display: none; }
-  .statbar .stat { padding: 16px 18px; }
-  .statbar .v { font-size: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .stat-live-dot, .fhead .fdot, .fcursor { animation: none !important; }
+  .sys-live-dot, .mod-led, .cursor, .sys-meter i::after { animation: none !important; }
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -3835,35 +3866,10 @@ footer {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
-   3D DEPTH PASS — feature cards only.
-   (A hero-wall perspective tilt lived here briefly; removed at the
-   founder's request — the hero wall stays flat.)
-   Feature cards get pointer-following 3D tilt + a green glow that tracks
-   the cursor (fine-pointer devices only).
+   (The feature-card 3D tilt pass was removed with the Features-A grid.
+   Features B uses .mod cells in a shared-border frame whose hover is a
+   flat inset bar — a pointer tilt would lift a cell out of the frame.)
    ═══════════════════════════════════════════════════════════════════════ */
-
-/* ── feature card tilt + cursor glow ── */
-@media (hover: hover) and (pointer: fine) {
-  .fgrid { perspective: 1400px; }
-  .fcard {
-    position: relative;
-    transform-style: preserve-3d;
-  }
-  .fcard::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background: radial-gradient(220px circle at var(--mx, 50%) var(--my, 50%),
-      rgba(57, 255, 136, 0.09), transparent 65%);
-    opacity: 0;
-    transition: opacity 0.25s ease;
-  }
-  .fcard:hover::after { opacity: 1; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .fcard::after { display: none; }
-}
 
 /* ═══════════════════════════════════════════════════════════════════════
    NETWORK SECTION — full-bleed 3D smart-money node graph (Network A)
