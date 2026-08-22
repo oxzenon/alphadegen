@@ -44,6 +44,37 @@
             #00FF99,
             #00C27A
         );
+
+    /* ── LAYOUT / RHYTHM SYSTEM (mobile-first) ──────────────────────────
+       One page gutter every section shares so edges align across the page.
+       Fluid so it grows from 16px on a phone to 32px on desktop with no
+       breakpoint steps. */
+    --gutter: clamp(16px, 5vw, 32px);
+    --maxw: 1240px;              /* shared content max-width */
+
+    /* spacing scale — use instead of hardcoded px so vertical rhythm is consistent */
+    --sp-1: 4px;
+    --sp-2: 8px;
+    --sp-3: 12px;
+    --sp-4: 16px;
+    --sp-5: 24px;
+    --sp-6: 32px;
+    --sp-7: 48px;
+    --sp-8: 64px;
+
+    /* radius scale */
+    --r-sm: 6px;
+    --r-md: 10px;
+    --r-lg: 14px;
+
+    /* fluid type — headlines scale smoothly instead of stepping through
+       five per-breakpoint overrides. min chosen to fit a 320px viewport. */
+    --fs-h1: clamp(38px, 9vw, 168px);
+    --fs-h2: clamp(28px, 6vw, 56px);
+    --fs-h3: clamp(20px, 4vw, 28px);
+
+    /* minimum comfortable touch target */
+    --tap: 44px;
 }
 
 
@@ -64,6 +95,11 @@ html{
    widths keeps the page locked to the viewport; the component fixes below make
    the content actually fit rather than just hiding the overflow. */
 html, body { overflow-x: hidden; max-width: 100%; }
+
+/* Media/tables never exceed their container — a second overflow backstop so
+   a wide image, canvas, or table can't force a horizontal scroll on phones. */
+img, svg, canvas, video, table { max-width: 100%; }
+html { -webkit-text-size-adjust: 100%; }
 
 /* Lightweight reveal-on-scroll animation (performant) */
 .reveal{
@@ -198,9 +234,9 @@ html, body { overflow-x: hidden; max-width: 100%; }
   flex-direction: column;
   justify-content: center;
   gap: 5px;
-  width: 40px;
-  height: 40px;
-  padding: 8px;
+  width: var(--tap);
+  height: var(--tap);
+  padding: 10px;
   background: transparent;
   border: 1px solid var(--text-secondary);
   border-radius: 8px;
@@ -1087,7 +1123,7 @@ body.modal-open {
 
 #feature,
 #Features {
-  padding: 60px 40px;
+  padding: 60px var(--gutter);
   max-width: 1200px;
   margin: 0 auto;
 }
@@ -1421,7 +1457,7 @@ body.modal-open {
 
 
 .cta-section {
-  padding: 40px;
+  padding: 40px var(--gutter);
   max-width: 100%; /* change from 1200px */
   margin: 0 auto;
 }
@@ -1587,7 +1623,7 @@ body.modal-open {
 
 footer {
   border-top: 1px solid rgba(255, 255, 255, 0.07);
-  padding: 60px 40px 30px;
+  padding: 60px var(--gutter) 30px;
   max-width: 100%; /* change from 1200px */
   margin: 0 auto;
 }
@@ -1640,6 +1676,11 @@ footer {
   color: var(--text-muted);
   font-size: 14px;
   transition: border-color .2s, color .2s;
+}
+/* Touch: give footer social icons a full 44px tap target */
+@media (pointer: coarse) {
+  .footer-socials { gap: 12px; }
+  .footer-socials a { width: var(--tap); height: var(--tap); font-size: 16px; }
 }
 
 .footer-socials a:hover {
@@ -1809,7 +1850,7 @@ footer {
 
   /* Features grid → single column */
   #feature,
-  #Features { padding: 36px 12px; }
+  #Features { padding: 36px var(--gutter); }
   .features-grid {
     grid-template-columns: 1fr;
     gap: 12px;
@@ -1818,11 +1859,11 @@ footer {
   .features-title { font-size: 22px; margin-bottom: 20px; }
 
   /* Social proof — tighten outer padding & quote font */
-  .social-proof { padding: 24px 12px; }
+  .social-proof { padding: 24px var(--gutter); }
   .test-quote { font-size: 14px; }
 
   /* CTA section — shrink padding, headline, button group, radar */
-  .cta-section { padding: 20px 12px; }
+  .cta-section { padding: 20px var(--gutter); }
   .cta-inner {
     padding: 28px 16px;
     gap: 20px;
@@ -1835,7 +1876,7 @@ footer {
   .ring-1 { width: 30px; height: 30px; }
 
   /* Footer — single column, tighter padding & gap */
-  footer { padding: 30px 14px 16px; }
+  footer { padding: 30px var(--gutter) 16px; }
   .footer-inner {
     grid-template-columns: 1fr;
     gap: 18px;
@@ -2576,7 +2617,7 @@ footer {
 
 /* ── Track-record Leaderboard ─────────────────────────────────────── */
 .leaderboard-section {
-  padding: 96px 24px 64px;
+  padding: 96px var(--gutter) 64px;
   background: var(--bg-main);
   scroll-margin-top: 96px;
 }
@@ -2736,6 +2777,8 @@ footer {
 .lb-table-wrap {
   flex: 1;
   overflow-y: auto;
+  overflow-x: auto;               /* graceful horizontal scroll on narrow phones */
+  -webkit-overflow-scrolling: touch;
 }
 .lb-table {
   width: 100%;
@@ -2899,6 +2942,12 @@ footer {
 }
 .lb-tg-link + .lb-dex-link { margin-left: 4px; }
 
+/* Touch devices: expand the small table/link hit areas to a comfortable tap
+   size without bloating the dense desktop table (mouse keeps the 24px look). */
+@media (pointer: coarse) {
+  .lb-dex-link, .lb-tg-link { width: var(--tap); height: var(--tap); }
+}
+
 /* Phase 3 — "View on Telegram" link on recent-verdicts feed rows */
 .lb-feed-tg {
   color: var(--text-muted);
@@ -3039,7 +3088,7 @@ footer {
   .leaderboard-grid { grid-template-columns: 1fr; }
   .lb-card { min-height: 0; }
   .leaderboard-head h2 { font-size: 34px; }
-  .leaderboard-section { padding: 72px 18px 48px; }
+  .leaderboard-section { padding: 72px var(--gutter) 48px; }
 }
 
 @media (max-width: 560px) {
@@ -3209,7 +3258,7 @@ footer {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  padding: 90px 32px 60px;
+  padding: 90px var(--gutter) 60px;
   max-width: 1240px;
   margin: 0 auto;
   width: 100%;
@@ -3334,7 +3383,7 @@ footer {
   gap: 12px;
   flex-wrap: wrap;
   margin: 0;
-  padding: 14px 32px;
+  padding: 14px var(--gutter);
   border-top: 1px solid rgba(22, 48, 64, 0.5);
   background: rgba(4, 9, 14, 0.82);
   backdrop-filter: blur(6px);
@@ -3368,12 +3417,19 @@ footer {
 }
 
 @media (max-width: 768px) {
-  .hw-content { padding: 70px 18px 40px; }
+  .hw-content { padding: 70px var(--gutter) 40px; }
   .hw-alpha { -webkit-text-stroke-width: 1.6px; }
   .hw-col:nth-child(n+4) { display: none; }
   .hw-proof { font-size: 11px; }
-  .hero-wall .hw-strip.token-card { padding: 12px 18px; }
-  .hero-wall .hw-strip .cards:nth-child(n+3) { display: none; }
+  .hero-wall .hw-strip.token-card { padding: 12px var(--gutter); }
+  /* stats stay visible on mobile — reflow the 4-up strip into a tidy 2×2
+     grid instead of hiding half of them (was: hide cards 3–4). */
+  .hero-wall .hw-strip.token-card {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px 16px;
+  }
+  .hero-wall .hw-strip .cards { justify-content: flex-start; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3490,7 +3546,7 @@ footer {
 .sec-title {
   font-family: 'Anton', Impact, 'Franklin Gothic Medium', sans-serif;
   font-weight: 400;
-  font-size: clamp(34px, 4.6vw, 56px);
+  font-size: var(--fs-h2);
   line-height: 0.95;
   letter-spacing: 0.01em;
   text-transform: uppercase;
@@ -3621,7 +3677,7 @@ footer {
    ═══════════════════════════════════════════════════════════════════════ */
 
 .social-proof {
-  padding: 32px 24px 0;
+  padding: 32px var(--gutter) 0;
   background: var(--bg-main);
 }
 .sp-inner {
@@ -3904,7 +3960,7 @@ footer {
   max-width: 1240px;
   width: 100%;
   margin: 0 auto;
-  padding: 90px 32px;
+  padding: 90px var(--gutter);
 }
 .net-inner { max-width: 520px; }
 .net-eyebrow {
@@ -3983,9 +4039,22 @@ footer {
 }
 
 @media (max-width: 768px) {
-  .net-section { min-height: 72vh; }
-  .net-content { padding: 64px 18px; }
-  .net-readout { display: none; }
+  .net-section { min-height: 72vh; flex-direction: column; justify-content: center; }
+  .net-content { padding: 64px var(--gutter) 0; }
+  /* keep the 3 live stats — pull them into the content flow (below the copy)
+     as a horizontal row instead of hiding them (was: display:none). */
+  .net-readout {
+    position: static;
+    width: 100%;
+    max-width: 1240px;
+    margin: 16px auto 0;
+    padding: 0 var(--gutter) 48px;
+    text-align: left;
+    line-height: 1.7;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 20px;
+  }
   .net-scrim {
     background:
       linear-gradient(0deg, rgba(4,9,14,.9) 0%, rgba(4,9,14,.55) 40%, rgba(4,9,14,.35) 100%);
