@@ -2835,6 +2835,10 @@ footer {
 .lb-verdict-very       { color: #39FF88; background: rgba(57,255,136,0.1); }
 .lb-verdict-moderately { color: #facc15; background: rgba(250,204,21,0.08); }
 .lb-verdict-runner     { color: #c084fc; background: rgba(192,132,252,0.1); }
+/* Public trending stream — these are momentum tags, not AI verdicts, so they read
+   as neutral/informational instead of borrowing the green "the AI likes this" language. */
+.lb-verdict-trending   { color: #38bdf8; background: rgba(56,189,248,0.08); }
+.lb-verdict-smart      { color: #fb923c; background: rgba(251,146,60,0.08); }
 .lb-empty {
   text-align: center;
   padding: 28px 12px;
@@ -2959,6 +2963,14 @@ footer {
   gap: 4px;
 }
 .lb-feed-tg:hover { color: #2aabee; }
+/* Telegram receipt + DexScreener chart sit side-by-side inside the column-flex
+   .lb-feed-side, so two icons don't add a third row to every feed entry. */
+.lb-feed-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.lb-feed-links .lb-feed-tg { margin-top: 0; }
 
 /* CTA pill embedded in the leaderboard disclaimer */
 .lb-tg-cta {

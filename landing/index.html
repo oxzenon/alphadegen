@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AlphaDegens | Home of web3 jobbers and degenerates</title>
     <link rel="icon" type="image/png" href="/img/alpha-icon.png">
-    <link rel="stylesheet" type="text/css" href="style.css?v=3">
+    <link rel="stylesheet" type="text/css" href="style.css?v=4">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
     <!-- Hero wall typography: Anton (poster headline) + JetBrains Mono (data). tsParticles
          was removed with the old particle hero — the wall replaces it at near-zero JS cost. -->
@@ -328,7 +328,7 @@
     <div class="leaderboard-head">
       <span class="leaderboard-eyebrow">PROOF LAYER</span>
       <h2>The <span class="leaderboard-accent">Track Record</span>.</h2>
-      <p class="leaderboard-sub">Every Alpha AI verdict is logged and auto-graded against on-chain market cap. No edits, no cherry-picks — just receipts.</p>
+      <p class="leaderboard-sub">Every call posted to our public Telegram is logged and auto-graded against on-chain market cap. No edits, no cherry-picks &mdash; open any row and check the message yourself.</p>
     </div>
 
     <div class="leaderboard-grid">
@@ -338,18 +338,23 @@
           <span class="lb-window" data-lb-window>LAST 30D</span>
         </header>
         <div class="lb-stat-row">
+          <!-- Tile labels + the footnote are rewritten by script.js from the
+               payload's `track` field: the board mirrors ONE Telegram stream and
+               the two tiles mean different things per stream (public = all calls
+               / 5x runners, premium = conviction / runner verdicts). Markup ships
+               with the public-stream copy since that's the current default. -->
           <div class="lb-stat lb-stat--waiting">
-            <span class="lb-stat-label">CONVICTION</span>
+            <span class="lb-stat-label" data-lb-conviction-label>PUBLIC CALLS</span>
             <span class="lb-stat-value" data-lb-conviction-rate>0%</span>
             <span class="lb-stat-sub" data-lb-conviction-meta>0 calls</span>
           </div>
           <div class="lb-stat lb-stat--waiting">
-            <span class="lb-stat-label">RUNNER</span>
+            <span class="lb-stat-label" data-lb-runner-label>5X+ RUNNERS</span>
             <span class="lb-stat-value" data-lb-runner-rate>0%</span>
             <span class="lb-stat-sub" data-lb-runner-meta>0 calls</span>
           </div>
         </div>
-        <p class="lb-stat-foot">Conviction grades at 2&times; entry MC. Runner candidates grade at 3&times; entry MC.</p>
+        <p class="lb-stat-foot" data-lb-stat-foot>Every call graded at 2&times; the market cap it was posted at. 5X+ counts the decided calls that kept running.</p>
       </article>
 
       <article class="lb-card lb-card-table">
@@ -567,7 +572,7 @@
       </div>
     </div>
 
-    <script src="/landing/script.js"></script>
+    <script src="/landing/script.js?v=2"></script>
     <!-- Features section live readouts + statbar counters. Loads after
          script.js so it can borrow real token symbols from alphaState. -->
     <script src="/landing/features-live.js"></script>

@@ -738,8 +738,11 @@ setInterval(() => {
 
   const elConvictionRate = section.querySelector('[data-lb-conviction-rate]');
   const elConvictionMeta = section.querySelector('[data-lb-conviction-meta]');
+  const elConvictionLabel = section.querySelector('[data-lb-conviction-label]');
   const elRunnerRate     = section.querySelector('[data-lb-runner-rate]');
   const elRunnerMeta     = section.querySelector('[data-lb-runner-meta]');
+  const elRunnerLabel    = section.querySelector('[data-lb-runner-label]');
+  const elStatFoot       = section.querySelector('[data-lb-stat-foot]');
   const elWindow         = section.querySelector('[data-lb-window]');
   const tbodyTop         = section.querySelector('[data-lb-top]');
   const ulRecent         = section.querySelector('[data-lb-recent]');
@@ -766,14 +769,23 @@ setInterval(() => {
     if (h < 24) return h + 'h ago';
     return Math.floor(h / 24) + 'd ago';
   }
+  // The public trending stream writes a synthetic 'TRENDING' verdict (and
+  // 'SMART MONEY' for whale-cluster alerts) — neither is an AI verdict, so
+  // labelling them "BULLISH" via the old else-branch would have overstated the
+  // call. They get their own badges; the AI verdicts below are unchanged for
+  // when the board is pointed back at the premium stream.
   function verdictBadge(v) {
     const verdict = (v || '').toUpperCase();
     const cls =
+      verdict === 'TRENDING'          ? 'lb-verdict-trending' :
+      verdict === 'SMART MONEY'       ? 'lb-verdict-smart' :
       verdict === 'RUNNER CANDIDATE'  ? 'lb-verdict-runner' :
       verdict === 'VERY BULLISH'      ? 'lb-verdict-very' :
       verdict === 'MODERATELY BULLISH'? 'lb-verdict-moderately' :
                                         'lb-verdict-bullish';
     const label =
+      verdict === 'TRENDING'          ? 'TRENDING' :
+      verdict === 'SMART MONEY'       ? 'SMART $' :
       verdict === 'RUNNER CANDIDATE'  ? 'RUNNER' :
       verdict === 'MODERATELY BULLISH'? 'MOD BULL' :
       verdict === 'VERY BULLISH'      ? 'V. BULL' :
@@ -839,6 +851,20 @@ setInterval(() => {
     if (elConvictionMeta) elConvictionMeta.textContent = conv.calls + ' calls · ' + conv.wins + 'W / ' + conv.losses + 'L';
     if (elRunnerMeta)     elRunnerMeta.textContent     = run.calls + ' calls · ' + run.wins + 'W / ' + run.losses + 'L';
     if (elWindow)         elWindow.textContent = 'LAST ' + (data.windowDays || 30) + 'D';
+
+    // Which stream the board mirrors is a server-side switch (LEADERBOARD_SOURCE),
+    // so the tile labels come from the payload rather than being hardcoded — the
+    // two tiles genuinely measure different things per stream. Defaults to the
+    // public copy to match the shipped markup if an older payload omits `track`.
+    const isPublic = (data.track || 'public') === 'public';
+    const runMult = data.runnerMultiple || (isPublic ? 5 : 3);
+    if (elConvictionLabel) elConvictionLabel.textContent = isPublic ? 'PUBLIC CALLS' : 'CONVICTION';
+    if (elRunnerLabel)     elRunnerLabel.textContent     = isPublic ? runMult + 'X+ RUNNERS' : 'RUNNER';
+    if (elStatFoot) {
+      elStatFoot.textContent = isPublic
+        ? 'Every call graded at 2× the market cap it was posted at. ' + runMult + 'X+ counts the decided calls that kept running.'
+        : 'Conviction grades at 2× entry MC. Runner candidates grade at 3× entry MC.';
+    }
 
     // scan-sweep on the stat tiles only while they have nothing to report
     if (elConvictionRate) {
@@ -928,6 +954,13 @@ setInterval(() => {
           const tgLink = r.tgMessageUrl
             ? '<a class="lb-feed-tg" href="' + escHtml(r.tgMessageUrl) + '" target="_blank" rel="noopener noreferrer" aria-label="View on Telegram"><i class="fa-brands fa-telegram"></i></a>'
             : '';
+          // Chart link as well as the Telegram receipt: the point of mirroring the
+          // public stream is that a visitor can audit a row, and the tg link is
+          // null whenever the board is pointed at the private stream.
+          const dexHref = dexLinkFor(r.chain, r.ca);
+          const dexLink = dexHref
+            ? '<a class="lb-feed-tg" href="' + dexHref + '" target="_blank" rel="noopener noreferrer" aria-label="Open on DexScreener"><i class="fa-solid fa-arrow-up-right-from-square"></i></a>'
+            : '';
           const key = escHtml((r.symbol || '') + '|' + (r.ts || '') + '|' + (r.outcome || ''));
           return '<li class="lb-feed-row" data-key="' + key + '">'
             + '<div class="lb-feed-main">'
@@ -937,7 +970,9 @@ setInterval(() => {
             + '<div class="lb-feed-side">'
             +   '<span class="lb-outcome ' + outcomeCls + '">' + outcomeIcon + ' ' + r.outcome + '</span>'
             +   '<span class="lb-feed-ago">' + ago + '</span>'
-            +   tgLink
+            // .lb-feed-side is a column flex — the two links go in their own
+            // inline row so a second icon doesn't make every row taller.
+            +   ((tgLink || dexLink) ? '<span class="lb-feed-links">' + tgLink + dexLink + '</span>' : '')
             + '</div>'
             + '</li>';
         }).join('');

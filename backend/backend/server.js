@@ -364,12 +364,34 @@ const CALL_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 // wick from being graded as a permanent loss the instant it touches the level.
 const LOSS_CONFIRM_STRIKES = 2;
 const LEADERBOARD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-// Which Telegram stream the public landing-page leaderboard mirrors. Switched
-// from 'tg-public' (trending firehose) to 'tg-private' (the AI-gated premium
-// conviction calls) so the "Track Record / Proof Layer" on the landing page
-// showcases the paid product's real graded win rate, not the unfiltered feed.
-// Private calls are graded WIN/LOSS by the same on-chain sweep as public ones.
-const LEADERBOARD_SOURCE = 'tg-private';
+// Which Telegram stream the public landing-page leaderboard mirrors.
+//
+// HISTORY — this has now been pointed both ways, so keep both rationales:
+//   'tg-private' (Jun 28 – Aug 24) — the AI-gated premium conviction calls, so
+//     the "Track Record / Proof Layer" showed the paid product's graded win rate
+//     instead of the ~12.8%-win unfiltered firehose. The cost: the proof layer
+//     went dark to anyone who could actually verify it. Private t.me/c/ message
+//     URLs don't resolve for non-members, so every row was an unclickable claim,
+//     and the conviction pass posts rarely enough that the board often sat empty.
+//   'tg-public' (current) — the GMGN trending firehose. Lower win rate, but every
+//     row links to a real public message a visitor can open and check against
+//     on-chain history. That verifiability IS the proof layer's job; a higher
+//     number nobody can audit isn't proof. The premium stream's win rate is still
+//     measured — privately, via /api/debug/win-rate + buildPrivateStats().
+//
+// Both streams are graded WIN/LOSS by the same on-chain sweep (gradeOpenCalls),
+// so switching this constant changes only which records surface publicly.
+// Env-overridable so the founder can flip it back without a code deploy; an
+// unrecognized value falls back to 'tg-public' rather than silently emptying the
+// board (a typo'd source matches no record and renders as "0 calls").
+const LEADERBOARD_SOURCES = new Set(['tg-public', 'tg-private']);
+const LEADERBOARD_SOURCE = LEADERBOARD_SOURCES.has(process.env.LEADERBOARD_SOURCE)
+  ? process.env.LEADERBOARD_SOURCE
+  : 'tg-public';
+// Bar for the second HIT RATE tile on the public (trending) board. The grader
+// calls a WIN at 2x, so "how many ran 5x+" is the interesting follow-up number
+// rather than a second copy of the same statistic.
+const LEADERBOARD_RUNNER_MULTIPLE = 5;
 const GRADER_INTERVAL_MS = 5 * 60 * 1000;
 const LEADERBOARD_CACHE_TTL_MS = 60 * 1000;
 const TRACKED_VERDICTS = new Set([
@@ -675,6 +697,10 @@ async function ensureCallsSchema() {
   // Simulated paper-mode bankroll (SOL). Seeded 100; paper buys debit, paper
   // exits credit proceeds back. /paper reset restores it. Idempotent.
   await pool.query(`ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS paper_balance_sol NUMERIC(20,9) NOT NULL DEFAULT 100`);
+  // Per-user real-money authorization, stamped when an invite code is redeemed.
+  // Replaced flipping the global AUTO_TRADE_LIVE_ENABLED for everyone at once.
+  // Authorized ≠ armed: paper_mode stays TRUE until "/paper off confirm".
+  await pool.query(`ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS live_authorized_at TIMESTAMPTZ`);
   await pool.query(`CREATE TABLE IF NOT EXISTS positions (
     id              SERIAL PRIMARY KEY,
     user_id         INT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -735,6 +761,23 @@ async function ensureCallsSchema() {
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
   await pool.query(`CREATE INDEX IF NOT EXISTS withdrawals_user_idx ON withdrawals (user_id)`);
+  // Invite codes — the only self-service way into the bot during private beta.
+  // /gencode mints, "/redeem <CODE> <email>" spends. Single-use: a non-null
+  // redeemed_by_user_id is the spent marker, so a leaked spent code is inert.
+  // Mirrors schema.sql; kept here so a fresh DB boots without a psql -f run.
+  await pool.query(`CREATE TABLE IF NOT EXISTS access_codes (
+    id                  SERIAL PRIMARY KEY,
+    code                TEXT NOT NULL UNIQUE,
+    created_by_user_id  INT REFERENCES users(id) ON DELETE SET NULL,
+    note                TEXT,
+    expires_at          TIMESTAMPTZ,
+    redeemed_by_user_id INT REFERENCES users(id) ON DELETE SET NULL,
+    redeemed_chat_id    TEXT,
+    redeemed_at         TIMESTAMPTZ,
+    revoked_at          TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
+  await pool.query(`CREATE INDEX IF NOT EXISTS access_codes_redeemed_by_idx ON access_codes (redeemed_by_user_id)`);
 
   callsDbReady = true;
   return true;
@@ -1360,10 +1403,11 @@ async function pollGmgnAndMatch() {
 //     bullish case survives. Fail-closed. This is the paid surface — every
 //     call carries entry/target/invalidation. Daily cap bounds the volume.
 //
-// Two separate logCall sources (tg-public / tg-private). The leaderboard
-// filter (buildLeaderboardPayload) still keys on tg-public — that's now the
-// trending stream, not the AI stream, which is exactly what the user wants
-// shown publicly.
+// Two separate logCall sources (tg-public / tg-private). The public leaderboard
+// filter (buildLeaderboardPayload) keys on whichever one LEADERBOARD_SOURCE names
+// — currently tg-public, the trending stream, because its message links are the
+// only ones a non-member can actually open. See that constant for the full
+// rationale; the private stream's win rate is reported by /api/debug/win-rate.
 const { postMessage: tgPostMessage, sendPhoto: tgSendPhoto, buildMessageUrl: tgBuildMessageUrl, TelegramRateLimitError } = require('./telegramBot');
 const { renderPnlCard, pnlCardReady } = require('./pnlCard');
 const TG_SCAN_INTERVAL_MS = 5 * 60 * 1000;
@@ -2268,26 +2312,64 @@ async function scanGmgnTrendingAndPost() {
 function buildLeaderboardPayload() {
   const now = Date.now();
   const cutoff = now - LEADERBOARD_WINDOW_MS;
+  const isPublicTrack = LEADERBOARD_SOURCE === 'tg-public';
   const records = [];
   for (const rec of callsIndex.values()) {
     if (rec.ts < cutoff) continue;
     if (rec.parseStatus !== 'ok') continue;
     // Leaderboard mirrors a single Telegram stream (LEADERBOARD_SOURCE).
     // User-pasted calls (no source) are excluded — they were misrepresented as
-    // "AlphaDegen calls" pre-Phase 3. Now keyed to the private conviction stream
-    // so the landing-page proof layer reflects the premium product's track record.
+    // "AlphaDegen calls" pre-Phase 3. Keyed to the public trending stream so
+    // every row on the proof layer links to a message a visitor can actually open.
     if (rec.source !== LEADERBOARD_SOURCE) continue;
     records.push(rec);
   }
+
+  // Every multiple shown here is measured against mcAtPost — the real, observable
+  // MC at the moment the call was posted — because that is the base
+  // gradeOpenCalls uses to decide WIN/LOSS. Reading entryMc instead (the AI's
+  // aspirational trigger price on the premium stream) let this table print "1.4x"
+  // beside a row the grader had already locked as a WIN. Trending records set
+  // mcAtPost === entryMc, so this is a no-op for the public stream and a
+  // consistency fix if the board is ever pointed back at the private one.
+  const baseOf = (r) => r.mcAtPost || r.entryMc || null;
+  const multipleOf = (r) => {
+    const b = baseOf(r);
+    return (b && r.peakMc) ? r.peakMc / b : null;
+  };
+
+  // Two HIT RATE tiles. What they measure depends on which stream we mirror:
+  //
+  //   tg-public (trending)  tile 1 = win rate of every trending call (WIN = 2x
+  //                         the MC at post). tile 2 = how many of the decided
+  //                         calls went on to run 5x+. Splitting this stream by
+  //                         verdict the way the premium one does would leave
+  //                         tile 2 permanently at "0 calls" — every trending
+  //                         record carries the same synthetic 'TRENDING'
+  //                         verdict, so RUNNER CANDIDATE never appears here.
+  //   tg-private (premium)  tile 1 = conviction verdicts (WIN = 2x). tile 2 =
+  //                         RUNNER CANDIDATE calls, which the grader holds to a
+  //                         higher 3x bar.
+  //
+  // Both tiles report wins / (wins + losses): OPEN and EXPIRED calls stay out of
+  // the denominator, so an undecided call can't drag the rate either way.
   const totals = {
     conviction: { calls: 0, wins: 0, losses: 0, winRate: 0 },
     runner: { calls: 0, wins: 0, losses: 0, winRate: 0 },
   };
   for (const rec of records) {
-    const bucket = rec.verdict === 'RUNNER CANDIDATE' ? totals.runner : totals.conviction;
+    const bucket = (!isPublicTrack && rec.verdict === 'RUNNER CANDIDATE') ? totals.runner : totals.conviction;
     bucket.calls++;
     if (rec.outcome === 'WIN') bucket.wins++;
     else if (rec.outcome === 'LOSS') bucket.losses++;
+  }
+  if (isPublicTrack) {
+    for (const rec of records) {
+      if (rec.outcome !== 'WIN' && rec.outcome !== 'LOSS') continue;
+      totals.runner.calls++;
+      if ((multipleOf(rec) || 0) >= LEADERBOARD_RUNNER_MULTIPLE) totals.runner.wins++;
+      else totals.runner.losses++;
+    }
   }
   for (const k of ['conviction', 'runner']) {
     const b = totals[k];
@@ -2301,20 +2383,25 @@ function buildLeaderboardPayload() {
   // a busted call was a winner. If you ever want to surface "still in play"
   // OPEN entries, give them their own card — don't mix them into the wins.
   const topPicks = records
-    .filter(r => r.peakMc && r.entryMc && r.outcome === 'WIN')
+    .filter(r => r.outcome === 'WIN' && multipleOf(r) != null)
     .map(r => ({
       symbol: r.symbol,
       name: r.name,
       ca: r.ca,
+      chain: r.chain || 'solana',
       verdict: r.verdict,
-      entryMc: r.entryMc,
+      // entryMc here is the label under "Entry → Peak", so it has to be the same
+      // number the multiple is computed from — see baseOf/multipleOf above.
+      entryMc: baseOf(r),
       peakMc: r.peakMc,
-      multiple: r.peakMc / r.entryMc,
+      multiple: multipleOf(r),
       outcome: r.outcome,
       ts: r.ts,
       // Private channel message URLs are t.me/c/<id> links that only resolve for
-      // members — omit them on the public leaderboard so we never render a dead link.
-      tgMessageUrl: LEADERBOARD_SOURCE === 'tg-private' ? null : (r.tgMessageUrl || null),
+      // members — omit them on the public leaderboard so we never render a dead
+      // link. On tg-public these are real t.me/<username>/<id> links, which is
+      // the whole point of mirroring the public stream: receipts you can open.
+      tgMessageUrl: isPublicTrack ? (r.tgMessageUrl || null) : null,
     }))
     .sort((a, b) => b.multiple - a.multiple)
     .slice(0, 10);
@@ -2325,11 +2412,13 @@ function buildLeaderboardPayload() {
     .slice(0, 8)
     .map(r => ({
       symbol: r.symbol,
+      ca: r.ca,
+      chain: r.chain || 'solana',
       verdict: r.verdict,
       outcome: r.outcome,
-      multiple: r.peakMc && r.entryMc ? r.peakMc / r.entryMc : null,
+      multiple: multipleOf(r),
       ts: r.lastChecked || r.ts,
-      tgMessageUrl: LEADERBOARD_SOURCE === 'tg-private' ? null : (r.tgMessageUrl || null),
+      tgMessageUrl: isPublicTrack ? (r.tgMessageUrl || null) : null,
     }));
 
   const whaleMatches = whaleMatchesRecent.slice(-8).reverse().map(m => ({
@@ -2348,6 +2437,11 @@ function buildLeaderboardPayload() {
     ok: true,
     windowDays: Math.round(LEADERBOARD_WINDOW_MS / (24 * 60 * 60 * 1000)),
     generatedAt: now,
+    // Lets the landing page label the tiles for whichever stream is being
+    // mirrored instead of hardcoding "CONVICTION / RUNNER" (which was wrong for
+    // the trending feed) — see the render() switch in landing/script.js.
+    track: isPublicTrack ? 'public' : 'private',
+    runnerMultiple: isPublicTrack ? LEADERBOARD_RUNNER_MULTIPLE : 3,
     totals,
     topPicks,
     recent,
@@ -7978,11 +8072,15 @@ async function tgHeartbeat() {
 //
 // GATING: nothing here does anything unless AUTO_TRADE_ENABLED === 'true' (global
 // kill switch) AND a user has bot_settings.auto_trade_enabled = true (per-user
-// gate). REAL-MONEY buys additionally require AUTO_TRADE_LIVE_ENABLED === 'true'
-// (two-key launch: the user's /paper off AND the platform flag). Exits are still
-// DB-only — live sells + pending-row reconciliation land in step 5 of the build,
-// and AUTO_TRADE_LIVE_ENABLED must stay UNSET until they do: an unconfirmed live
-// buy leaves a pending row that only reconciliation can resolve.
+// gate). REAL-MONEY buys additionally require that user to be live-authorized —
+// see liveTradingAuthorized() below: normally that comes from redeeming an invite
+// code, with AUTO_TRADE_LIVE_ENABLED kept as a global override that authorizes
+// everyone at once. Two keys still: authorization AND the user's own /paper off.
+//
+// Live EXITS are fully implemented (executeLiveSell + reconcilePendingBuys) and
+// are deliberately NOT gated on live authorization — see the comment in
+// monitorPositions(): a flag that stops new risk must never strand money that is
+// already in a position.
 // ══════════════════════════════════════════════════════════════════════════
 const WSOL_MINT = 'So11111111111111111111111111111111111111112';
 const AUTO_TRADE_MONITOR_INTERVAL_MS = 30 * 1000;   // TP/SL poll cadence
@@ -7996,6 +8094,26 @@ let _solPriceCache = { usd: null, at: 0 };
 
 function autoTradeGloballyOn() {
   return process.env.AUTO_TRADE_ENABLED === 'true';
+}
+
+// May this user's REAL SOL be spent? Two independent sources of authorization:
+//
+//   1. bot_settings.live_authorized_at — stamped when they redeemed an invite
+//      code. This is the normal path, and the reason onboarding a tester no
+//      longer means editing env vars or curling /api/debug/link-tg by hand.
+//   2. AUTO_TRADE_LIVE_ENABLED === 'true' — global override that authorizes
+//      EVERY linked user at once. Kept for the founder's own pre-code account
+//      and for the existing harnesses, which seed bot_settings rows directly.
+//
+// Authorization is NOT arming. paper_mode must also be false, which only
+// "/paper off confirm" can do, so redeeming a code can never spend SOL by
+// itself. AUTO_TRADE_ENABLED remains the master kill switch above both.
+//
+// Callers pass a row from getAutoTradeUsers() or tgCmdUserFor() — both select
+// live_authorized_at. Pass a row missing that column and this fails CLOSED.
+function liveTradingAuthorized(user) {
+  if (process.env.AUTO_TRADE_LIVE_ENABLED === 'true') return true;
+  return !!(user && user.live_authorized_at);
 }
 
 // Fetch a single token's live price + MC by mint via DexScreener (highest-liq
@@ -8109,7 +8227,8 @@ async function getAutoTradeUsers() {
   const { rows } = await pool.query(
     `SELECT bs.user_id, bs.buy_amount_sol, bs.tp_levels, bs.sl_percent,
             bs.paper_mode, bs.min_conviction, bs.max_rug_risk, bs.telegram_chat_id,
-            bs.paper_balance_sol, uw.public_key, uw.sol_balance_cached
+            bs.paper_balance_sol, bs.live_authorized_at,
+            uw.public_key, uw.sol_balance_cached
        FROM bot_settings bs
        JOIN user_wallets uw ON uw.user_id = bs.user_id
       WHERE bs.auto_trade_enabled = TRUE`
@@ -8200,9 +8319,11 @@ async function executePaperBuy(user, scored, signal, buySol) {
 // chain interaction, so two concurrent signals can never both sign (the loser's
 // INSERT returns nothing and costs nothing). See the Phase 4 plan §4.
 async function executeLiveBuy(user, scored, signal, buySol) {
-  // Gate 2 of the two-key launch: user's paper_mode=false alone is not enough.
-  if (process.env.AUTO_TRADE_LIVE_ENABLED !== 'true') {
-    console.warn(`[auto-trade] user ${user.user_id} is live-mode but AUTO_TRADE_LIVE_ENABLED is unset — skipping buy (fail-closed)`);
+  // Gate 2 of the two-key launch: user's paper_mode=false alone is not enough —
+  // they must also be live-authorized (redeemed invite code, or the global
+  // AUTO_TRADE_LIVE_ENABLED override). Fails closed.
+  if (!liveTradingAuthorized(user)) {
+    console.warn(`[auto-trade] user ${user.user_id} is live-mode but not live-authorized — skipping buy (fail-closed)`);
     return;
   }
   if (!user.public_key) return;
@@ -8799,9 +8920,11 @@ const pendingManualBuys = new Map();    // chatId → { userId, ca, buySol, symb
 // allowed_updates=["message"] and drop anything that isn't a private chat, so
 // channel traffic can never reach command handling.
 //
-// User linking is MANUAL for beta (deliberate, per build plan): set
-// bot_settings.telegram_chat_id to the user's DM chat id by hand. Unlinked
-// chats get a brush-off, not a signup flow.
+// User linking is SELF-SERVICE via invite codes (see tgCmdRedeem): the founder
+// mints a code with /gencode and hands it over, the tester spends it with
+// "/redeem <CODE> <email>". Unlinked chats can run /redeem, /start and /help and
+// nothing else. /api/debug/link-tg still exists as the manual escape hatch and is
+// what bootstraps the founder's own chat so /gencode recognizes them.
 
 const TG_CMD_POLL_TIMEOUT_S = 25;
 
@@ -8830,13 +8953,21 @@ async function tgCmdReply(chatId, text) {
 
 // A DM chat id maps to a user through bot_settings.telegram_chat_id (set by
 // hand during beta). Wallet columns come along for /wallet without a 2nd query.
+// u.email is joined in so /gencode can check ADMIN_EMAILS (admin is an email
+// allowlist in code, not a DB column, and Telegram only gives us a chat id).
+// The users JOIN is inner — bot_settings.user_id is a NOT NULL FK, so it can
+// never drop a row — while user_wallets stays LEFT: a linked user with no wallet
+// yet must still resolve, so tgCmdWallet can create it lazily.
 async function tgCmdUserFor(chatId) {
   const { rows } = await pool.query(
     `SELECT bs.user_id, bs.buy_amount_sol, bs.tp_levels, bs.sl_percent,
             bs.auto_trade_enabled, bs.paper_mode, bs.min_conviction, bs.max_rug_risk,
             bs.key_revealed_at, bs.key_ack_at, bs.paper_balance_sol,
+            bs.live_authorized_at,
+            u.email,
             uw.public_key, uw.sol_balance_cached
        FROM bot_settings bs
+       JOIN users u ON u.id = bs.user_id
   LEFT JOIN user_wallets uw ON uw.user_id = bs.user_id
       WHERE bs.telegram_chat_id = $1
       LIMIT 1`,
@@ -8973,12 +9104,12 @@ async function tgCmdWallet(chatId, user) {
     bal = rows.length ? Number(rows[0].sol_balance_cached) : 0;
     balLabel = ' (cached)';
   }
-  // Full two-key state, so a live-mode tester always sees whether the
-  // platform flag is actually armed.
+  // Full two-key state, so a live-mode tester always sees whether real buys can
+  // actually fire for THEM (authorization is per-user now, not platform-wide).
   const modeLine = user.paper_mode
     ? `Mode: 📝 Paper — trades are simulated`
-    : `Mode: 💸 LIVE — real SOL${process.env.AUTO_TRADE_LIVE_ENABLED === 'true'
-        ? '' : ' (platform live trading not yet enabled — no live buys will fire)'}`;
+    : `Mode: 💸 LIVE — real SOL${liveTradingAuthorized(user)
+        ? '' : ' (this account isn\'t authorized for live trading — no live buys will fire)'}`;
   // Paper bankroll shown alongside the real wallet so a paper-mode user sees the
   // simulated balance their trades actually draw from (the real wallet balance
   // is irrelevant to paper fills, but still shown for when they go live).
@@ -9136,8 +9267,8 @@ async function tgCmdBuy(chatId, user, args) {
   }
 
   // LIVE path — spends real SOL. Require an explicit confirm within 60s.
-  if (process.env.AUTO_TRADE_LIVE_ENABLED !== 'true') {
-    await tgCmdReply(chatId, `💸 Live trading isn't enabled on the platform yet, so manual live buys can't fire. You're in live mode though — switch to <code>/paper on</code> to test with the simulated bankroll.`);
+  if (!liveTradingAuthorized(user)) {
+    await tgCmdReply(chatId, `💸 This account isn't authorized for live trading, so manual live buys can't fire. You're in live mode though — switch to <code>/paper on</code> to test with the simulated bankroll.`);
     return;
   }
   if (!wantsConfirm) {
@@ -9210,8 +9341,8 @@ async function tgCmdSell(chatId, user, args) {
   }
 
   // LIVE full exit — reuse the monitor's swap path with a manual reason.
-  if (process.env.AUTO_TRADE_LIVE_ENABLED !== 'true') {
-    await tgCmdReply(chatId, `💸 Live trading isn't enabled on the platform, so this live position can't be manually sold here yet.`);
+  if (!liveTradingAuthorized(user)) {
+    await tgCmdReply(chatId, `💸 This account isn't authorized for live trading, so this live position can't be manually sold here yet.`);
     return;
   }
   await tgCmdReply(chatId, `💸 Closing live position in ${tgEscapeHtml(pos.token_symbol || '')}…`);
@@ -9239,7 +9370,7 @@ async function tgCmdPaper(chatId, user, args) {
       `Use <code>/paper on</code>, <code>/paper off</code>, or <code>/paper reset</code>.`);
     return;
   }
-  const liveArmed = process.env.AUTO_TRADE_LIVE_ENABLED === 'true';
+  const liveArmed = liveTradingAuthorized(user);
   // Turning paper OFF arms real spending → require the literal
   // "/paper off confirm". Stateless (no timed window like /withdraw): a mode
   // flip is repeatable and non-urgent. /paper on stays immediate — moving
@@ -9248,8 +9379,8 @@ async function tgCmdPaper(chatId, user, args) {
     await tgCmdReply(chatId,
       `⚠️ <b>Leaving paper mode means the bot trades REAL SOL from your wallet.</b>\n` +
       (liveArmed
-        ? `Platform live trading is enabled — buys will fire on the next qualifying signal.\n`
-        : `(Platform live trading is currently NOT enabled — no live buys will fire until it is, but your setting will already be armed.)\n`) +
+        ? `Your account is authorized for live trading — buys will fire on the next qualifying signal.\n`
+        : `(This account is NOT authorized for live trading — no live buys will fire, but your setting will already be armed.)\n`) +
       `\n👉 If you just want the bot to STOP trading, use /pause instead.\n` +
       `\nIf you're sure you want REAL-money mode: <b>/paper off confirm</b>`);
     return;
@@ -9260,7 +9391,7 @@ async function tgCmdPaper(chatId, user, args) {
     ? '📝 <b>Paper mode ON.</b> Trades are simulated — real signals, real prices, no real SOL spent.'
     : `💸 <b>Paper mode OFF.</b> ${liveArmed
         ? 'Live buys will fire on the next qualifying signal — real SOL.'
-        : 'Platform live trading is not yet enabled, so no live buys will fire yet — but your account is now armed for when it is.'}`);
+        : 'This account is not authorized for live trading, so no live buys will fire yet — but your account is now armed for when it is.'}`);
 }
 
 // Request leg of /withdraw: validate, hold the request, ask for confirmation.
@@ -9368,6 +9499,293 @@ async function tgCmdWithdrawConfirm(chatId, user) {
   }
 }
 
+// ── Invite codes: /redeem (tester) + /gencode (founder) ──────────────────────
+// The self-service replacement for hand-linking every beta tester through
+// /api/debug/link-tg. A code is the whole entitlement: redeeming it links the
+// chat, creates the encrypted wallet, and authorizes real-money mode.
+//
+// Alphabet deliberately excludes I, L, O, 0 and 1 — these get read aloud, typed
+// on phones, and copied out of DMs, and "was that an O or a zero" is a support
+// message the founder shouldn't have to answer. 31^8 ≈ 8.5e11 combinations, so
+// guessing is not a threat model even before the per-chat attempt limit below.
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const ACCESS_CODE_TTL_MS = 14 * 24 * 60 * 60 * 1000;   // 14 days to redeem
+// Per-chat failed-redeem limiter. In memory (like pendingWithdrawals) rather than
+// a DB column: an unlinked chat has no row to count on, and a restart clearing
+// the counter is harmless at this code space. Mirrors RESET_CODE_MAX_ATTEMPTS.
+const REDEEM_MAX_ATTEMPTS = 5;
+const REDEEM_ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
+const redeemAttempts = new Map();   // chatId → { count, firstAt }
+
+function generateAccessCode() {
+  const block = () => Array.from({ length: 4 },
+    () => CODE_ALPHABET[crypto.randomInt(0, CODE_ALPHABET.length)]).join('');
+  return `ALPHA-${block()}-${block()}`;
+}
+
+// Accept whatever the user actually types — lowercase, missing dashes, extra
+// spaces, the ALPHA prefix left off — and fold it to the stored form. Returns
+// null when the input can't be a code at all, so the caller rejects it without a
+// DB round-trip.
+//
+// No character substitution: O/0/I/L/1 are excluded from the alphabet, so a typed
+// one has no correct reading and guessing at it would turn a typo into a
+// different, valid-shaped code. Stripping the prefix is unambiguous because
+// "ALPHA" contains an L and therefore can never begin a code body.
+function normalizeAccessCode(raw) {
+  const core = String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^ALPHA/, '');
+  if (core.length !== 8) return null;
+  if (![...core].every(c => CODE_ALPHABET.includes(c))) return null;
+  return `ALPHA-${core.slice(0, 4)}-${core.slice(4)}`;
+}
+
+// True when this chat has burned through its failed-redeem budget. Successful
+// redemptions clear the counter; the window slides shut on its own.
+function redeemRateLimited(chatId) {
+  const rec = redeemAttempts.get(String(chatId));
+  if (!rec) return false;
+  if (Date.now() - rec.firstAt > REDEEM_ATTEMPT_WINDOW_MS) {
+    redeemAttempts.delete(String(chatId));
+    return false;
+  }
+  return rec.count >= REDEEM_MAX_ATTEMPTS;
+}
+function noteRedeemFailure(chatId) {
+  const key = String(chatId);
+  const rec = redeemAttempts.get(key);
+  if (!rec || Date.now() - rec.firstAt > REDEEM_ATTEMPT_WINDOW_MS) {
+    // Entries are only reclaimed when that same chat is seen again, so a flood
+    // from many chat ids would grow this forever in a long-lived process. Sweep
+    // expired entries once the map gets big — losing a counter costs nothing.
+    if (redeemAttempts.size > 500) {
+      const cutoff = Date.now() - REDEEM_ATTEMPT_WINDOW_MS;
+      for (const [k, v] of redeemAttempts) if (v.firstAt < cutoff) redeemAttempts.delete(k);
+    }
+    redeemAttempts.set(key, { count: 1, firstAt: Date.now() });
+  } else {
+    rec.count += 1;
+  }
+}
+
+// "/redeem <CODE> <email>" — the only command an UNLINKED chat may run.
+//
+// Deliberately requires an existing AlphaDegen account rather than creating one:
+// bot_settings.user_id is a NOT NULL FK to users, and minting a placeholder user
+// row per Telegram id would fork identity from the dashboard, the credits ledger
+// and the admin stats. One person, one account.
+//
+// Failure messages are intentionally uniform ("invalid or already used") for
+// every code-shaped rejection, matching the password-reset flow: a tester who
+// mistypes and a stranger probing the bot learn exactly the same thing.
+async function tgCmdRedeem(chatId, args) {
+  if (!callsDbReady) {
+    await tgCmdReply(chatId, '⚠️ The bot is still starting up — try again in a minute.');
+    return;
+  }
+  if (redeemRateLimited(chatId)) {
+    await tgCmdReply(chatId, '⚠️ Too many failed attempts. Wait 10 minutes and try again.');
+    return;
+  }
+
+  const code = normalizeAccessCode(args[0]);
+  const email = String(args[1] || '').trim().toLowerCase();
+  if (!args[0] || !args[1]) {
+    await tgCmdReply(chatId,
+      '📨 <b>Redeem your invite code</b>\n\n' +
+      'Send: <code>/redeem YOUR-CODE your@email.com</code>\n\n' +
+      'Use the email on your AlphaDegen account — the code links this Telegram ' +
+      'to that account. No account yet? Sign up first, then come back.');
+    return;
+  }
+  // Generic rejection, declared once and reused so every failure path is
+  // indistinguishable from the outside.
+  const generic = '❌ That code is invalid, expired, or already used.';
+  // Sanity check only — enough to skip a pointless DB round-trip on obvious
+  // garbage. Deliberately NOT a full email grammar: the users lookup below is
+  // the authoritative check, and a stricter pattern here would reject real
+  // addresses (no-TLD hosts, +tags, unicode) that the signup flow accepted.
+  if (!code || !/^[^@\s]+@[^@\s]+$/.test(email)) {
+    noteRedeemFailure(chatId);
+    await tgCmdReply(chatId, generic);
+    return;
+  }
+
+  // Is this chat already in? Answer before touching the code, so a tester who
+  // re-sends their code doesn't burn it or see a scary rejection.
+  const existing = await tgCmdUserFor(chatId);
+  if (existing) {
+    await tgCmdReply(chatId, '✅ You already have access — no code needed. Try /wallet or /help.');
+    return;
+  }
+
+  const { rows: userRows } = await pool.query(
+    'SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1', [email]);
+  if (!userRows.length) {
+    noteRedeemFailure(chatId);
+    await tgCmdReply(chatId,
+      `❌ No AlphaDegen account found for <b>${tgEscapeHtml(email)}</b>.\n\n` +
+      'Sign up on the site with that email first, then redeem your code here. ' +
+      'Your code has not been used.');
+    return;
+  }
+  const userId = userRows[0].id;
+
+  // Is that ACCOUNT already linked, to some other chat? Blocked: two chat ids
+  // pointing at one bot_settings row would let either one move the other's
+  // funds, and telegram_chat_id has no UNIQUE constraint to stop it.
+  const { rows: linkedRows } = await pool.query(
+    'SELECT telegram_chat_id FROM bot_settings WHERE user_id = $1 LIMIT 1', [userId]);
+  if (linkedRows.length && linkedRows[0].telegram_chat_id
+      && String(linkedRows[0].telegram_chat_id) !== String(chatId)) {
+    noteRedeemFailure(chatId);
+    await tgCmdReply(chatId,
+      '❌ That AlphaDegen account is already linked to a different Telegram account. ' +
+      'Message support if that wasn\'t you.');
+    return;
+  }
+
+  // CLAIM THE CODE FIRST, atomically. The guarded UPDATE is the lock: whoever
+  // flips redeemed_by_user_id from NULL wins, so two people racing one code (or
+  // one person double-tapping) can't both get in. Everything after this is
+  // recoverable; handing out two accounts on one code is not.
+  const claim = await pool.query(
+    `UPDATE access_codes
+        SET redeemed_by_user_id = $1, redeemed_chat_id = $2, redeemed_at = NOW()
+      WHERE code = $3
+        AND redeemed_by_user_id IS NULL
+        AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > NOW())
+      RETURNING id`,
+    [userId, String(chatId), code]
+  );
+  if (!claim.rows.length) {
+    noteRedeemFailure(chatId);
+    await tgCmdReply(chatId, generic);
+    return;
+  }
+  const codeId = claim.rows[0].id;
+
+  // From here the code is spent. Any failure below must RELEASE it, or the
+  // tester is locked out holding a code that looks used.
+  try {
+    if (!process.env.WALLET_ENCRYPTION_KEY) {
+      throw new Error('WALLET_ENCRYPTION_KEY not set');
+    }
+    // Link + authorize live in one upsert. paper_mode is left at its TRUE
+    // default: authorized is not armed, "/paper off confirm" is still required.
+    await pool.query(
+      `INSERT INTO bot_settings (user_id, telegram_chat_id, live_authorized_at)
+         VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+         SET telegram_chat_id   = EXCLUDED.telegram_chat_id,
+             live_authorized_at = COALESCE(bot_settings.live_authorized_at, NOW()),
+             updated_at         = NOW()`,
+      [userId, String(chatId)]
+    );
+    const wallet = await generateUserWallet(userId);   // idempotent, encrypted at rest
+    redeemAttempts.delete(String(chatId));
+    console.log(`[tg-cmd] code ${code} redeemed by user ${userId} (chat ${chatId})`);
+
+    await tgCmdReply(chatId,
+      `🎉 <b>You're in.</b> Welcome to AlphaDegen auto-trade.\n\n` +
+      `You start in <b>📝 paper mode</b> with a ${PAPER_STARTING_SOL} SOL simulated ` +
+      `bankroll — real signals, real prices, no real money. Nothing can spend your ` +
+      `SOL until you explicitly run <code>/paper off confirm</code>.\n\n` +
+      `👉 <b>/wallet</b> — your deposit address and balance\n` +
+      `👉 <b>/settings</b> — buy size, take-profit, stop-loss\n` +
+      `👉 <b>/help</b> — everything else`);
+
+    // Key reveal LAST and only on first creation: it's the one message that can
+    // never be re-sent, so it must not land before the user knows they're in.
+    if (wallet.created) await tgSendKeyReveal(chatId, userId);
+  } catch (err) {
+    // Release the code so the tester can retry once the cause is fixed.
+    await pool.query(
+      `UPDATE access_codes
+          SET redeemed_by_user_id = NULL, redeemed_chat_id = NULL, redeemed_at = NULL
+        WHERE id = $1`, [codeId]).catch(() => {});
+    console.warn(`[tg-cmd] redeem failed for user ${userId}, code released:`, err && err.message);
+    await tgCmdReply(chatId,
+      '⚠️ Something went wrong setting up your account. Your code has NOT been used — ' +
+      'try again in a minute, and tell the founder if it keeps failing.');
+  }
+}
+
+// "/gencode [count] [note]" — founder only.
+//
+// Admin is an email allowlist in code (ADMIN_EMAILS), and Telegram hands us a
+// chat id, so authorization runs chat → bot_settings → users.email. That means
+// the founder must ALREADY be linked to use this. Bootstrap for a fresh DB is
+// the existing manual path — backend/backend/link-me.sh, which curls
+// /api/debug/link-tg — after which every later tester comes in by code.
+//
+// Non-admins get the "unknown command" reply, not "forbidden": the command's
+// existence isn't advertised to testers.
+const GENCODE_MAX_BATCH = 20;
+
+async function tgCmdGencode(chatId, user, args) {
+  const count = Math.min(Math.max(parseInt(args[0], 10) || 1, 1), GENCODE_MAX_BATCH);
+  const note = args.slice(1).join(' ').slice(0, 200) || null;
+  const expiresAt = new Date(Date.now() + ACCESS_CODE_TTL_MS);
+
+  const made = [];
+  for (let i = 0; i < count; i++) {
+    // UNIQUE on code makes a collision a no-op insert rather than a duplicate;
+    // at 31^8 it effectively never happens, so one retry is plenty.
+    for (let attempt = 0; attempt < 2 && made.length === i; attempt++) {
+      const code = generateAccessCode();
+      const { rows } = await pool.query(
+        `INSERT INTO access_codes (code, created_by_user_id, note, expires_at)
+           VALUES ($1, $2, $3, $4)
+         ON CONFLICT (code) DO NOTHING
+         RETURNING code`,
+        [code, user.user_id, note, expiresAt]
+      );
+      if (rows.length) made.push(rows[0].code);
+    }
+  }
+  if (!made.length) {
+    await tgCmdReply(chatId, '⚠️ Could not generate codes — check the server logs.');
+    return;
+  }
+
+  const days = Math.round(ACCESS_CODE_TTL_MS / 86400000);
+  await tgCmdReply(chatId,
+    `🎟 <b>${made.length} invite code${made.length > 1 ? 's' : ''}</b>` +
+    `${note ? ` — ${tgEscapeHtml(note)}` : ''}\n\n` +
+    made.map(c => `<code>${c}</code>`).join('\n') +
+    `\n\nEach is single-use and expires in ${days} days. Tell the tester to send:\n` +
+    `<code>/redeem ${made[0]} their@email.com</code>\n\n` +
+    `They need an AlphaDegen account on that email first. Redeeming puts them in ` +
+    `paper mode and authorizes real money — it does not arm it.`);
+}
+
+// /codes — founder only. What's outstanding vs spent, so the founder can tell
+// whether a tester actually redeemed before debugging their setup.
+async function tgCmdCodes(chatId) {
+  const { rows } = await pool.query(
+    `SELECT ac.code, ac.note, ac.expires_at, ac.redeemed_at, ac.revoked_at, u.email
+       FROM access_codes ac
+       LEFT JOIN users u ON u.id = ac.redeemed_by_user_id
+      ORDER BY ac.created_at DESC
+      LIMIT 25`);
+  if (!rows.length) {
+    await tgCmdReply(chatId, 'No invite codes yet. Make some with <code>/gencode 5</code>.');
+    return;
+  }
+  const now = Date.now();
+  const line = (r) => {
+    if (r.revoked_at) return `🚫 <code>${r.code}</code> — revoked`;
+    if (r.redeemed_at) return `✅ <code>${r.code}</code> — ${tgEscapeHtml(r.email || 'unknown')}`;
+    if (r.expires_at && new Date(r.expires_at).getTime() < now) return `⌛ <code>${r.code}</code> — expired`;
+    return `🎟 <code>${r.code}</code> — unused${r.note ? ` (${tgEscapeHtml(r.note)})` : ''}`;
+  };
+  const open = rows.filter(r => !r.redeemed_at && !r.revoked_at
+    && !(r.expires_at && new Date(r.expires_at).getTime() < now)).length;
+  await tgCmdReply(chatId,
+    `🎟 <b>Invite codes</b> — ${open} still open\n\n` + rows.map(line).join('\n'));
+}
+
 async function handleTgCommand(chatId, text) {
   const parts = String(text).trim().split(/\s+/);
   const cmd = parts[0].toLowerCase().replace(/@[a-z0-9_]+$/i, '');   // strip @BotName suffix
@@ -9375,15 +9793,22 @@ async function handleTgCommand(chatId, text) {
 
   const user = await tgCmdUserFor(chatId);
   if (!user) {
-    // Logged so manual beta linking is a copy-paste job: take this chat id and
-    // set bot_settings.telegram_chat_id for the matching user row.
+    // /redeem is the ONE command an unlinked chat may run — it is how a chat
+    // becomes linked, so gating it behind the link check would be circular.
+    // It does its own rate limiting and validation.
+    if (cmd === '/redeem') { await tgCmdRedeem(chatId, args); return; }
+    // Logged so the manual escape hatch stays a copy-paste job: take this chat id
+    // and set bot_settings.telegram_chat_id for the matching user row.
     console.log(`[tg-cmd] unlinked chat ${chatId} sent: ${String(text).slice(0, 60)}`);
     // /start is auto-sent when a stranger taps "Start" — greet them warmly
     // instead of leading with a lock icon; same information, friendlier door.
     await tgCmdReply(chatId, cmd === '/start'
       ? '👋 <b>Welcome to AlphaDegen auto-trade</b> — copy-trading of GMGN smart-money signals.\n\n' +
-        'The bot is currently in <b>invite-only private beta</b> and this Telegram account isn\'t linked to an AlphaDegen account yet. Hang tight — access opens up soon.'
-      : '🔒 This bot is in <b>private beta</b> and your Telegram isn\'t linked to an AlphaDegen account yet. Access is invite-only for now.');
+        'The bot is in <b>invite-only private beta</b>. If you have an invite code, send:\n' +
+        '<code>/redeem YOUR-CODE your@email.com</code>\n\n' +
+        'Use the email on your AlphaDegen account. No code yet? Hang tight — access opens up soon.'
+      : '🔒 This bot is in <b>private beta</b> and your Telegram isn\'t linked yet.\n\n' +
+        'Got an invite code? Send <code>/redeem YOUR-CODE your@email.com</code>');
     return;
   }
 
@@ -9391,12 +9816,25 @@ async function handleTgCommand(chatId, text) {
   // commands until the user confirms they've saved it. /start, /help and /wallet
   // stay open (read-only orientation; /wallet never re-sends the key — the
   // atomic guard in tgSendKeyReveal owns that). Soft gate: a nudge, not a lock.
-  const KEY_ACK_EXEMPT = new Set(['/start', '/help', '/wallet']);
+  // The invite-code commands are exempt too: none of them touch money, and the
+  // founder shouldn't have to clear a key prompt to mint a tester's code.
+  const KEY_ACK_EXEMPT = new Set(['/start', '/help', '/wallet', '/redeem', '/gencode', '/codes']);
   if (user.key_revealed_at && !user.key_ack_at && !KEY_ACK_EXEMPT.has(cmd)) {
     await tgCmdReply(chatId,
       '🔑 One thing first — tap <b>"I\'ve saved my private key"</b> on the key message above.\n' +
       'It was shown exactly once and can\'t be recovered later, so make sure it\'s stored ' +
       'somewhere safe before trading. Then re-run your command.');
+    return;
+  }
+
+  // Admin-only commands, authorized by the email joined in tgCmdUserFor against
+  // the ADMIN_EMAILS allowlist. Unknown-command reply for everyone else rather
+  // than "forbidden" — testers don't need to know these exist.
+  const chatIsAdmin = ADMIN_EMAILS.has(String(user.email || '').toLowerCase());
+  if (cmd === '/gencode' || cmd === '/codes') {
+    if (!chatIsAdmin) { await tgCmdReply(chatId, `Unknown command.\n\n${TG_CMD_HELP}`); return; }
+    if (cmd === '/gencode') await tgCmdGencode(chatId, user, args);
+    else await tgCmdCodes(chatId);
     return;
   }
 
@@ -9412,6 +9850,11 @@ async function handleTgCommand(chatId, text) {
     case '/paper':     await tgCmdPaper(chatId, user, args); break;
     case '/buy':       await tgCmdBuy(chatId, user, args); break;
     case '/sell':      await tgCmdSell(chatId, user, args); break;
+    // Already linked — reassure rather than run the redeem path, so a tester who
+    // re-sends their code can't spend a second one on an account that's already in.
+    case '/redeem':
+      await tgCmdReply(chatId, '✅ You already have access — no code needed. Try /wallet or /help.');
+      break;
     default:
       await tgCmdReply(chatId, `Unknown command.\n\n${TG_CMD_HELP}`);
   }
@@ -9471,10 +9914,13 @@ async function tgCommandLoop() {
         { command: 'pause',     description: '⏸️ Stop new auto-entries' },
         { command: 'paper',     description: '🧪 Toggle paper mode (paper on|off)' },
         { command: 'withdraw',  description: '💸 Send SOL out (asks to confirm)' },
+        { command: 'redeem',    description: '🎟 Redeem an invite code' },
         { command: 'help',      description: '📋 List all commands' },
         { command: 'start',     description: '👋 About the bot' },
       ],
       // scope defaults to all private chats — exactly where the DM bot lives.
+      // /gencode and /codes are deliberately absent: they only work for
+      // ADMIN_EMAILS, and the tap menu is visible to every tester.
     });
     // Make the blue "Menu" button open the command list (vs a web-app/nothing).
     await tgBotApi('setChatMenuButton', { menu_button: { type: 'commands' } });
@@ -9594,7 +10040,7 @@ if (process.env.TELEGRAM_BOT_TOKEN) {
 // that flag, so their existing positions keep hitting TP/SL. Global switch =
 // emergency stop for everything; per-user switch = stop my entries, finish my exits.
 if (autoTradeGloballyOn()) {
-  console.log(`[auto-trade] position monitor ARMED, interval ${AUTO_TRADE_MONITOR_INTERVAL_MS / 1000}s (live buys ${process.env.AUTO_TRADE_LIVE_ENABLED === 'true' ? '💸 ENABLED' : 'disabled — paper + live-exit management only'})`);
+  console.log(`[auto-trade] position monitor ARMED, interval ${AUTO_TRADE_MONITOR_INTERVAL_MS / 1000}s (live buys ${process.env.AUTO_TRADE_LIVE_ENABLED === 'true' ? '💸 ENABLED for ALL linked users (global override)' : 'per-user — authorized by redeemed invite code'})`);
   setTimeout(() => {
     monitorPositions().catch(err => console.warn('[auto-trade] monitor init error:', err && err.message));
   }, 20000).unref();
@@ -9660,5 +10106,9 @@ module.exports._test = {
   // DM command dispatcher — lets a harness feed synthetic "/settings buy 0.05"
   // messages straight past the getUpdates loop (which tests can't reach).
   handleTgCommand,
+  // Leaderboard payload builder + the live call index it reads. Lets a harness
+  // seed synthetic call records and assert the exact JSON the landing page gets,
+  // without waiting on a real scan sweep or a grader cycle.
+  buildLeaderboardPayload, callsIndex, LEADERBOARD_SOURCE,
 };
 

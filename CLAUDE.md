@@ -39,8 +39,23 @@ There is **no test runner and no linter**. "Tests" are standalone scripts you ru
 node test-engines.js       # exercises conviction-engine + rug-risk-engine
 node test-openrouter.js    # checks the OpenRouter fallback path
 node test-mail.js          # verifies Gmail OAuth2 transport
+node test-leaderboard.js   # asserts the /api/leaderboard payload contract (no DB/network/Telegram)
 node analyze-demo.js       # runs the AI analysis path on sample tokens
 ```
+
+The auto-trade harnesses need `pg-mem` (a `devDependency` of `backend/backend`, injected into `require.cache` as `pg` so nothing dials a real database):
+
+```bash
+node test-autotrade-paper.js   # paper buy → TP/SL monitor → simulated exit
+node test-autotrade-live.js    # live buy/sell via a faked Jupiter + pending-row reconciliation
+node test-tgcmd-settings.js    # /settings, /paper, /wallet against malformed input
+node test-tgcmd-withdraw.js    # /withdraw two-step confirm + balance guards
+node test-tgcmd-redeem.js      # invite codes: /redeem + /gencode, single-use, race, rollback
+```
+
+`test-autotrade-paper.js` and `test-autotrade-live.js` make a **real DexScreener call** — they price a WSOL stand-in token to force a chosen gain %. That call goes through the no-keepalive fetch wrapper, so it fails intermittently (the documented "premature close" issue). `no live SOL price for the WSOL stand-in token` is that flake, not a regression: re-run before investigating.
+
+Note for any harness that requires `server.js`: `delete process.env.X` is **not** enough to keep a scheduler dark, because `server.js` calls `dotenv.config()` at require time and dotenv re-injects any key that is absent from `process.env` straight out of `.env` — re-arming the real scanner and GMGN poller mid-test. dotenv never overwrites a key that already *exists*, so set each one to `''` instead (falsy but present). See the `DARK` list at the top of `test-leaderboard.js`.
 
 Database setup / maintenance (root):
 
@@ -75,7 +90,9 @@ The analysis pipeline includes an **adversarial refute pass** — a second AI ca
 
 `callsIndex` (an in-memory `Map`, id → mutable call record) is the live source of truth, with a secondary `callsByCA` index (CA → Set<id>) for O(1) lookups (used by the GMGN whale poller). The deploy host's `storage/` is **ephemeral and wiped on every redeploy**, so the durable mirror is the Postgres `calls` table (full record as JSONB in `data`, plus indexed columns). Every new call and every grade update upserts via `persistCall()`; on boot the server **hydrates `callsIndex` from Postgres** (falling back to the local JSONL only when the DB is empty). A background grader sweep (every 5 min) re-checks open calls; a loss requires `LOSS_CONFIRM_STRIKES` (2) consecutive sweeps below the invalidation MC before it's locked, so a recoverable wick isn't graded as a permanent loss.
 
-The public landing-page leaderboard mirrors the `tg-private` stream (`LEADERBOARD_SOURCE`), not the public trending firehose — it showcases the paid product's graded win rate. Calls are graded against `mcAtPost` (the real, observable MC when posted), not the AI's aspirational `entryMc` trigger price, since a never-filled entry shouldn't count as a win/loss.
+The public landing-page leaderboard mirrors the `tg-public` trending stream (`LEADERBOARD_SOURCE`, env-overridable), not the premium conviction feed. It was pointed at `tg-private` between Jun 28 and Aug 24 to showcase the paid product's higher graded win rate, and was moved back because private `t.me/c/` message URLs don't resolve for non-members — the payload had to strip them, so every row became an unverifiable claim on a card whose entire job is receipts. The premium stream's win rate is still measured, privately, via `/api/debug/win-rate` + `buildPrivateStats()`. Calls are graded against `mcAtPost` (the real, observable MC when posted), not the AI's aspirational `entryMc` trigger price, since a never-filled entry shouldn't count as a win/loss — and `buildLeaderboardPayload` computes its *displayed* multiples off that same `mcAtPost` base, so the table can't print a multiple that contradicts the WIN/LOSS badge next to it.
+
+On the public stream the two HIT RATE tiles read "all calls" (WIN = 2x) and "5x+ runners" (share of decided calls that kept running). Splitting by verdict the way the premium board does would leave the second tile permanently empty — every trending record carries the same synthetic `TRENDING` verdict, so `RUNNER CANDIDATE` never appears there. The payload returns a `track` field and `landing/script.js` relabels the tiles + footnote from it, so flipping `LEADERBOARD_SOURCE` can't leave the UI describing the wrong stream. `node test-leaderboard.js` (in `backend/backend/`) asserts the whole payload contract against a synthetic `callsIndex`.
 
 ### Background schedulers
 
@@ -172,7 +189,22 @@ Do not attempt devnet swap testing for this feature — it will produce false ne
 
 ### Telegram commands (new bot surface, not the existing public/premium posting bot)
 
-`/wallet` (show deposit address + balance), `/settings` (set buy amount, TP levels, SL), `/positions` (list open/closed), `/pause` and `/resume` (toggle `auto_trade_enabled`), `/paper on|off` (toggle paper mode).
+`/wallet` (show deposit address + balance), `/settings` (set buy amount, TP levels, SL), `/positions` (list open/closed), `/pause` and `/resume` (toggle `auto_trade_enabled`), `/paper on|off` (toggle paper mode), `/buy` and `/sell` (manual trades), `/withdraw` (send SOL out).
+
+### Access control — invite codes, not env vars
+
+Onboarding a beta tester used to mean the founder curling the `INTERNAL_INGEST_SECRET`-gated `/api/debug/link-tg` by hand (`link-me.sh`) for every person. That is now the escape hatch, not the path. The path is invite codes:
+
+- **`/gencode [count] [note]`** (founder only) mints single-use codes into the `access_codes` table and DMs them back. **`/codes`** lists the last 25 with redeemed/unused/expired state. Both are authorized by joining the chat's linked account against `ADMIN_EMAILS` — that's why `tgCmdUserFor` selects `u.email`. Neither is registered in `setMyCommands`, since that menu is visible to every tester.
+- **`/redeem <CODE> <email>`** is the **only** command an unlinked chat may run — it's dispatched *before* the link gate in `handleTgCommand`, because an unredeemed tester has no `bot_settings` row by definition. It matches the email to an existing `users` row (deliberately does **not** create one: `bot_settings.user_id` is a NOT NULL FK, and minting a placeholder user per Telegram id would fork identity from the dashboard and admin stats), then links the chat, creates the encrypted wallet, and stamps `live_authorized_at`.
+- Codes are `ALPHA-XXXX-XXXX` over an alphabet with **no I, L, O, 0 or 1** — these get read aloud and typed on phones. `normalizeAccessCode` tolerates lowercase, missing dashes and a missing prefix but deliberately does **not** substitute excluded characters: remapping a typo into a different valid-shaped code is worse than rejecting it.
+- The claim is a **guarded `UPDATE ... WHERE redeemed_by_user_id IS NULL`** taken *before* wallet creation, so two chats racing one code admit exactly one. Anything failing after the claim **releases** the code (`test-tgcmd-redeem.js` asserts this), because a tester locked out holding a code that merely looks used is the worse failure.
+
+**Real-money authorization is per-user now.** `liveTradingAuthorized(user)` is the single gate for live *buys*, and it passes when the user has `live_authorized_at` (from a redeemed code) **or** `AUTO_TRADE_LIVE_ENABLED === 'true'` — kept only as a global override for the founder's pre-code account and the harnesses, which seed `bot_settings` rows directly. Leave that env var `false` and hand out codes instead.
+
+Authorized is **not** armed: `paper_mode` stays `TRUE` on redemption and only `/paper off confirm` flips it, so a fresh code can never spend SOL on its own. `AUTO_TRADE_ENABLED` remains the master kill switch above everything, and live **exits** stay ungated on authorization on purpose — a flag that stops new risk must never strand money already in a position.
+
+Bootstrap caveat: `/gencode` needs the founder to already be linked, so on a fresh database link yourself once via `link-me.sh`, then every later tester comes in by code.
 
 ### Build order
 

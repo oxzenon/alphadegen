@@ -172,6 +172,14 @@ ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS key_ack_at TIMESTAMPTZ;
 -- restores it to the seed. Never touches the real on-chain wallet balance.
 ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS paper_balance_sol NUMERIC(20,9) NOT NULL DEFAULT 100;
 
+-- Per-user real-money authorization, set when an invite code is redeemed
+-- (idempotent — safe to re-run). This is what replaced flipping the global
+-- AUTO_TRADE_LIVE_ENABLED env var for everyone at once: a redeemed code
+-- authorizes real-money buys for THAT user only. Being authorized is NOT the
+-- same as being armed — paper_mode stays TRUE until the user runs
+-- "/paper off confirm", so a fresh redemption can never spend SOL on its own.
+ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS live_authorized_at TIMESTAMPTZ;
+
 -- One open position per token per user enforced via a partial unique index
 -- (below). Closed positions are unconstrained so re-entry history is preserved.
 CREATE TABLE IF NOT EXISTS positions (
@@ -221,6 +229,33 @@ CREATE TABLE IF NOT EXISTS withdrawals (
   created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS withdrawals_user_idx ON withdrawals (user_id);
+
+-- Invite codes — the ONLY self-service way into the auto-trade bot while it is
+-- in private beta. The founder mints codes with /gencode in a bot DM and hands
+-- them out; a tester redeems one with "/redeem <CODE> <email>", which links
+-- their Telegram chat to their existing AlphaDegen account, creates the
+-- encrypted custodial wallet, and authorizes real-money mode for them.
+--
+-- This replaced the old onboarding, where every new tester needed the founder to
+-- curl the INTERNAL_INGEST_SECRET-gated /api/debug/link-tg by hand (link-me.sh).
+--
+-- SINGLE-USE: redeemed_by_user_id IS NOT NULL is the spent marker, so a code
+-- that leaks after redemption is inert. revoked_at kills an unredeemed code that
+-- was handed to the wrong person. Codes are kept forever (never deleted) so
+-- "who let this account in" stays answerable.
+CREATE TABLE IF NOT EXISTS access_codes (
+  id                  SERIAL PRIMARY KEY,
+  code                TEXT NOT NULL UNIQUE,
+  created_by_user_id  INT REFERENCES users(id) ON DELETE SET NULL,
+  note                TEXT,
+  expires_at          TIMESTAMPTZ,
+  redeemed_by_user_id INT REFERENCES users(id) ON DELETE SET NULL,
+  redeemed_chat_id    TEXT,
+  redeemed_at         TIMESTAMPTZ,
+  revoked_at          TIMESTAMPTZ,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS access_codes_redeemed_by_idx ON access_codes (redeemed_by_user_id);
 
 -- ── Phase 4 live-execution migrations (idempotent, safe to re-run) ──────────
 -- Jupiter quotes speak RAW integer token amounts (10^decimals scaled), so live

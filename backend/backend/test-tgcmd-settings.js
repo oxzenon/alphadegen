@@ -164,7 +164,7 @@ function check(label, cond, detail) {
   check('paper_mode NOT flipped by warning', (await paperMode()) === true);
   await run('/paper off confirm flips', '/paper off confirm', { replyHas: 'Paper mode OFF' });
   check('paper_mode now false', (await paperMode()) === false);
-  check('reply states platform flag is off', tgSent[tgSent.length - 1].text.includes('not yet enabled'));
+  check('reply states this account is not live-authorized', tgSent[tgSent.length - 1].text.includes('not authorized for live trading'));
   await run('/paper on immediate (no confirm)', '/paper on',  { replyHas: 'Paper mode ON' });
   check('paper_mode back to true', (await paperMode()) === true);
 
@@ -179,8 +179,8 @@ function check(label, cond, detail) {
   check('cached label shown (no RPC in harness)', tgSent[tgSent.length - 1].text.includes('(cached)'));
   check('balance rendered', tgSent[tgSent.length - 1].text.includes('2.5000 SOL'));
   await pool.query(`UPDATE bot_settings SET paper_mode = FALSE WHERE user_id = $1`, [u.id]);
-  await run('live user sees LIVE + unarmed flag note', '/wallet', { replyHas: '💸 LIVE' });
-  check('unarmed platform flag noted', tgSent[tgSent.length - 1].text.includes('not yet enabled'));
+  await run('live user sees LIVE + unauthorized note', '/wallet', { replyHas: '💸 LIVE' });
+  check('unauthorized account noted', tgSent[tgSent.length - 1].text.includes('authorized for live trading'));
   await pool.query(`UPDATE bot_settings SET paper_mode = TRUE WHERE user_id = $1`, [u.id]);
 
   console.log(`\n${failures === 0 ? '✔ ALL CHECKS PASSED' : `✗ ${failures} CHECK(S) FAILED`}`);
