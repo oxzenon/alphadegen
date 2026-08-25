@@ -3,7 +3,6 @@ const bodyParser = require('body-parser');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
 require('dotenv').config();
 // "Premature close" plagues both node-fetch v2 AND default undici on pxxl
 // egress when hitting Cloudflare-fronted hosts (DexScreener, pump.fun). Three
@@ -93,21 +92,6 @@ function getJupiter() {
   return _jupiter;
 }
 
-let _multer;
-function getMulter() {
-  if (!_multer) _multer = require('multer');
-  return _multer;
-}
-let _uploadInstance;
-function lazyUpload(field) {
-  return (req, res, next) => {
-    if (!_uploadInstance) {
-      _uploadInstance = getMulter()({ dest: path.join(STORAGE, 'uploads/') });
-    }
-    return _uploadInstance.single(field)(req, res, next);
-  };
-}
-
 const app = express();
 const PORT = process.env.PORT || 3000;
 
@@ -147,6 +131,16 @@ app.use((req, res, next) => {
   next();
 });
 
+// Gate for internal/operator-only endpoints. Fail-CLOSED: an unset
+// INTERNAL_INGEST_SECRET rejects everything rather than waving traffic through,
+// so a host that lost its env config goes dark instead of going open.
+//
+// Every /api/debug/* route is behind this. They were unauthenticated during
+// early development and that was a real hole: /api/debug/tg-post would post to
+// the PRIVATE premium channel for anyone who found the URL, and /api/debug/db
+// handed out the database host plus row counts for users, wallets, positions and
+// withdrawals — a map of how much money the system is holding. Diagnostics are
+// operator tools; treat a new one as secret-gated by default.
 function requireInternalSecret(req, res, next) {
   const expected = String(process.env.INTERNAL_INGEST_SECRET || '').trim();
   const provided = String(req.headers['x-internal-secret'] || req.headers['x-secret'] || '').trim();
@@ -3751,9 +3745,6 @@ async function runAdversarialRefute(item, summary, votes = TG_PRIVATE_REFUTE_VOT
 const STORAGE = path.join(__dirname, 'storage');
 if (!fs.existsSync(STORAGE)) fs.mkdirSync(STORAGE, { recursive: true });
 
-// file upload setup for wallet files
-// multer is lazy-loaded via lazyUpload() — see top of file
-
 // GET server status
 app.get('/api/status', (req, res) => {
   res.json({ status: 'ok', timestamp: Date.now() });
@@ -3845,18 +3836,13 @@ app.get('/api/tokens', (req, res) => {
   }
 });
 
-// Upload wallet file (multipart form-data, field name: wallets)
-app.post('/api/upload-wallet', lazyUpload('wallets'), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: 'no file uploaded' });
-  const dest = path.join(STORAGE, 'wallets-' + Date.now() + path.extname(req.file.originalname || '.txt'));
-  fs.rename(req.file.path, dest, (err) => {
-    if (err) return res.status(500).json({ error: 'failed to save file' });
-    res.json({ ok: true, path: dest, name: path.basename(dest) });
-  });
-});
-
 // Ingest token data (JSON POST) from pump.fun or DexScreener
-app.post('/api/ingest-token', (req, res) => {
+// Legacy JSONL sink from the earliest ingest experiments. Secret-gated: it is an
+// unauthenticated append to disk, so an open version is a free way to grow
+// storage/tokens.jsonl without bound. Nothing in the frontend calls it (the
+// dashboard uses /api/fetch-and-ingest); kept because the file it writes is
+// still read by /api/tokens.
+app.post('/api/ingest-token', requireInternalSecret, (req, res) => {
   const data = req.body;
   if (!data || !data.symbol) return res.status(400).json({ error: 'missing token symbol' });
   const out = path.join(STORAGE, 'tokens.jsonl');
@@ -6428,22 +6414,6 @@ app.post('/api/ai', async (req, res) => {
   }
 });
 
-// Trigger training (calls Python script). This is a simple trigger; extend as needed.
-app.post('/api/train', (req, res) => {
-  const py = path.join(__dirname, '..', 'training', 'train.py');
-  if (!fs.existsSync(py)) return res.status(500).json({ error: 'training script not found' });
-
-  const p = spawn('python', [py], { cwd: path.join(__dirname, '..', 'training') });
-
-  let stdout = '';
-  let stderr = '';
-  p.stdout.on('data', (d) => { stdout += d.toString(); });
-  p.stderr.on('data', (d) => { stderr += d.toString(); });
-  p.on('close', (code) => {
-    res.json({ runner, code, stdout, stderr });
-  });
-});
-
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
 const SESSION_OPTS = process.env.NODE_ENV === 'production'
@@ -7181,8 +7151,10 @@ app.get('/api/config', (req, res) => {
 // Temporary diagnostic — confirms DB connectivity + schema without leaking
 // secrets. Returns the host/port the pool is pointing at (no credentials)
 // and tries a SELECT 1 plus row counts on the auth tables.
-// Safe to remove once pxxl migration is verified.
-app.get('/api/debug/db', async (req, res) => {
+// Secret-gated: no credentials here, but the host plus per-table row counts
+// (user_wallets, positions, withdrawals) tell an attacker how much money this
+// instance is custodying. That's reconnaissance, not a public health check.
+app.get('/api/debug/db', requireInternalSecret, async (req, res) => {
   const out = { ok: false };
   try {
     const u = new URL(process.env.DATABASE_URL || 'postgres://_/_');
@@ -7279,8 +7251,10 @@ app.post('/api/debug/link-tg', requireInternalSecret, async (req, res) => {
 
 
 // Tells us at a glance whether upstream APIs (Groq/Apify/Telegram/GMGN) will
-// actually function on the deployed instance.
-app.get('/api/debug/env', (req, res) => {
+// actually function on the deployed instance. Secret-gated: it returns no key
+// VALUES, but "which of these 40 secrets are configured" is a capability map —
+// it tells an attacker exactly which integrations are live and worth probing.
+app.get('/api/debug/env', requireInternalSecret, (req, res) => {
   const present = (k) => {
     const v = process.env[k];
     return !!(v && v.trim() && !/^your_/i.test(v));
@@ -7310,7 +7284,9 @@ app.get('/api/debug/env', (req, res) => {
 // Live upstream probe — hits DexScreener and Pump.fun with the same shape
 // the scanner uses, returns counts so we can see whether the network path
 // works from pxxl's container without waiting for the 5-min scan cycle.
-app.get('/api/debug/upstream', async (req, res) => {
+// Secret-gated: it makes real outbound calls on demand, so an open version is a
+// free way to burn this instance's upstream rate limits.
+app.get('/api/debug/upstream', requireInternalSecret, async (req, res) => {
   const out = {};
   // Mirror the headers the real ingest code uses — Cloudflare rejects
   // requests without a real-looking User-Agent.
@@ -7578,7 +7554,10 @@ app.get('/api/debug/weekly-report', requireInternalSecret, async (req, res) => {
 // makes NO external calls; it just tallies the in-memory call index. Returns
 // private (per-verdict, via buildPrivateStats) AND public stream win rates, plus
 // a private score-band breakdown so the score floors can be tuned with data.
-app.get('/api/debug/win-rate', (req, res) => {
+// Secret-gated: this is the PREMIUM stream's track record, which the product
+// deliberately keeps private (the public board reads tg-public — see
+// LEADERBOARD_SOURCE). Leaving it open published the paid product's numbers.
+app.get('/api/debug/win-rate', requireInternalSecret, (req, res) => {
   const cutoff = Date.now() - LEADERBOARD_WINDOW_MS;
   const mkBucket = () => ({ calls: 0, wins: 0, losses: 0, open: 0, expired: 0 });
   const winRate = (t) => { const d = t.wins + t.losses; return d > 0 ? Math.round((t.wins / d) * 1000) / 1000 : null; };
@@ -7624,7 +7603,9 @@ app.get('/api/debug/win-rate', (req, res) => {
 // Telegram scanner diagnostic: runs the real scan pipeline once and reports
 // each stage's counts + sample data, without actually posting to Telegram.
 // Use this when posts stop appearing to find which gate is rejecting tokens.
-app.get('/api/debug/tg-scan', async (req, res) => {
+// Secret-gated: it runs the full pipeline (external calls + AI) on demand, so an
+// open version lets anyone burn the Groq TPM budget the whole product shares.
+app.get('/api/debug/tg-scan', requireInternalSecret, async (req, res) => {
   const result = {
     config: {
       hasBotToken: !!process.env.TELEGRAM_BOT_TOKEN,
@@ -7775,7 +7756,10 @@ app.get('/api/debug/tg-scan', async (req, res) => {
 
 // Telegram post tester: confirms the bot token + channel IDs actually work
 // by sending a 1-line test message. Hit with ?channel=public or ?channel=private.
-app.get('/api/debug/tg-post', async (req, res) => {
+// Secret-gated, and this one was the worst of the bunch while it was open: it
+// WRITES to a real channel, and ?channel=private targets the paid premium feed.
+// Anyone with the URL could spam subscribers. Never un-gate a route that posts.
+app.get('/api/debug/tg-post', requireInternalSecret, async (req, res) => {
   const channel = (req.query.channel === 'private') ? 'private' : 'public';
   const channelId = channel === 'private'
     ? process.env.TELEGRAM_PRIVATE_CHANNEL_ID
@@ -7812,8 +7796,9 @@ app.get('/api/leaderboard', (req, res) => {
 
 // Persistence health probe — confirms the durable calls store is wired and
 // compares in-memory vs Postgres row counts. Use after a redeploy to verify
-// the leaderboard survived.
-app.get('/api/debug/calls', async (req, res) => {
+// the leaderboard survived. Secret-gated with the rest of /api/debug/*: the
+// public, intentionally-published view of this data is /api/leaderboard.
+app.get('/api/debug/calls', requireInternalSecret, async (req, res) => {
   const out = {
     dbReady: callsDbReady,
     inMemory: callsIndex.size,
