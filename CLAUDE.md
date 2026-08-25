@@ -136,7 +136,8 @@ Suggested fix order: #1 and #2 are the cheapest, highest-leverage changes (stop 
 ## Other known issues
 
 - The custom fetch wrapper's `keepAliveTimeout: 1` means zero connection reuse for any external call (DexScreener, pump.fun, Rugcheck) — each pays a fresh handshake. This was a deliberate fix for "premature close" errors, so don't revert it without addressing the underlying Cloudflare/pxxl egress issue it works around; just be aware it's a latency cost, not a bug.
-- Live URL (https://alphadgen.pxxl.run) intermittently 404s — confirm current status and check deploy/routing config on Railway/pxxl before assuming it's a code issue.
+- Live URL is **https://alphadegen.pxxl.run** — note the spelling. `alphadgen.pxxl.run` (no `e`) is a plausible typo that returns a real 404 from pxxl's router rather than a DNS failure, so it looks exactly like an outage. It was recorded that way here for a while and cost real debugging time; the host was up the whole time. `PROD_ORIGIN` in `server.js` and `link-me.sh` both use the correct spelling — trust those over any URL typed from memory, and curl `/api/status` before concluding the site is down.
+- Deploys are pxxl-side and can fail for reasons that have nothing to do with this repo. A failure in ~2s with the artifact still `Pending` never reached your code — it died before dependency install. One seen in production: `regional runtime discovery failed: ... lookup server.pxxl-test.consul on 10.89.5.1:53: no such host` — that's pxxl's own Consul service registry, on their private DNS, and no change here can affect it. Retry first; if it repeats, it's an outage to report to them, not a bug to fix. Verify the commit boots locally with `npm start` (the real production entry) before assuming the code is at fault.
 
 ## Conventions
 
