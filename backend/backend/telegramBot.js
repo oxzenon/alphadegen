@@ -16,7 +16,7 @@ class TelegramRateLimitError extends Error {
   }
 }
 
-async function postMessage({ channelId, text, parseMode = 'HTML', disablePreview = false, replyToMessageId = null }) {
+async function postMessage({ channelId, text, parseMode = 'HTML', disablePreview = false, replyToMessageId = null, replyMarkup = null }) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   if (!token) throw new Error('TELEGRAM_BOT_TOKEN not set');
   if (!channelId) throw new Error('channelId is required');
@@ -29,6 +29,9 @@ async function postMessage({ channelId, text, parseMode = 'HTML', disablePreview
     parse_mode: parseMode,
     disable_web_page_preview: !!disablePreview,
   };
+  // Inline keyboards (the auto-trade DM bot's tap menus). Omitted entirely when
+  // absent so channel posts keep their exact current payload shape.
+  if (replyMarkup) body.reply_markup = replyMarkup;
   // Tag the new message as a reply to an earlier post — Telegram renders it
   // as a native quote, which is how milestone follow-ups link back to the
   // original call. allow_sending_without_reply lets the message still send

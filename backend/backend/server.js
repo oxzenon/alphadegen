@@ -8943,9 +8943,12 @@ async function tgBotApi(method, payload, timeoutMs = 15000) {
   return data.result;
 }
 
-async function tgCmdReply(chatId, text) {
+// Reply to a DM. `keyboard` is an optional inline_keyboard payload — the tap
+// menus below. Swallows send failures: a command handler must never crash the
+// poll loop because Telegram hiccuped.
+async function tgCmdReply(chatId, text, keyboard = null) {
   try {
-    await tgPostMessage({ channelId: chatId, text, disablePreview: true });
+    await tgPostMessage({ channelId: chatId, text, disablePreview: true, replyMarkup: keyboard });
   } catch (err) {
     console.warn('[tg-cmd] reply failed:', err && err.message);
   }
@@ -9018,7 +9021,71 @@ const TG_CMD_HELP =
   `<b>Account</b>\n` +
   `/withdraw &lt;amount|all&gt; &lt;address&gt; — send SOL out (asks to confirm)\n` +
   `/pause — stop new auto-entries\n` +
-  `/resume — re-arm auto-entries`;
+  `/resume — re-arm auto-entries\n\n` +
+  `⚡ <b>Shortcut:</b> paste any Solana token address to score it instantly.\n` +
+  `/menu — open the button menu`;
+
+// Shown by /menu and the "‹ Menu" button — the buttons carry the meaning, so the
+// text just orients and advertises the CA-paste shortcut.
+const TG_CMD_MENU_PROMPT =
+  `🤖 <b>AlphaDegen auto-trade</b>\n\n` +
+  `Tap below, or ⚡ <b>paste any Solana token address</b> to score it instantly.\n\n` +
+  `<i>Trades and withdrawals are still typed — see /help.</i>`;
+
+// ── Inline tap menus (Maestro/Trojan-style button grid) ──────────────────────
+// Every button is NAVIGATION ONLY: it runs the same read-only handler the typed
+// command runs. Nothing that moves real SOL is reachable in one tap — live buys,
+// live sells, /withdraw and leaving paper mode all still require the typed
+// confirm they already had, because a mis-tap on a phone must never be able to
+// spend someone's money. The buttons show you the command to type; they don't
+// short-circuit it.
+//
+// callback_data is capped at 64 BYTES by Telegram. Namespaced `nav:*` so future
+// non-nav callbacks (the existing 'ackkey', anything later) can't collide.
+// Token-scoped buttons carry a mint (32-44 chars), which fits inside the cap
+// with the prefix — but only just, so don't add fields to those.
+const TG_MENU_MAIN = {
+  inline_keyboard: [
+    [{ text: '💰 Wallet', callback_data: 'nav:wallet' },
+     { text: '📊 Positions', callback_data: 'nav:positions' }],
+    [{ text: '⚙️ Settings', callback_data: 'nav:settings' },
+     { text: '📝 Paper mode', callback_data: 'nav:paper' }],
+    [{ text: '▶️ Resume', callback_data: 'nav:resume' },
+     { text: '⏸ Pause', callback_data: 'nav:pause' }],
+    [{ text: '📋 Help', callback_data: 'nav:help' }],
+  ],
+};
+
+// Settings submenu — read-only. Each button explains the typed command rather
+// than mutating anything: numeric input (buy size, TP list, SL %) can't be
+// expressed as a button without a multi-step state machine, and the typed form
+// already validates bounds.
+const TG_MENU_SETTINGS = {
+  inline_keyboard: [
+    [{ text: '💵 Buy size', callback_data: 'nav:set_buy' },
+     { text: '🎯 Take-profit', callback_data: 'nav:set_tp' }],
+    [{ text: '🛡 Stop-loss', callback_data: 'nav:set_sl' }],
+    [{ text: '‹ Back', callback_data: 'nav:menu' }],
+  ],
+};
+
+// Shown under a wallet/positions/paper reply so the user is never stranded.
+const TG_MENU_BACK = {
+  inline_keyboard: [[{ text: '‹ Menu', callback_data: 'nav:menu' }]],
+};
+
+// Attached to a pasted-CA preview. Buy is a PROMPT button (it replies with the
+// exact command to type) — deliberately not a one-tap buy, per the money rule
+// above. Refresh re-scores the same mint in place.
+function tgTokenKeyboard(mint) {
+  return {
+    inline_keyboard: [
+      [{ text: '🟢 Buy this', callback_data: `nav:buy:${mint}` },
+       { text: '🔄 Refresh', callback_data: `nav:tok:${mint}` }],
+      [{ text: '‹ Menu', callback_data: 'nav:menu' }],
+    ],
+  };
+}
 
 // ── One-time private-key reveal ──────────────────────────────────────────────
 // Shows the wallet's bs58 private key EXACTLY ONCE, at creation, so a user can
@@ -9121,7 +9188,8 @@ async function tgCmdWallet(chatId, user) {
     `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>\n` +
     `${modeLine}\n\n` +
     `Send SOL to the address above to fund live auto-trading. Tap the address to copy.\n` +
-    `Paper balance is play money for testing — <code>/paper reset</code> restores it to ${PAPER_STARTING_SOL} SOL.`);
+    `Paper balance is play money for testing — <code>/paper reset</code> restores it to ${PAPER_STARTING_SOL} SOL.`,
+    TG_MENU_BACK);
 }
 
 function tgCmdSettingsText(s) {
@@ -9138,7 +9206,7 @@ function tgCmdSettingsText(s) {
 
 async function tgCmdSettings(chatId, user, args) {
   if (!args.length) {
-    await tgCmdReply(chatId, tgCmdSettingsText(user));
+    await tgCmdReply(chatId, tgCmdSettingsText(user), TG_MENU_SETTINGS);
     return;
   }
   const field = String(args[0]).toLowerCase();
@@ -9190,7 +9258,7 @@ async function tgCmdPositions(chatId, user) {
   const paperLine = user.paper_mode ? `📝 Paper balance: <b>${paperBal.toFixed(4)} SOL</b>\n\n` : '';
 
   if (!open.length && !closed.length) {
-    await tgCmdReply(chatId, `${paperLine}📭 No positions yet. When a qualifying smart-money signal fires — or you <code>/buy</code> a token — entries show up here.`);
+    await tgCmdReply(chatId, `${paperLine}📭 No positions yet. When a qualifying smart-money signal fires — or you <code>/buy</code> a token — entries show up here.`, TG_MENU_BACK);
     return;
   }
 
@@ -9211,7 +9279,7 @@ async function tgCmdPositions(chatId, user) {
       text += `\n${emoji} <b>${tgEscapeHtml(p.token_symbol || '?')}</b> [${reason}] $${tgCmdFmtUsd(p.entry_price_usd)} → $${tgCmdFmtUsd(p.exit_price_usd)} · ${tgCmdFmtPnl(p.pnl_sol)}`;
     }
   }
-  await tgCmdReply(chatId, text);
+  await tgCmdReply(chatId, text, TG_MENU_BACK);
 }
 
 async function tgCmdSetEnabled(chatId, user, enabled) {
@@ -9219,7 +9287,53 @@ async function tgCmdSetEnabled(chatId, user, enabled) {
     [enabled, user.user_id]);
   await tgCmdReply(chatId, enabled
     ? '▶️ <b>Auto-trade resumed.</b> New qualifying signals will open positions again.'
-    : '⏸ <b>Auto-trade paused.</b> No new entries will open. Your open positions are still managed — TP/SL exits keep firing.');
+    : '⏸ <b>Auto-trade paused.</b> No new entries will open. Your open positions are still managed — TP/SL exits keep firing.',
+    TG_MENU_BACK);
+}
+
+// Does a bare message look like a Solana token mint the user wants scored?
+// Two-stage on purpose: the cheap shape test rejects ordinary chat without
+// loading @solana/web3.js, then isValidAddress (already used by /withdraw)
+// confirms it's a real base58 ed25519 key rather than a lookalike string.
+function looksLikeSolanaMint(text) {
+  const s = String(text || '').trim();
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return false;
+  try {
+    const { isValidAddress } = require('./jupiter');
+    return isValidAddress(s);
+  } catch (_) {
+    return false;
+  }
+}
+
+// Pasted-CA preview (the Maestro "paste a token to trade" flow), read-only.
+// Scores the mint and shows conviction/rug + price, with a Buy PROMPT button —
+// no position is opened here. Reuses scoreTokenForAutoTrade, so the numbers are
+// the same ones the auto-entry gate and the website use; no second scorer.
+async function tgCmdToken(chatId, user, mint) {
+  await tgCmdReply(chatId, `🔎 Scoring <code>${tgEscapeHtml(mint)}</code>…`);
+  const scored = await scoreTokenForAutoTrade(mint);
+  if (!scored) {
+    await tgCmdReply(chatId,
+      `⚠️ No live price data for that address. If it's a brand-new mint it may not be indexed yet — ` +
+      `otherwise double-check it's a Solana token mint.`, TG_MENU_BACK);
+    return;
+  }
+  // Whether THIS user's auto-entry gate would have taken it — the useful read,
+  // since the gate is per-user (min_conviction / max_rug_risk).
+  const passes = passesUserGate(scored, user);
+  const mc = scored.marketCap ? `$${Math.round(scored.marketCap).toLocaleString('en-US')}` : '—';
+  await tgCmdReply(chatId,
+    `${passes ? '✅' : '⚠️'} <b>${tgEscapeHtml(scored.symbol || 'Unknown')}</b>\n` +
+    `<code>${tgEscapeHtml(mint)}</code>\n\n` +
+    `Price: <b>$${tgCmdFmtUsd(scored.priceUsd)}</b>  ·  MC: <b>${mc}</b>\n` +
+    `Conviction: <b>${scored.conviction}</b> (your floor ${Number(user.min_conviction)})\n` +
+    `Rug risk: <b>${scored.rugRiskScore}</b> (your ceiling ${Number(user.max_rug_risk)})\n\n` +
+    (passes
+      ? `This clears your entry gates.`
+      : `This does NOT clear your gates — auto-trade would skip it. A manual /buy still works.`) +
+    `\n\nMode: <b>${user.paper_mode ? '📝 Paper' : '💸 Live'}</b>`,
+    tgTokenKeyboard(mint));
 }
 
 // Manual buy: /buy <ca> [amount_sol]. Paper mode executes immediately against
@@ -9367,7 +9481,8 @@ async function tgCmdPaper(chatId, user, args) {
     await tgCmdReply(chatId,
       `Paper mode is currently <b>${user.paper_mode ? 'ON 📝' : 'OFF 💸'}</b>.\n` +
       `📝 Paper balance: <b>${bal.toFixed(4)} SOL</b>\n\n` +
-      `Use <code>/paper on</code>, <code>/paper off</code>, or <code>/paper reset</code>.`);
+      `Use <code>/paper on</code>, <code>/paper off</code>, or <code>/paper reset</code>.`,
+      TG_MENU_BACK);
     return;
   }
   const liveArmed = liveTradingAuthorized(user);
@@ -9839,8 +9954,9 @@ async function handleTgCommand(chatId, text) {
   }
 
   switch (cmd) {
-    case '/start':     await tgCmdReply(chatId, TG_CMD_WELCOME); break;
-    case '/help':      await tgCmdReply(chatId, TG_CMD_HELP); break;
+    case '/start':     await tgCmdReply(chatId, TG_CMD_WELCOME, TG_MENU_MAIN); break;
+    case '/help':      await tgCmdReply(chatId, TG_CMD_HELP, TG_MENU_MAIN); break;
+    case '/menu':      await tgCmdReply(chatId, TG_CMD_MENU_PROMPT, TG_MENU_MAIN); break;
     case '/wallet':    await tgCmdWallet(chatId, user); break;
     case '/settings':  await tgCmdSettings(chatId, user, args); break;
     case '/positions': await tgCmdPositions(chatId, user); break;
@@ -9853,14 +9969,19 @@ async function handleTgCommand(chatId, text) {
     // Already linked — reassure rather than run the redeem path, so a tester who
     // re-sends their code can't spend a second one on an account that's already in.
     case '/redeem':
-      await tgCmdReply(chatId, '✅ You already have access — no code needed. Try /wallet or /help.');
+      await tgCmdReply(chatId, '✅ You already have access — no code needed. Try /wallet or /help.', TG_MENU_MAIN);
       break;
     default:
-      await tgCmdReply(chatId, `Unknown command.\n\n${TG_CMD_HELP}`);
+      await tgCmdReply(chatId, `Unknown command.\n\n${TG_CMD_HELP}`, TG_MENU_MAIN);
   }
 }
 
-// Inline-button taps (callback_query). Currently just the private-key ACK button.
+// Inline-button taps (callback_query). Two families:
+//   'ackkey'  — the one-time private-key acknowledgement
+//   'nav:*'   — the tap menus. NAVIGATION ONLY: each one runs the same
+//               read-only handler its typed command runs, or replies with the
+//               command to type. No callback opens a position, sells, withdraws,
+//               or leaves paper mode — a stray tap must never move money.
 // Always answerCallbackQuery so Telegram clears the button's loading spinner.
 async function handleTgCallback(cbId, chatId, data, messageId) {
   const ack = async (text) => {
@@ -9883,9 +10004,117 @@ async function handleTgCallback(cbId, chatId, data, messageId) {
     }
     await tgCmdReply(chatId,
       '✅ Confirmed — you tapped "saved". (We can\'t verify you actually stored it, ' +
-      'so please double-check it\'s in your password manager.)\n\nYou\'re ready: /help for commands.');
+      'so please double-check it\'s in your password manager.)\n\nYou\'re ready: /help for commands.',
+      TG_MENU_MAIN);
     return;
   }
+
+  // ── nav:* — the tap menus ──────────────────────────────────────────────────
+  if (data.startsWith('nav:')) {
+    // Key-ack gate applies here too, or a button would be a way around the
+    // nudge that the typed commands respect.
+    if (user.key_revealed_at && !user.key_ack_at) {
+      await ack('Confirm your private key first');
+      return;
+    }
+    const rest = data.slice(4);
+    // Token-scoped actions carry a mint: "buy:<mint>" / "tok:<mint>".
+    const sep = rest.indexOf(':');
+    const action = sep === -1 ? rest : rest.slice(0, sep);
+    const arg = sep === -1 ? '' : rest.slice(sep + 1);
+
+    switch (action) {
+      case 'menu':
+        await ack();
+        await tgCmdReply(chatId, TG_CMD_MENU_PROMPT, TG_MENU_MAIN);
+        break;
+      case 'help':
+        await ack();
+        await tgCmdReply(chatId, TG_CMD_HELP, TG_MENU_MAIN);
+        break;
+      case 'wallet':
+        await ack();
+        await tgCmdWallet(chatId, user);
+        break;
+      case 'positions':
+        await ack();
+        await tgCmdPositions(chatId, user);
+        break;
+      case 'settings':
+        await ack();
+        await tgCmdSettings(chatId, user, []);
+        break;
+      case 'paper':
+        await ack();
+        await tgCmdPaper(chatId, user, []);   // bare = show state, never flips
+        break;
+      case 'pause':
+        // Moving toward safety — no confirm needed, same as the typed command.
+        await ack('Paused');
+        await tgCmdSetEnabled(chatId, user, false);
+        break;
+      case 'resume':
+        // Re-arming entries. Harmless in paper mode, but for a live-authorized
+        // user out of paper mode this re-opens REAL spending, so it gets the
+        // typed command rather than a one-tap. Same reasoning as /paper off.
+        if (!user.paper_mode && liveTradingAuthorized(user)) {
+          await ack();
+          await tgCmdReply(chatId,
+            `⚠️ You're in <b>💸 LIVE</b> mode — resuming re-arms real-SOL entries.\n\n` +
+            `Send <code>/resume</code> to confirm, or tap 📝 Paper mode to check your setup first.`,
+            TG_MENU_BACK);
+        } else {
+          await ack('Resumed');
+          await tgCmdSetEnabled(chatId, user, true);
+        }
+        break;
+      // Settings submenu — each explains the typed form. Numeric input can't be
+      // a button without a multi-step state machine, and the typed path already
+      // validates bounds.
+      case 'set_buy':
+        await ack();
+        await tgCmdReply(chatId,
+          `💵 <b>Buy size</b> — currently <b>${Number(user.buy_amount_sol)} SOL</b> per trade.\n\n` +
+          `Change it: <code>/settings buy 0.05</code>\nRange 0.001–10 SOL.`, TG_MENU_SETTINGS);
+        break;
+      case 'set_tp': {
+        const tp = Array.isArray(user.tp_levels) ? user.tp_levels : [];
+        await ack();
+        await tgCmdReply(chatId,
+          `🎯 <b>Take-profit</b> — currently <b>${tp.length ? tp.map(l => `+${Number(l)}%`).join(' / ') : '—'}</b>.\n\n` +
+          `Change it: <code>/settings tp 40,50,100</code>\n` +
+          `One tranche sells per level, up to 6 levels.`, TG_MENU_SETTINGS);
+        break;
+      }
+      case 'set_sl':
+        await ack();
+        await tgCmdReply(chatId,
+          `🛡 <b>Stop-loss</b> — currently <b>-${Number(user.sl_percent)}%</b> (full exit).\n\n` +
+          `Change it: <code>/settings sl 20</code>\nRange 1–95%.`, TG_MENU_SETTINGS);
+        break;
+      // Re-score the same mint in place.
+      case 'tok':
+        await ack();
+        if (looksLikeSolanaMint(arg)) await tgCmdToken(chatId, user, arg);
+        break;
+      // Buy PROMPT — replies with the command to send. Deliberately does NOT
+      // execute: see the money rule at the top of this function.
+      case 'buy':
+        await ack();
+        await tgCmdReply(chatId,
+          `🟢 <b>Buy this token</b>\n\n` +
+          `Send: <code>/buy ${tgEscapeHtml(arg)} ${Number(user.buy_amount_sol)}</code>\n\n` +
+          (user.paper_mode
+            ? `You're in 📝 paper mode — this is simulated, no real SOL.`
+            : `⚠️ You're in 💸 LIVE mode — that command spends real SOL and will ask you to confirm.`),
+          TG_MENU_BACK);
+        break;
+      default:
+        await ack();
+    }
+    return;
+  }
+
   await ack();   // unknown callback → clear spinner, no-op
 }
 
@@ -9915,6 +10144,7 @@ async function tgCommandLoop() {
         { command: 'paper',     description: '🧪 Toggle paper mode (paper on|off)' },
         { command: 'withdraw',  description: '💸 Send SOL out (asks to confirm)' },
         { command: 'redeem',    description: '🎟 Redeem an invite code' },
+        { command: 'menu',      description: '🤖 Open the button menu' },
         { command: 'help',      description: '📋 List all commands' },
         { command: 'start',     description: '👋 About the bot' },
       ],
@@ -9960,10 +10190,20 @@ async function tgCommandLoop() {
         // Private chats only — never react to channel/group traffic, which this
         // token also sees as admin of the public/premium channels.
         if (!msg || !msg.chat || msg.chat.type !== 'private') continue;
-        const msgText = String(msg.text || '');
-        if (!msgText.startsWith('/')) continue;
+        const msgText = String(msg.text || '').trim();
+        if (!msgText) continue;
         try {
-          await handleTgCommand(msg.chat.id, msgText);
+          if (msgText.startsWith('/')) {
+            await handleTgCommand(msg.chat.id, msgText);
+          } else if (looksLikeSolanaMint(msgText)) {
+            // ⚡ Paste-a-CA. Only a message that is EXACTLY a valid mint gets
+            // here — ordinary chat falls through to the ignore below, same as
+            // before. Link-gated like every other command: an unlinked chat
+            // must not be able to spend our DexScreener/RPC budget.
+            const tokUser = await tgCmdUserFor(msg.chat.id);
+            if (tokUser) await tgCmdToken(msg.chat.id, tokUser, msgText);
+          }
+          // Anything else: ignored, exactly as it was when the filter lived here.
         } catch (err) {
           console.warn('[tg-cmd] command failed:', err && err.message);
           await tgCmdReply(msg.chat.id, '⚠️ Something went wrong handling that — try again in a moment.');
@@ -10105,7 +10345,10 @@ module.exports._test = {
   executeBuy, monitorPositions, getSolPrice, isDbReady: () => callsDbReady,
   // DM command dispatcher — lets a harness feed synthetic "/settings buy 0.05"
   // messages straight past the getUpdates loop (which tests can't reach).
-  handleTgCommand,
+  // handleTgCallback does the same for inline-button taps, and
+  // looksLikeSolanaMint is the paste-a-CA predicate the loop applies before
+  // routing a non-slash message to the token preview.
+  handleTgCommand, handleTgCallback, looksLikeSolanaMint,
   // Leaderboard payload builder + the live call index it reads. Lets a harness
   // seed synthetic call records and assert the exact JSON the landing page gets,
   // without waiting on a real scan sweep or a grader cycle.

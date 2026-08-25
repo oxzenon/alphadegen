@@ -51,9 +51,10 @@ node test-autotrade-live.js    # live buy/sell via a faked Jupiter + pending-row
 node test-tgcmd-settings.js    # /settings, /paper, /wallet against malformed input
 node test-tgcmd-withdraw.js    # /withdraw two-step confirm + balance guards
 node test-tgcmd-redeem.js      # invite codes: /redeem + /gencode, single-use, race, rollback
+node test-tgcmd-buttons.js     # inline tap menus: callback routing + "buttons never move money"
 ```
 
-`test-autotrade-paper.js` and `test-autotrade-live.js` make a **real DexScreener call** — they price a WSOL stand-in token to force a chosen gain %. That call goes through the no-keepalive fetch wrapper, so it fails intermittently (the documented "premature close" issue). `no live SOL price for the WSOL stand-in token` is that flake, not a regression: re-run before investigating.
+`test-autotrade-paper.js`, `test-autotrade-live.js` and `test-tgcmd-buttons.js` make a **real DexScreener call** — they price a WSOL stand-in token to force a chosen gain % (buttons uses it to render a token preview). That call goes through the no-keepalive fetch wrapper, so it fails intermittently (the documented "premature close" issue). `no live SOL price for the WSOL stand-in token` is that flake, not a regression: re-run before investigating. The buttons harness degrades to a SKIP line instead of failing.
 
 Note for any harness that requires `server.js`: `delete process.env.X` is **not** enough to keep a scheduler dark, because `server.js` calls `dotenv.config()` at require time and dotenv re-injects any key that is absent from `process.env` straight out of `.env` — re-arming the real scanner and GMGN poller mid-test. dotenv never overwrites a key that already *exists*, so set each one to `''` instead (falsy but present). See the `DARK` list at the top of `test-leaderboard.js`.
 
@@ -190,6 +191,19 @@ Do not attempt devnet swap testing for this feature — it will produce false ne
 ### Telegram commands (new bot surface, not the existing public/premium posting bot)
 
 `/wallet` (show deposit address + balance), `/settings` (set buy amount, TP levels, SL), `/positions` (list open/closed), `/pause` and `/resume` (toggle `auto_trade_enabled`), `/paper on|off` (toggle paper mode), `/buy` and `/sell` (manual trades), `/withdraw` (send SOL out).
+
+### Inline tap menus + paste-a-CA
+
+Maestro/Trojan-style button grid, attached to `/start`, `/help` and `/menu` (`TG_MENU_MAIN`), with a settings submenu and a per-token keyboard. **Every button is navigation only** — the load-bearing invariant. A callback either runs the same read-only handler its typed command runs, or replies with the command to type. Nothing that moves real SOL is reachable in one tap: live buys, live sells, `/withdraw` and leaving paper mode all still require their existing typed confirm, because a mis-tap on a phone must never spend someone's money. The Buy button on a token preview is a *prompt* that echoes `/buy <mint> <size>`, not an execution.
+
+Two consequences worth not "simplifying" away:
+
+- **`nav:resume` is refused when the user is out of paper mode AND live-authorized**, deferring to typed `/resume`. Re-arming entries for a funded live account is a real-money decision; in paper mode the same tap goes through immediately. `nav:pause` is always one tap — moving toward safety never needs a confirm.
+- **The key-ack gate applies to callbacks too**, or the grid would be a way around the nudge the typed commands respect.
+
+`callback_data` is `nav:`-namespaced (so it can't collide with the older `ackkey`) and Telegram hard-caps it at **64 bytes** — token-scoped actions carry a 32–44 char mint, which fits but leaves little room, so don't add fields to those.
+
+Pasting a bare Solana mint into the DM scores it and replies with conviction/rug + whether it clears *that user's* gates. This required dropping the old `if (!msgText.startsWith('/')) continue;` filter in `tgCommandLoop`, so the loop now inspects non-slash text — `looksLikeSolanaMint()` is the guard: a base58 shape test (cheap, rejects ordinary chat without loading web3.js) then the real `isValidAddress` from `jupiter.js`. Anything else is still ignored exactly as before. Note the documented limit: the predicate proves a *structurally valid address*, not that a token exists at it — `tgCmdToken` handles the price miss.
 
 ### Access control — invite codes, not env vars
 
