@@ -219,9 +219,12 @@ body{
     left: 0;
 }
 
+/* Height-driven with width:auto — logo-mark.png is 303x256 (aspect 1.184), so
+   any forced square or wider box squashes it. Same fix as the landing navbar. */
 .logo figure img{
-    width: 56px;
-    height: 56px;
+    height: 46px;
+    width: auto;
+    object-fit: contain;
     flex-shrink: 0;
 }
 
@@ -540,8 +543,8 @@ body{
 /* Mobile breakpoint - 420px */
 @media (max-width: 420px) {
   .logo figure img {
-    width: 90px;
-    height: 70px;
+    height: 38px;
+    width: auto;
   }
 
   .logo figcaption {
@@ -643,8 +646,8 @@ body{
   }
 
   .logo figure img {
-    width: 70px;
-    height: 60px;
+    height: 34px;
+    width: auto;
   }
 
   .logo figcaption {

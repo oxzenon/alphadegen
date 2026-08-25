@@ -164,16 +164,23 @@ html { -webkit-text-size-adjust: 100%; }
 }
 
 .logo figure{
-    width: 20%;
     display: flex;
     align-items: center;
-    /* background: #00D1FF; */
+    gap: 10px;
+    margin: 0;
 }
 
+/* logo-mark.png is the trimmed mark (303x256, aspect 1.184). Height-driven with
+   width:auto so the intrinsic aspect is never squashed — the old rule forced
+   120x70 (aspect 1.714) onto a 1536x1024 source (1.5), stretching it sideways,
+   and 93.7% of that source was transparent padding, so the visible mark
+   rendered tiny inside its own box. object-fit is a belt-and-braces guard in
+   case a width is ever set again downstream. */
 .logo figure img{
-    width: 120px;
-    height: 70px;
-    /* background: #123D27; */
+    height: 44px;
+    width: auto;
+    object-fit: contain;
+    display: block;
 }
 
 .logo figcaption{
@@ -181,9 +188,9 @@ html { -webkit-text-size-adjust: 100%; }
     font-family:'Franklin Gothic Medium', 'Arial Narrow', Arial, sans-serif;
     font-size: 20px;
     text-transform: uppercase;
-    /* background: #00D1FF; */
     display: flex;
     gap: 5px;
+    white-space: nowrap;
 }
 
 .logo figcaption span{
@@ -267,6 +274,7 @@ html { -webkit-text-size-adjust: 100%; }
   }
   .nav-toggle { display: flex; }
   .cta-buttons { display: none; }
+  .logo figure img { height: 38px; width: auto; }
 
   /* nav-links become a full-width dropdown revealed by the hamburger. */
   .nav-links {
@@ -287,16 +295,27 @@ html { -webkit-text-size-adjust: 100%; }
     border-top: 1px solid rgba(255,255,255,0.06);
     font-size: 15px;
   }
-  .nav-mobile-cta {
+  /* Now a <button> rather than an <a>, so it needs the resets a button carries
+     by default (font, border) that the <a> rules gave for free.
+     Scoped under .nav-links to outrank `.app-btn { width: 100% }` in the
+     max-width:500px block further down — this element carries BOTH classes, and
+     100% width against a 20px margin would overflow the dropdown. */
+  .nav-links .nav-mobile-cta {
     display: block;
+    box-sizing: border-box;
+    width: calc(100% - 40px);
     margin: 12px 20px 16px;
     padding: 12px 20px !important;
     text-align: center;
     background: var(--green-primary);
     color: #04120a !important;
+    font-family: inherit;
+    font-size: 15px;
     font-weight: 700;
+    border: none;
     border-radius: 10px;
     border-top: none !important;
+    cursor: pointer;
   }
 }
 
@@ -1635,9 +1654,11 @@ footer {
   margin-bottom: 50px;
 }
 
+/* Height-driven like the navbar mark. width:auto keeps the 1.184 aspect of
+   logo-mark.png — a square 40x40 box would letterbox it. */
 .footer-logo-img {
-  width: 40px;
-  height: 40px;
+  height: 36px;
+  width: auto;
   object-fit: contain;
 }
 
@@ -1798,9 +1819,15 @@ footer {
     gap: 8px;
     padding: 6px 12px;
   }
-  .logo figure img { width: 70px; height: auto; }
+  /* Height-driven, matching the base rule — setting width here would re-squash
+     the mark, which is the bug this pair of rules used to cause. */
+  .logo figure img { height: 32px; width: auto; }
   .logo figcaption { font-size: 14px; }
   .log-in, .app-btn { padding: .55em .7em; font-size: 13px; }
+  /* Re-assert the dropdown CTA's padding: it carries .app-btn too, and this
+     block is the last one in the file, so the rule above would otherwise
+     shrink it into a cramped little button inside the menu. */
+  .nav-links .nav-mobile-cta { padding: 12px 20px !important; font-size: 15px; }
 
   /* Hero preview — Live Alpha Feed: collapse to 3 columns
      Keep: TOKEN (1), LIQUIDITY (4), SCORE (7)

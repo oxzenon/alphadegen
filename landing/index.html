@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>AlphaDegens | Home of web3 jobbers and degenerates</title>
     <link rel="icon" type="image/png" href="/img/alpha-icon.png">
-    <link rel="stylesheet" type="text/css" href="style.css?v=4">
+    <link rel="stylesheet" type="text/css" href="style.css?v=5">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" />
     <!-- Hero wall typography: Anton (poster headline) + JetBrains Mono (data). tsParticles
          was removed with the old particle hero — the wall replaces it at near-zero JS cost. -->
@@ -17,7 +17,7 @@
     <nav class="navbar">
         <div class="logo">
             <figure>
-                <img src="../img/logo.png">
+                <img src="/img/logo-mark.png" alt="AlphaDegen">
                 <figcaption>Alpha <span>Degen</span></figcaption>
             </figure>
         </div>
@@ -28,7 +28,11 @@
             <a href="#Scanner">Scanner</a>
             <a href="#Leader-board">Leaderboard</a>
             <a href="/docs">Docs</a>
-            <a href="/app" class="nav-mobile-cta">Launch App</a>
+            <!-- Mobile-only CTA. .app-btn so script.js's authTriggers picks it up
+                 and it opens the sign-in/sign-up modal, same as the desktop
+                 button — NOT a bare /app link, which would bounce a signed-out
+                 visitor to a dashboard that redirects them straight back. -->
+            <button type="button" class="nav-mobile-cta app-btn">Launch App</button>
         </div>
 
         <div class="cta-buttons">
@@ -59,6 +63,12 @@
         });
         links.querySelectorAll('a').forEach(function (a) {
           a.addEventListener('click', function () { setOpen(false); });
+        });
+        // The mobile CTA is a <button> (script.js opens the auth modal on it),
+        // so it isn't in the querySelectorAll('a') above — close the menu too,
+        // or the dropdown stays open behind the modal.
+        links.querySelectorAll('button').forEach(function (b) {
+          b.addEventListener('click', function () { setOpen(false); });
         });
         document.addEventListener('keydown', function (e) {
           if (e.key === 'Escape') setOpen(false);
@@ -443,7 +453,7 @@
 
                   <div class="footer-brand">
                   <div class="footer-logo">
-                      <img src="/img/logo.png" alt="Alpha Degen" class="footer-logo-img" />
+                      <img src="/img/logo-mark.png" alt="Alpha Degen" class="footer-logo-img" />
                       <span><span class="logo-alpha">ALPHA</span> <span class="logo-degen">DEGEN</span></span>
                     </div>
                     <p>The intelligence terminal for memecoin hunters. Real-time data, smart money tracking, and alpha discovery.</p>
