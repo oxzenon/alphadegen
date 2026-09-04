@@ -144,15 +144,23 @@ html { -webkit-text-size-adjust: 100%; }
   --reveal-delay: 0ms;
 }
 
+/* 3-column grid, not flex. The old rule paired `justify-content: space-around`
+   with `gap: 125px`, which fight each other: space-around computes leftover
+   space, then the fixed gap overrides that distribution — so the links sat
+   off-centre and drifted as the logo/CTA widths changed.
+   1fr auto 1fr keeps the link group optically centred no matter how wide the
+   logo or the button cluster get, because both side columns claim equal space. */
 .navbar{
     background: var(--bg-navbar);
-    display: flex;
-    justify-content: space-around;
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
+    gap: 24px;
+    padding: 10px 32px;
     position: sticky;
-    border-bottom: 1px solid var(--text-secondary);
-    gap: 125px;
-    /* background: black; */
+    top: 0;
+    z-index: 100;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
 }
 
 .logo{  
@@ -199,38 +207,72 @@ html { -webkit-text-size-adjust: 100%; }
 
 .nav-links{
     display: flex;
-    gap: 15px;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
 }
 
+/* Padded hit areas rather than bare text: 15px of gap between plain links gives
+   ~15px of dead space where a tap does nothing, which reads as broken on touch.
+   Padding + a hover pill makes the target the whole word plus its surround. */
 .nav-links a{
     text-decoration: none;
     color: var(--text-secondary);
+    font-size: 15px;
+    font-weight: 500;
+    padding: 8px 14px;
+    border-radius: 8px;
+    white-space: nowrap;
+    transition: color .15s ease, background .15s ease;
 }
 
 .nav-links a:hover{
     color: var(--text-main);
+    background: rgba(255,255,255,0.06);
 }
 
 .cta-buttons{
     display: flex;
+    align-items: center;
+    justify-content: flex-end;
     gap: 10px;
+}
+
+/* Both nav buttons: same height and horizontal padding so they read as a pair.
+   The old rules used .8em vs .7em padding with different radii, so Login sat a
+   couple of pixels taller than Launch App and the corners didn't match. */
+.log-in, .app-btn{
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 10px 18px;
+    border-radius: 9px;
+    line-height: 1.2;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .15s ease, border-color .15s ease, color .15s ease;
 }
 
 .log-in{
     background: none;
     color: var(--text-main);
-    padding: .8em;
     border: 1px solid var(--text-muted);
-    border-radius:8px;
-    cursor: pointer;
+}
+
+.log-in:hover{
+    border-color: var(--text-main);
+    background: rgba(255,255,255,0.05);
 }
 
 .app-btn{
     background: var(--green-light);
     border: 1px solid var(--green-light);
-    border-radius: 10px;
-    padding: .7em;
-    cursor: pointer;
+    color: #04120a;
+}
+
+.app-btn:hover{
+    background: var(--green-primary);
+    border-color: var(--green-primary);
 }
 
 /* mobile view  */
@@ -263,11 +305,15 @@ html { -webkit-text-size-adjust: 100%; }
 .nav-mobile-cta { display: none; }
 
 @media (max-width: 768px) {
-  /* Logo left, hamburger right. CTA buttons collapse into the dropdown menu. */
+  /* Logo left, hamburger right. CTA buttons collapse into the dropdown menu.
+     The base rule is a 3-column grid; here there are only two visible children
+     (logo + toggle), so switch back to flex — a stale `1fr auto 1fr` would
+     reserve an empty middle column and shove the hamburger off the edge. */
   .navbar {
+    display: flex;
     justify-content: space-between;
     gap: 16px;
-    padding: 6px 16px;
+    padding: 8px 16px;
     position: sticky;
     top: 0;
     z-index: 100;
@@ -290,10 +336,18 @@ html { -webkit-text-size-adjust: 100%; }
     box-shadow: 0 12px 24px rgba(0,0,0,0.4);
   }
   .navbar.nav-open .nav-links { display: flex; }
+  /* Reset the desktop pill styling: inside the dropdown these are full-width
+     rows separated by hairlines, so the base rule's 8px/14px padding, 8px
+     radius and centred alignment would leave gaps between the separators. */
   .nav-links a {
     padding: 14px 20px;
     border-top: 1px solid rgba(255,255,255,0.06);
+    border-radius: 0;
     font-size: 15px;
+    text-align: left;
+  }
+  .nav-links a:hover {
+    background: rgba(255,255,255,0.04);
   }
   /* Now a <button> rather than an <a>, so it needs the resets a button carries
      by default (font, border) that the <a> rules gave for free.
@@ -1813,8 +1867,12 @@ footer {
   /* Global safety */
   html, body { overflow-x: hidden; }
 
-  /* Navbar / logo */
+  /* Navbar / logo. display:flex restated because this block sits AFTER the
+     768px one in source order but has no display of its own — without it the
+     base grid would not apply here anyway, but being explicit stops a future
+     edit to the 768px block from silently changing this breakpoint too. */
   .navbar {
+    display: flex;
     justify-content: space-between;
     gap: 8px;
     padding: 6px 12px;

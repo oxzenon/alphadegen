@@ -39,18 +39,45 @@ function applySearchFilter(items) {
 const GOOGLE_USER_KEY = 'google:user';
 
 (async function authGate() {
-    async function checkCookieSession() {
+    // Three outcomes, deliberately distinct:
+    //   { email }  — signed in
+    //   null       — definitely NOT signed in (401) → bounce to landing
+    //   'unknown'  — couldn't check (503 / network) → do NOT bounce. A dropped
+    //                DB connection used to answer 401-ish here and eject a
+    //                signed-in user mid-session; retrying once is enough to ride
+    //                out a pooled-connection reap.
+    async function checkCookieSession(retry = true) {
         try {
             const r = await fetch('/api/auth/verify', { credentials: 'include' });
-            if (!r.ok) return null;
+            if (r.status === 401) return null;
+            if (!r.ok) {
+                if (retry) {
+                    await new Promise(res => setTimeout(res, 1200));
+                    return checkCookieSession(false);
+                }
+                return 'unknown';
+            }
             const j = await r.json();
             if (!j || !j.authenticated) return null;
             return { email: j.email || '' };
-        } catch { return null; }
+        } catch {
+            if (retry) {
+                await new Promise(res => setTimeout(res, 1200));
+                return checkCookieSession(false);
+            }
+            return 'unknown';
+        }
     }
 
     const user = await checkCookieSession();
-    if (!user) { window.location.href = '/'; return; }
+    if (user === null) { window.location.href = '/'; return; }
+    if (user === 'unknown') {
+        // Stay put and let the page load. If the session really is dead, the
+        // first authed API call will 401 and the user can sign in again — far
+        // better than a redirect loop while the backend is briefly unreachable.
+        console.warn('[auth] could not verify session — continuing without redirect');
+        return;
+    }
 
     const pill = document.getElementById('userPill');
     const emailEl = document.getElementById('userPillEmail');

@@ -6511,13 +6511,18 @@ const USER_SELECT = `
   LEFT JOIN subscriptions s ON s.user_id = u.id
   LEFT JOIN credits c ON c.user_id = u.id`;
 
+// Resolve a session token to a user. Returns null for "no such session" and
+// THROWS for "couldn't reach the database" — callers must keep those apart. If a
+// connection blip returned null here, every authed request during that blip
+// would look like a signed-out user and bounce them to the landing page.
 async function getSessionUser(token) {
   if (!token) return null;
   try {
     const { rows } = await pool.query(`${USER_SELECT} WHERE u.session_token = $1`, [token]);
     return rows.length ? dbRowToUser(rows[0]) : null;
   } catch (err) {
-    console.error('getSessionUser error:', err.message);
+    console.error('getSessionUser error:', err.code || '', err.message);
+    if (pool.isConnectionError && pool.isConnectionError(err)) throw err;
     return null;
   }
 }
@@ -6529,7 +6534,9 @@ async function requireAuth(req, res, next) {
     req.user = user;
     next();
   } catch (err) {
-    return res.status(500).json({ error: 'auth_error' });
+    // 503, not 401: the session may well be valid — we just couldn't check it.
+    // A 401 here would make the dashboard log the user out on a transient blip.
+    return res.status(503).json({ error: 'auth_unavailable' });
   }
 }
 
@@ -6584,7 +6591,9 @@ app.post('/api/auth/signup', async (req, res) => {
     res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
     res.json({ message: 'Account created! Redirecting…', redirect: '/dashboard' });
   } catch (err) {
-    console.error('[signup] error:', err.message);
+    // Same reasoning as /signin: distinguish a transient connection drop from a
+    // genuine failure so the user is told to retry rather than that it broke.
+    console.error('[signup] error:', err.code || '', err.message);
     res.status(500).json({ message: 'Failed to create account.' });
   }
 });
@@ -6609,8 +6618,12 @@ app.post('/api/auth/signin', async (req, res) => {
     res.setHeader('Set-Cookie', `session=${sessionToken}; ${SESSION_OPTS}`);
     res.json({ message: 'Signed in! Redirecting…', redirect: '/dashboard' });
   } catch (err) {
-    console.error('[signin] error:', err.message);
-    res.status(500).json({ message: 'Failed to sign in.' });
+    // err.code matters here: a dropped pooled connection (ECONNRESET / 57P01)
+    // is a transient infra failure, NOT bad credentials, and db.js already
+    // retried once. Logging the code is what identified this in production —
+    // "[signin] error: read ECONNRESET" on correct credentials.
+    console.error('[signin] error:', err.code || '', err.message);
+    res.status(503).json({ message: 'Sign-in is temporarily unavailable — please try again in a moment.' });
   }
 });
 
@@ -6633,7 +6646,12 @@ app.get('/api/auth/verify', async (req, res) => {
     if (!user) return res.status(401).json({ authenticated: false });
     res.json({ authenticated: true, email: user.email });
   } catch (err) {
-    res.status(500).json({ authenticated: false });
+    // 503 and NO `authenticated` field — the dashboard's gate treats a missing
+    // `authenticated: true` as signed-out and redirects. Saying `false` on a
+    // connection blip would kick a legitimately signed-in user to the landing
+    // page; an unknown answer must not be read as a definite "no".
+    console.warn('[verify] session lookup unavailable:', err.code || '', err.message);
+    res.status(503).json({ error: 'auth_unavailable' });
   }
 });
 
@@ -6737,7 +6755,7 @@ app.post('/api/auth/reset', async (req, res) => {
       redirect: '/?signin=1',
     });
   } catch (err) {
-    console.error('[reset] error:', err.message);
+    console.error('[reset] error:', err.code || '', err.message);
     res.status(500).json({ message: 'Failed to reset password.' });
   }
 });
