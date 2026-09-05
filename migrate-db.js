@@ -214,19 +214,52 @@ async function copyTable(src, dst, table) {
 
   // Try with SSL first, fall back to no-SSL when the server rejects it.
   // Managed hosts (Supabase/Neon/Railway) require SSL; pxxl's internal
-  // Postgres typically refuses it.
+  // Postgres refuses it.
+  //
+  // The fallback triggers on ECONNRESET as well as the polite "does not support
+  // SSL" message, because a server that refuses TLS often just kills the socket
+  // during negotiation instead of answering. Matching only the message meant a
+  // reset was reported as a hard failure with no second attempt.
   async function connectFlexible(label, url) {
-    try {
-      const c = new Client({ connectionString: url, ssl: { rejectUnauthorized: false } });
+    const attempt = async (ssl) => {
+      const c = new Client({
+        connectionString: url,
+        ssl,
+        connectionTimeoutMillis: 15000,
+        // Fail loudly rather than hanging if the host accepts the TCP
+        // connection but never completes the Postgres handshake.
+        query_timeout: 60000,
+      });
       await c.connect();
+      return c;
+    };
+    try {
+      const c = await attempt({ rejectUnauthorized: false });
       console.log(`  ${label} connected (SSL).`);
       return c;
     } catch (err) {
-      if (!/does not support SSL/i.test(err.message)) throw err;
-      const c2 = new Client({ connectionString: url, ssl: false });
-      await c2.connect();
-      console.log(`  ${label} connected (plain).`);
-      return c2;
+      const m = String(err && err.message || '');
+      const retryable = /does not support SSL|ECONNRESET|socket hang up|Connection terminated/i.test(m);
+      if (!retryable) {
+        throw new Error(`${label} connection failed: ${m}`);
+      }
+      console.log(`  ${label}: SSL attempt failed (${m}) — retrying without SSL...`);
+      try {
+        const c2 = await attempt(false);
+        console.log(`  ${label} connected (plain).`);
+        return c2;
+      } catch (err2) {
+        throw new Error(
+          `${label} connection failed on BOTH SSL and plain.\n` +
+          `  SSL   : ${m}\n` +
+          `  plain : ${err2 && err2.message}\n` +
+          (label === 'source'
+            ? `  → If this is pxxl's internal Postgres, it may only be reachable from\n` +
+              `    inside pxxl's network, not from your laptop. See the fallback in CLAUDE.md.`
+            : `  → For Supabase, check you used the SESSION POOLER host\n` +
+              `    (…pooler.supabase.com:5432), not db.<ref>.supabase.co (IPv6-only on free).`)
+        );
+      }
     }
   }
 
