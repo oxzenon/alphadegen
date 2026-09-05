@@ -582,12 +582,15 @@
       </div>
     </div>
 
-    <script src="/landing/script.js?v=2"></script>
+    <script src="/landing/script.js?v=3"></script>
     <!-- Features section live readouts + statbar counters. Loads after
-         script.js so it can borrow real token symbols from alphaState. -->
-    <script src="/landing/features-live.js"></script>
+         script.js so it can borrow real token symbols from alphaState.
+         NOTE: every asset here needs its ?v= bumped whenever the file changes.
+         A stale cached script.js is what made the reconnected leaderboard paint
+         0% while /api/leaderboard was returning real graded calls. -->
+    <script src="/landing/features-live.js?v=2"></script>
     <!-- 3D smart-money network graph (hero → features section) -->
-    <script src="/landing/netgraph.js"></script>
+    <script src="/landing/netgraph.js?v=2"></script>
     <script>
       if (window.initNetGraph && document.getElementById('netCanvas')) {
         initNetGraph(document.getElementById('netCanvas'), {
@@ -598,7 +601,7 @@
     </script>
     <!-- Google Identity Services auth bootstrap. The GIS script itself is
          loaded on demand from accounts.google.com inside auth.js. -->
-    <script src="/app/auth.js"></script>
+    <script src="/app/auth.js?v=2"></script>
     <script>
       // ── Hero wall — the market as backdrop ─────────────────────────────
       // Builds 5 slow-scrolling columns of token cells. Cells start seeded
