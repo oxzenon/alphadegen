@@ -51,6 +51,7 @@ node test-autotrade-live.js    # live buy/sell via a faked Jupiter + pending-row
 node test-tgcmd-settings.js    # /settings, /paper, /wallet against malformed input
 node test-tgcmd-withdraw.js    # /withdraw two-step confirm + balance guards
 node test-tgcmd-redeem.js      # invite codes: /redeem + /gencode, single-use, race, rollback
+node test-tgcmd-link.js        # /link founder bootstrap: admin-only, self-closing, authorizes≠arms
 node test-tgcmd-buttons.js     # inline tap menus: callback routing + "buttons never move money"
 ```
 
@@ -219,7 +220,7 @@ Onboarding a beta tester used to mean the founder curling the `INTERNAL_INGEST_S
 
 Authorized is **not** armed: `paper_mode` stays `TRUE` on redemption and only `/paper off confirm` flips it, so a fresh code can never spend SOL on its own. `AUTO_TRADE_ENABLED` remains the master kill switch above everything, and live **exits** stay ungated on authorization on purpose — a flag that stops new risk must never strand money already in a position.
 
-Bootstrap caveat: `/gencode` needs the founder to already be linked, so on a fresh database link yourself once via `link-me.sh`, then every later tester comes in by code.
+**Bootstrap — `/link <admin-email>`.** `/gencode` authorizes through chat → `bot_settings` → `users.email`, so the founder must already be linked to mint anyone's code, and on a fresh database nobody is. `/link` breaks that cycle from the phone: it is dispatched before the link gate (like `/redeem`), accepted **only** for an address in `ADMIN_EMAILS` (an allowlist in source, in a private repo), and it **self-closes** — once that account has a chat linked, `/link` from any other chat is refused and the existing link is left untouched, so the allowlist leaking later buys nothing. Any other email gets the same private-beta brush-off a stranger gets, so this is not a self-serve door. It shares `/redeem`'s rate limiter (no email enumeration), sets `live_authorized_at` but leaves `paper_mode` TRUE, and names the precondition that failed — missing account *on the database this deploy is actually pointed at*, chat already linked, or `WALLET_ENCRYPTION_KEY` unset. That last part is the point: `link-me.sh` reported all three as an opaque curl failure with the reason only in server logs. `link-me.sh` remains the fallback escape hatch (and the only way to *move* an existing link). `node test-tgcmd-link.js` asserts all of it.
 
 ### Build order
 

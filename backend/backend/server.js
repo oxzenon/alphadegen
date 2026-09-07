@@ -9834,8 +9834,9 @@ async function tgCmdRedeem(chatId, args) {
 // Admin is an email allowlist in code (ADMIN_EMAILS), and Telegram hands us a
 // chat id, so authorization runs chat → bot_settings → users.email. That means
 // the founder must ALREADY be linked to use this. Bootstrap for a fresh DB is
-// the existing manual path — backend/backend/link-me.sh, which curls
-// /api/debug/link-tg — after which every later tester comes in by code.
+// "/link <admin-email>" (tgCmdLink — phone-only, self-closing), with
+// backend/backend/link-me.sh as the fallback escape hatch. After either, every
+// later tester comes in by code.
 //
 // Non-admins get the "unknown command" reply, not "forbidden": the command's
 // existence isn't advertised to testers.
@@ -9904,6 +9905,124 @@ async function tgCmdCodes(chatId) {
     `🎟 <b>Invite codes</b> — ${open} still open\n\n` + rows.map(line).join('\n'));
 }
 
+// "/link <email>" — FOUNDER BOOTSTRAP. The chicken-and-egg fix.
+//
+// /gencode is admin-gated through chat → bot_settings → users.email, so the
+// founder must already be linked to mint anyone's code. On a fresh database
+// nobody is linked, and the only way in was link-me.sh: curl an
+// INTERNAL_INGEST_SECRET-gated endpoint with the right email. That broke twice in
+// practice (a pasted \r corrupting the JSON body; the email existing on the OLD
+// database but not the new one), and every failure reason lived in server logs
+// the founder had to go read. This does the same link from the phone, and says
+// out loud which precondition failed.
+//
+// WHY THIS IS NOT A BACKDOOR, and the two properties to preserve:
+//
+//  1. The email must be in ADMIN_EMAILS — an allowlist in source, in a PRIVATE
+//     repo. Any other address gets the same "no code?" reply a stranger gets, so
+//     this is not a self-serve door: testers still come in by invite code.
+//  2. It only works while that admin account has NO chat linked (or is already
+//     linked to THIS chat). Once the founder is in, /link is dead for that email
+//     — so the allowlist leaking later buys an attacker nothing. It is a
+//     one-shot bootstrap per fresh DB, not a standing privilege.
+//
+// Shares /redeem's rate limiter so it can't be used to probe which emails exist.
+// Sets live_authorized_at like /redeem does, and like /redeem leaves paper_mode
+// at its TRUE default: authorized is not armed, "/paper off confirm" still is.
+async function tgCmdLink(chatId, args) {
+  if (!callsDbReady) {
+    await tgCmdReply(chatId, '⚠️ The bot is still starting up — try again in a minute.');
+    return;
+  }
+  if (redeemRateLimited(chatId)) {
+    await tgCmdReply(chatId, '⚠️ Too many failed attempts. Wait 10 minutes and try again.');
+    return;
+  }
+
+  const email = String(args[0] || '').trim().toLowerCase();
+  if (!email) {
+    await tgCmdReply(chatId, 'Send: <code>/link your@email.com</code>');
+    return;
+  }
+  // Non-admin: indistinguishable from an unlinked stranger sending anything else.
+  // Counted as a failed attempt so the rate limiter covers email guessing.
+  if (!ADMIN_EMAILS.has(email)) {
+    noteRedeemFailure(chatId);
+    console.log(`[tg-cmd] /link refused for non-admin email from chat ${chatId}`);
+    await tgCmdReply(chatId,
+      '🔒 This bot is in <b>private beta</b>.\n\n' +
+      'Got an invite code? Send <code>/redeem YOUR-CODE your@email.com</code>');
+    return;
+  }
+
+  try {
+    // Precise failure #1: the account doesn't exist on the database this deploy
+    // is actually pointed at. After a DB migration that is the likely cause, and
+    // it is invisible from the outside — hence naming it explicitly.
+    const { rows: userRows } = await pool.query(
+      'SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1', [email]);
+    if (!userRows.length) {
+      await tgCmdReply(chatId,
+        `❌ No AlphaDegen account for <b>${tgEscapeHtml(email)}</b> on the database this ` +
+        'server is currently using.\n\nSign up on the site with that exact email, then ' +
+        'send <code>/link</code> again.');
+      return;
+    }
+    const userId = userRows[0].id;
+
+    // Precise failure #2: bootstrap already spent. Same reasoning as /redeem —
+    // two chat ids on one bot_settings row would let either move the other's SOL.
+    const { rows: linkedRows } = await pool.query(
+      'SELECT telegram_chat_id FROM bot_settings WHERE user_id = $1 LIMIT 1', [userId]);
+    if (linkedRows.length && linkedRows[0].telegram_chat_id
+        && String(linkedRows[0].telegram_chat_id) !== String(chatId)) {
+      noteRedeemFailure(chatId);
+      await tgCmdReply(chatId,
+        '❌ That account is already linked to a different Telegram account.\n\n' +
+        'Use <code>backend/backend/link-me.sh</code> to move it, or unlink there first.');
+      return;
+    }
+
+    // Precise failure #3: no encryption key means no custodial wallet, and
+    // storing one unencrypted is not an option.
+    if (!process.env.WALLET_ENCRYPTION_KEY) {
+      await tgCmdReply(chatId,
+        '❌ <code>WALLET_ENCRYPTION_KEY</code> is not set on the server, so the custodial ' +
+        'wallet can\'t be encrypted. Set it in the host env, redeploy, then retry.');
+      return;
+    }
+
+    await pool.query(
+      `INSERT INTO bot_settings (user_id, telegram_chat_id, live_authorized_at)
+         VALUES ($1, $2, NOW())
+       ON CONFLICT (user_id) DO UPDATE
+         SET telegram_chat_id   = EXCLUDED.telegram_chat_id,
+             live_authorized_at = COALESCE(bot_settings.live_authorized_at, NOW()),
+             updated_at         = NOW()`,
+      [userId, String(chatId)]
+    );
+    const wallet = await generateUserWallet(userId);   // idempotent, encrypted at rest
+    redeemAttempts.delete(String(chatId));
+    console.log(`[tg-cmd] admin bootstrap: chat ${chatId} linked to user ${userId}`);
+
+    await tgCmdReply(chatId,
+      `✅ <b>Linked.</b> This Telegram is now your AlphaDegen admin account.\n\n` +
+      `You're in <b>📝 paper mode</b> with a ${PAPER_STARTING_SOL} SOL simulated bankroll — ` +
+      `nothing can spend real SOL until you run <code>/paper off confirm</code>.\n\n` +
+      `👉 <b>/gencode 5</b> — mint invite codes for testers\n` +
+      `👉 <b>/wallet</b> — deposit address and balance\n` +
+      `👉 <b>/help</b> — everything else`);
+
+    // Key reveal LAST and only on first creation — it can never be re-sent.
+    if (wallet.created) await tgSendKeyReveal(chatId, userId);
+  } catch (err) {
+    console.warn(`[tg-cmd] /link failed for chat ${chatId}:`, err && err.message);
+    await tgCmdReply(chatId,
+      `⚠️ Link failed: <code>${tgEscapeHtml(String(err && err.message || 'unknown'))}</code>\n\n` +
+      'Nothing was changed — safe to retry.');
+  }
+}
+
 async function handleTgCommand(chatId, text) {
   const parts = String(text).trim().split(/\s+/);
   const cmd = parts[0].toLowerCase().replace(/@[a-z0-9_]+$/i, '');   // strip @BotName suffix
@@ -9915,6 +10034,10 @@ async function handleTgCommand(chatId, text) {
     // becomes linked, so gating it behind the link check would be circular.
     // It does its own rate limiting and validation.
     if (cmd === '/redeem') { await tgCmdRedeem(chatId, args); return; }
+    // /link is the founder's one-shot bootstrap, for the same circular reason:
+    // /gencode needs an admin who is already linked, and on a fresh DB nobody is.
+    // It is admin-email-gated and self-closing — see tgCmdLink.
+    if (cmd === '/link') { await tgCmdLink(chatId, args); return; }
     // Logged so the manual escape hatch stays a copy-paste job: take this chat id
     // and set bot_settings.telegram_chat_id for the matching user row.
     console.log(`[tg-cmd] unlinked chat ${chatId} sent: ${String(text).slice(0, 60)}`);
@@ -9936,7 +10059,7 @@ async function handleTgCommand(chatId, text) {
   // atomic guard in tgSendKeyReveal owns that). Soft gate: a nudge, not a lock.
   // The invite-code commands are exempt too: none of them touch money, and the
   // founder shouldn't have to clear a key prompt to mint a tester's code.
-  const KEY_ACK_EXEMPT = new Set(['/start', '/help', '/wallet', '/redeem', '/gencode', '/codes']);
+  const KEY_ACK_EXEMPT = new Set(['/start', '/help', '/wallet', '/redeem', '/link', '/gencode', '/codes']);
   if (user.key_revealed_at && !user.key_ack_at && !KEY_ACK_EXEMPT.has(cmd)) {
     await tgCmdReply(chatId,
       '🔑 One thing first — tap <b>"I\'ve saved my private key"</b> on the key message above.\n' +
@@ -9949,6 +10072,13 @@ async function handleTgCommand(chatId, text) {
   // the ADMIN_EMAILS allowlist. Unknown-command reply for everyone else rather
   // than "forbidden" — testers don't need to know these exist.
   const chatIsAdmin = ADMIN_EMAILS.has(String(user.email || '').toLowerCase());
+  // A linked chat reaching /link already got what it wanted — say so rather than
+  // falling through to "Unknown command", which reads like the bootstrap failed.
+  if (cmd === '/link') {
+    await tgCmdReply(chatId, '✅ This Telegram is already linked.' +
+      (chatIsAdmin ? ' <code>/gencode 5</code> to mint invite codes.' : ' Try /wallet or /help.'));
+    return;
+  }
   if (cmd === '/gencode' || cmd === '/codes') {
     if (!chatIsAdmin) { await tgCmdReply(chatId, `Unknown command.\n\n${TG_CMD_HELP}`); return; }
     if (cmd === '/gencode') await tgCmdGencode(chatId, user, args);

@@ -17,9 +17,9 @@ require('dotenv').config({ override: true });
 // --- isolate --------------------------------------------------------------
 process.env.DATABASE_URL = 'postgres://pgmem:pgmem@pgmem.local:5432/pgmem';
 process.env.DATABASE_SSL = 'false';
-delete process.env.GMGN_API_KEY;
+process.env.GMGN_API_KEY = '';
 process.env.AUTO_TRADE_ENABLED = 'false';        // loops dark; executeBuy is driven directly
-delete process.env.AUTO_TRADE_LIVE_ENABLED;      // scenario 1 tests the fail-closed default
+process.env.AUTO_TRADE_LIVE_ENABLED = '';      // scenario 1 tests the fail-closed default
 process.env.AUTO_TRADE_MAX_BUY_SOL = '0.1';
 process.env.WALLET_ENCRYPTION_KEY = 'cd'.repeat(32);
 // TELEGRAM_BOT_TOKEN must be SET so notifyAutoTrade doesn't early-return —

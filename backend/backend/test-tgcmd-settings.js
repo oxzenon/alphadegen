@@ -14,8 +14,8 @@ require('dotenv').config({ override: true });
 // a decoy — the pg module is replaced by pg-mem below, so nothing is dialed.
 process.env.DATABASE_URL = 'postgres://pgmem:pgmem@pgmem.local:5432/pgmem';
 process.env.DATABASE_SSL = 'false';
-delete process.env.TELEGRAM_BOT_TOKEN;      // schedulers + getUpdates loop stay dark
-delete process.env.GMGN_API_KEY;
+process.env.TELEGRAM_BOT_TOKEN = '';      // schedulers + getUpdates loop stay dark
+process.env.GMGN_API_KEY = '';
 process.env.AUTO_TRADE_ENABLED = 'false';   // monitor loop dark; handleTgCommand doesn't need it
 
 // --- stub ./telegramBot so replies are captured, not sent ------------------

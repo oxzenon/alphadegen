@@ -20,8 +20,8 @@ require('dotenv').config({ override: true });
 // doesn't match db.js's SSL auto-detect regex.
 process.env.DATABASE_URL = 'postgres://pgmem:pgmem@pgmem.local:5432/pgmem';
 process.env.DATABASE_SSL = 'false';
-delete process.env.TELEGRAM_BOT_TOKEN;      // notifyAutoTrade → no-op (no token)
-delete process.env.GMGN_API_KEY;            // gmgn poller stays dark
+process.env.TELEGRAM_BOT_TOKEN = '';      // notifyAutoTrade → no-op (no token)
+process.env.GMGN_API_KEY = '';            // gmgn poller stays dark
 process.env.AUTO_TRADE_ENABLED = 'true';
 process.env.WALLET_ENCRYPTION_KEY = process.env.WALLET_ENCRYPTION_KEY
   || require('crypto').randomBytes(32).toString('hex');   // 64 hex chars

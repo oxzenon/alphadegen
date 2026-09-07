@@ -17,7 +17,7 @@ process.env.DATABASE_URL = 'postgres://pgmem:pgmem@pgmem.local:5432/pgmem';
 process.env.DATABASE_SSL = 'false';
 process.env.GMGN_API_KEY = '';              // '' not delete — dotenv re-injects (see CLAUDE.md)
 process.env.AUTO_TRADE_ENABLED = 'false';   // monitor dark; handlers don't need it
-delete process.env.AUTO_TRADE_LIVE_ENABLED; // per-user auth only, no global override
+process.env.AUTO_TRADE_LIVE_ENABLED = ''; // per-user auth only, no global override
 // Stub token: handleTgCallback calls tgBotApi('answerCallbackQuery') directly,
 // which needs a token to build its URL. tgBotApi uses the module-level fetch, not
 // ./telegramBot, so it isn't covered by the require.cache stub — every ack will

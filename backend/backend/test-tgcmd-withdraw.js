@@ -19,8 +19,8 @@ require('dotenv').config({ override: true });
 // --- isolate --------------------------------------------------------------
 process.env.DATABASE_URL = 'postgres://pgmem:pgmem@pgmem.local:5432/pgmem';
 process.env.DATABASE_SSL = 'false';
-delete process.env.TELEGRAM_BOT_TOKEN;      // schedulers + getUpdates loop stay dark
-delete process.env.GMGN_API_KEY;
+process.env.TELEGRAM_BOT_TOKEN = '';      // schedulers + getUpdates loop stay dark
+process.env.GMGN_API_KEY = '';
 process.env.AUTO_TRADE_ENABLED = 'false';
 // Test-only encryption key (32 bytes hex) — real loadUserKeypair path needs it.
 process.env.WALLET_ENCRYPTION_KEY = 'ab'.repeat(32);

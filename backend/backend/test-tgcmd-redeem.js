@@ -20,12 +20,18 @@ require('dotenv').config({ override: true });
 // a decoy — the pg module is replaced by pg-mem below, so nothing is dialed.
 process.env.DATABASE_URL = 'postgres://pgmem:pgmem@pgmem.local:5432/pgmem';
 process.env.DATABASE_SSL = 'false';
-delete process.env.TELEGRAM_BOT_TOKEN;      // schedulers + getUpdates loop stay dark
-delete process.env.GMGN_API_KEY;
+// '' NOT delete. server.js runs dotenv.config() at require time, and dotenv
+// re-injects any key ABSENT from process.env straight out of .env — deleting
+// these re-armed the real trending scanner, which then posted a channel message
+// into the shared tgSent buffer mid-test and clobbered the "last reply" every
+// assertion below reads. dotenv never overwrites a key that already EXISTS, so
+// falsy-but-present is the only reliable way to keep a scheduler dark.
+process.env.TELEGRAM_BOT_TOKEN = '';        // schedulers + getUpdates loop stay dark
+process.env.GMGN_API_KEY = '';
 process.env.AUTO_TRADE_ENABLED = 'false';   // monitor dark; handleTgCommand doesn't need it
-// MUST be unset: it's the global override that would authorize live for everyone
+// MUST be falsy: it's the global override that would authorize live for everyone
 // and mask the per-user live_authorized_at assertions below.
-delete process.env.AUTO_TRADE_LIVE_ENABLED;
+process.env.AUTO_TRADE_LIVE_ENABLED = '';
 // Real key — /redeem creates a real encrypted wallet through generateUserWallet.
 process.env.WALLET_ENCRYPTION_KEY = 'ab'.repeat(32);
 
