@@ -53,6 +53,7 @@ node test-tgcmd-withdraw.js    # /withdraw two-step confirm + balance guards
 node test-tgcmd-redeem.js      # invite codes: /redeem + /gencode, single-use, race, rollback
 node test-tgcmd-link.js        # /link founder bootstrap: admin-only, self-closing, authorizes≠arms
 node test-tgcmd-buttons.js     # inline tap menus: callback routing + "buttons never move money"
+node test-tgcmd-report.js      # daily/weekly reports: paper≠live, window edges, seed-then-send, pin swap
 ```
 
 `test-autotrade-paper.js`, `test-autotrade-live.js` and `test-tgcmd-buttons.js` make a **real DexScreener call** — they price a WSOL stand-in token to force a chosen gain % (buttons uses it to render a token preview). That call goes through the no-keepalive fetch wrapper, so it fails intermittently (the documented "premature close" issue). `no live SOL price for the WSOL stand-in token` is that flake, not a regression: re-run before investigating. The buttons harness degrades to a SKIP line instead of failing.
@@ -105,6 +106,7 @@ At the bottom of `server.js`, several `setInterval`/`setTimeout` loops start at 
 - **Grader sweep** — re-grades open calls every 5 min.
 - **GMGN whale poller** — smart-money buy confirmations (`GMGN_API_KEY`).
 - **Weekly PnL report** + **liveness/win-rate heartbeat** — the heartbeat pushes a Telegram alert when the scan loop stalls or measured win rate drifts below target.
+- **Daily + weekly trade reports** (`maybeSendTradeReports`, `TG_REPORTS_ENABLED`, defaults on with `TELEGRAM_BOT_TOKEN`) — per-user auto-trade PnL, DM'd then pinned. See below.
 
 All loops are `.unref()`'d. There are deliberate process-level crash guards: `unhandledRejection` is logged and **kept alive** (a stalled scanner on a sleep-prone host might never restart), while `uncaughtException` exits non-zero for a clean restart.
 
@@ -192,7 +194,7 @@ Do not attempt devnet swap testing for this feature — it will produce false ne
 
 ### Telegram commands (new bot surface, not the existing public/premium posting bot)
 
-`/wallet` (show deposit address + balance), `/settings` (set buy amount, TP levels, SL), `/positions` (list open/closed), `/pause` and `/resume` (toggle `auto_trade_enabled`), `/paper on|off` (toggle paper mode), `/buy` and `/sell` (manual trades), `/withdraw` (send SOL out).
+`/wallet` (show deposit address + balance), `/settings` (set buy amount, TP levels, SL), `/positions` (list open/closed), `/pause` and `/resume` (toggle `auto_trade_enabled`), `/paper on|off` (toggle paper mode), `/buy` and `/sell` (manual trades), `/withdraw` (send SOL out), `/report [week]` (PnL + trade count on demand — see "Trade reports" below).
 
 ### Inline tap menus + paste-a-CA
 
@@ -221,6 +223,22 @@ Onboarding a beta tester used to mean the founder curling the `INTERNAL_INGEST_S
 Authorized is **not** armed: `paper_mode` stays `TRUE` on redemption and only `/paper off confirm` flips it, so a fresh code can never spend SOL on its own. `AUTO_TRADE_ENABLED` remains the master kill switch above everything, and live **exits** stay ungated on authorization on purpose — a flag that stops new risk must never strand money already in a position.
 
 **Bootstrap — `/link <admin-email>`.** `/gencode` authorizes through chat → `bot_settings` → `users.email`, so the founder must already be linked to mint anyone's code, and on a fresh database nobody is. `/link` breaks that cycle from the phone: it is dispatched before the link gate (like `/redeem`), accepted **only** for an address in `ADMIN_EMAILS` (an allowlist in source, in a private repo), and it **self-closes** — once that account has a chat linked, `/link` from any other chat is refused and the existing link is left untouched, so the allowlist leaking later buys nothing. Any other email gets the same private-beta brush-off a stranger gets, so this is not a self-serve door. It shares `/redeem`'s rate limiter (no email enumeration), sets `live_authorized_at` but leaves `paper_mode` TRUE, and names the precondition that failed — missing account *on the database this deploy is actually pointed at*, chat already linked, or `WALLET_ENCRYPTION_KEY` unset. That last part is the point: `link-me.sh` reported all three as an opaque curl failure with the reason only in server logs. `link-me.sh` remains the fallback escape hatch (and the only way to *move* an existing link). `node test-tgcmd-link.js` asserts all of it.
+
+### Trade reports — daily + weekly, DM'd then pinned
+
+Answers "is the bot actually making money, and is it doing it *consistently*?" `maybeSendTradeReports()` ticks hourly (`TG_REPORTS_ENABLED`, on by default whenever `TELEGRAM_BOT_TOKEN` is set — these are DMs, so no channel id is needed) and DMs each linked user their own numbers, then pins the message. `/report` and `/report week` render the same thing on demand, plus two read-only buttons on `TG_MENU_MAIN`.
+
+The decisions worth not "simplifying" away:
+
+- **Paper and live are counted separately and never summed.** Adding 100 SOL of simulated PnL to 0.05 SOL of real PnL produces a number that describes nothing, and in beta almost everything is paper. A track with no trades and nothing open renders as `''`, so a paper-only tester never reads a wall of zeroed live stats.
+- **Only CLOSED trades count, keyed on `closed_at`.** An open position's paper markup is a quote, not a result — counting unrealized gains is the exact thing that makes a losing strategy look consistent. Open positions surface as a separate count so they aren't silently dropped.
+- **PnL is folded in JS, not SQL,** because the weekly report needs a per-day breakdown off the same rows. Every `NUMERIC` is `Number()`'d on the way in — pg returns them as **strings**, and summing unconverted concatenates (`"0.5" + "0.3"` = `"0.50.3"`).
+- **First sight seeds the marker instead of sending.** Markers live in `app_state` (durable across the redeploy that wipes `storage/`), keyed per user per kind, so onboarding someone mid-week can't hand them a backfill blast and a restart mid-sweep resumes instead of re-sending. The marker advances even on a *failed* send — retrying hourly for a user who blocked the bot would hammer Telegram all day.
+- **An idle daily report is skipped; an idle weekly one still sends.** "We traded nothing" is the signal on a week, and it's the heartbeat that proves the scheduler is alive. A dead day is just noise.
+- **Pinning replaces.** The previous pin of the same kind is unpinned *before* the new one goes up, or the chat accumulates a pin per day and the pin bar stops being a "current state" surface — the only reason to pin at all. Pins are silent (`disable_notification`), since the report itself already pinged them. A manual `/report` deliberately does **not** pin: a mid-day run would clobber the pinned end-of-day summary with a partial one.
+- Recipients are every **linked** user, not `getAutoTradeUsers()` — someone who hit `/pause` still traded yesterday, and suppressing their report the moment they pause hides exactly the period most worth reading. An `ADMIN_EMAILS` chat gets an all-testers roll-up appended, the only view that shows whether the bot works across accounts rather than on one lucky one.
+
+`node test-tgcmd-report.js` asserts all of the above. It stubs **undici in `require.cache`** as well as `./telegramBot`, because `tgBotApi` (which issues `pinChatMessage`/`unpinChatMessage`) goes through the module-local fetch wrapper and has no `telegramBot.js` seam.
 
 ### Build order
 

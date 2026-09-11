@@ -7982,6 +7982,26 @@ if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_PRIVATE_CHANNEL_ID) {
   console.log('[weekly] private PnL report disabled (need TELEGRAM_BOT_TOKEN + TELEGRAM_PRIVATE_CHANNEL_ID)');
 }
 
+// Per-user daily + weekly trade reports, DM'd and pinned. Checked hourly and
+// idempotent via a durable per-user period marker, so it fires once per UTC
+// midnight regardless of restarts — no cron, same shape as the weekly report
+// above. Needs only the bot token (these are DMs, not channel posts).
+// TG_REPORTS_ENABLED=false turns it off without unsetting the token.
+if (process.env.TELEGRAM_BOT_TOKEN
+    && String(process.env.TG_REPORTS_ENABLED || 'true').toLowerCase() !== 'false') {
+  console.log('[report] daily + weekly trade reports started (hourly boundary check)');
+  // 45s warm-up: after ensureCallsSchema so app_state exists, and deliberately
+  // offset from the weekly report's 30s so two Telegram bursts don't collide.
+  setTimeout(() => {
+    maybeSendTradeReports().catch(err => console.warn('[report] init error:', err && err.message));
+  }, 45000).unref();
+  setInterval(() => {
+    maybeSendTradeReports().catch(err => console.warn('[report] check error:', err && err.message));
+  }, 60 * 60 * 1000).unref();
+} else {
+  console.log('[report] daily/weekly trade reports disabled (need TELEGRAM_BOT_TOKEN, TG_REPORTS_ENABLED!=false)');
+}
+
 // Phase 2: whale-match poller. Disabled gracefully if no API key is configured.
 try { loadWhaleMatchesFromDisk(); } catch (err) { console.warn('loadWhaleMatchesFromDisk failed:', err && err.message); }
 if (process.env.GMGN_API_KEY) {
@@ -9014,7 +9034,8 @@ const TG_CMD_HELP =
   `/settings buy 0.05 — set buy size (SOL)\n` +
   `/settings tp 40,50,100 — set take-profit %\n` +
   `/settings sl 20 — set stop-loss %\n` +
-  `/positions — open + recent closed positions\n\n` +
+  `/positions — open + recent closed positions\n` +
+  `/report — today's PnL · <code>/report week</code> for this week\n\n` +
   `<b>Manual trading</b>\n` +
   `/buy &lt;token&gt; [amount] — buy a token now (paper, or live with confirm)\n` +
   `/sell &lt;token|symbol&gt; — close a position now at market\n\n` +
@@ -9051,6 +9072,8 @@ const TG_MENU_MAIN = {
   inline_keyboard: [
     [{ text: '💰 Wallet', callback_data: 'nav:wallet' },
      { text: '📊 Positions', callback_data: 'nav:positions' }],
+    [{ text: '📈 Today', callback_data: 'nav:report' },
+     { text: '🗓 This week', callback_data: 'nav:reportweek' }],
     [{ text: '⚙️ Settings', callback_data: 'nav:settings' },
      { text: '📝 Paper mode', callback_data: 'nav:paper' }],
     [{ text: '▶️ Resume', callback_data: 'nav:resume' },
@@ -9905,6 +9928,327 @@ async function tgCmdCodes(chatId) {
     `🎟 <b>Invite codes</b> — ${open} still open\n\n` + rows.map(line).join('\n'));
 }
 
+// ── Per-user trade reports (daily + weekly, DM'd then pinned) ───────────────
+//
+// Answers "is the bot actually making money, and is it doing it consistently?"
+// Each linked user gets their OWN numbers — their positions, their PnL. An
+// ADMIN_EMAILS chat additionally gets an all-testers block appended, which is
+// the only view that shows whether the bot works across accounts rather than
+// on one lucky one.
+//
+// Scope is deliberately CLOSED trades, keyed on closed_at. An open position's
+// paper gain is a quote, not a result, and a report that counts unrealized
+// markup is the exact thing that makes a losing strategy look consistent. Open
+// positions are reported as a separate count so they aren't silently dropped.
+//
+// Paper and live are counted SEPARATELY and never summed. Adding 100 SOL of
+// simulated PnL to 0.05 SOL of real PnL produces a number that describes
+// nothing, and in beta almost everything is paper.
+const REPORT_KINDS = { daily: 'daily', weekly: 'weekly' };
+// app_state (generic durable KV) rather than new columns: these are scheduler
+// bookkeeping, not user data, and they must survive the redeploy that wipes
+// storage/. Keyed per user so onboarding someone mid-week can't hand them a
+// backfill blast, and a restart mid-sweep resumes instead of re-sending.
+const reportMarkKey = (kind, userId) => `tgreport_${kind}_mark_${userId}`;
+const reportPinKey  = (kind, userId) => `tgreport_${kind}_pin_${userId}`;
+
+// The most-recently-COMPLETED UTC day at `now`. Constant through the day and
+// advancing at 00:00 UTC, which is what makes the once-per-day fire idempotent
+// (same trick as lastCompletedWeekKey above).
+function lastCompletedDayKey(now) {
+  const d = new Date(now.getTime());
+  d.setUTCDate(d.getUTCDate() - 1);
+  return isoDateUTC(d);
+}
+
+// Pull the raw closed rows and fold in JS rather than aggregating in SQL: the
+// weekly report needs a per-day breakdown off the same rows, and a beta user's
+// weekly trade count is small enough that one pass is cheaper than four queries.
+//
+// NUMERIC columns come back from pg as STRINGS. Every one is Number()'d here —
+// SUM-ing them as strings silently concatenates ("0.5" + "0.3" = "0.50.3").
+async function buildTradeReport(userId, fromMs, toMs) {
+  const { rows } = await pool.query(
+    `SELECT token_symbol, pnl_sol, amount_sol, paper, exit_reason, closed_at
+       FROM positions
+      WHERE user_id = $1 AND status = 'closed'
+        AND closed_at >= $2 AND closed_at < $3
+      ORDER BY closed_at ASC`,
+    [userId, new Date(fromMs), new Date(toMs)]
+  );
+  const { rows: openRows } = await pool.query(
+    `SELECT paper, COALESCE(SUM(pnl_sol), 0) AS realized, COUNT(*)::int AS n
+       FROM positions WHERE user_id = $1 AND status = 'open' GROUP BY paper`,
+    [userId]
+  );
+
+  const blank = () => ({ trades: 0, wins: 0, losses: 0, flat: 0, pnl: 0, volume: 0,
+                         best: null, worst: null, tp: 0, sl: 0, byDay: new Map() });
+  const out = { paper: blank(), live: blank(), open: { paper: 0, live: 0 },
+                openRealized: { paper: 0, live: 0 }, any: rows.length > 0 };
+
+  for (const r of rows) {
+    const b = r.paper ? out.paper : out.live;
+    const pnl = Number(r.pnl_sol) || 0;
+    b.trades++;
+    b.pnl += pnl;
+    b.volume += Number(r.amount_sol) || 0;
+    if (pnl > 0) b.wins++; else if (pnl < 0) b.losses++; else b.flat++;
+    if (r.exit_reason === 'tp') b.tp++; else if (r.exit_reason === 'sl') b.sl++;
+    const sym = r.token_symbol || '?';
+    if (!b.best  || pnl > b.best.pnl)  b.best  = { sym, pnl };
+    if (!b.worst || pnl < b.worst.pnl) b.worst = { sym, pnl };
+    const day = isoDateUTC(new Date(r.closed_at));
+    const acc = b.byDay.get(day) || { pnl: 0, trades: 0 };
+    acc.pnl += pnl; acc.trades++;
+    b.byDay.set(day, acc);
+  }
+  for (const r of openRows) {
+    const k = r.paper ? 'paper' : 'live';
+    out.open[k] = Number(r.n) || 0;
+    out.openRealized[k] = Number(r.realized) || 0;
+  }
+  return out;
+}
+
+// One track's block. Returns '' when the track saw no trades AND holds nothing,
+// so a paper-only tester never reads a wall of zeroed live stats.
+function formatReportTrack(label, emoji, b, openN, openRealized, showDays, fromMs) {
+  if (!b.trades && !openN) return '';
+  const lines = [`${emoji} <b>${label}</b>`];
+  if (b.trades) {
+    const decided = b.wins + b.losses;
+    const winRate = decided ? Math.round((b.wins / decided) * 100) : 0;
+    // Return on capital actually deployed. Without this denominator "+2 SOL"
+    // is unreadable: it's excellent on 4 SOL and terrible on 400.
+    const roi = b.volume > 0 ? (b.pnl / b.volume) * 100 : 0;
+    lines.push(`   Trades: <b>${b.trades}</b> · ${b.wins}W / ${b.losses}L${b.flat ? ` / ${b.flat}=` : ''} (${winRate}%)`);
+    lines.push(`   PnL: <b>${tgCmdFmtPnl(b.pnl)}</b> on ${b.volume.toFixed(3)} SOL (${roi >= 0 ? '+' : ''}${roi.toFixed(1)}%)`);
+    if (b.tp || b.sl) lines.push(`   Exits: ${b.tp} TP · ${b.sl} SL`);
+    if (b.best && b.best.pnl > 0)  lines.push(`   Best: ${tgEscapeHtml(b.best.sym)} ${tgCmdFmtPnl(b.best.pnl)}`);
+    if (b.worst && b.worst.pnl < 0) lines.push(`   Worst: ${tgEscapeHtml(b.worst.sym)} ${tgCmdFmtPnl(b.worst.pnl)}`);
+  } else {
+    lines.push('   No closed trades this period.');
+  }
+  // The consistency view: one line per day beats a single weekly total, which
+  // hides "one 5x carried six losing days".
+  if (showDays && b.trades) {
+    const days = [];
+    for (let i = 0; i < 7; i++) {
+      const key = isoDateUTC(new Date(fromMs + i * 86400000));
+      const d = b.byDay.get(key);
+      const name = new Date(fromMs + i * 86400000)
+        .toLocaleDateString('en-US', { timeZone: 'UTC', weekday: 'short' });
+      days.push(!d
+        ? `   ${name}  —`
+        : `   ${name}  ${d.pnl >= 0 ? '🟢' : '🔴'} ${tgCmdFmtPnl(d.pnl)} (${d.trades})`);
+    }
+    const green = [...b.byDay.values()].filter(d => d.pnl > 0).length;
+    lines.push(`   <i>Day by day</i> — ${green}/${b.byDay.size} green`);
+    lines.push(...days);
+  }
+  if (openN) lines.push(`   Still open: ${openN}${openRealized ? ` (realized so far ${tgCmdFmtPnl(openRealized)})` : ''}`);
+  return lines.join('\n');
+}
+
+function formatTradeReport(kind, periodLabel, stats) {
+  const weekly = kind === REPORT_KINDS.weekly;
+  const head = weekly ? '🗓 <b>WEEKLY TRADE REPORT</b>' : '📅 <b>DAILY TRADE REPORT</b>';
+  const blocks = [
+    formatReportTrack('Paper', '📝', stats.paper, stats.open.paper, stats.openRealized.paper,
+      weekly, stats.fromMs),
+    formatReportTrack('Live',  '💸', stats.live,  stats.open.live,  stats.openRealized.live,
+      weekly, stats.fromMs),
+  ].filter(Boolean);
+  if (!blocks.length) blocks.push('😴 No trades and no open positions this period.');
+  return `${head}\n<i>${periodLabel}</i>\n\n${blocks.join('\n\n')}`;
+}
+
+// All-testers roll-up, appended for ADMIN_EMAILS chats only. Paper and live stay
+// on separate lines for the same reason they do per-user.
+async function buildAdminReportBlock(fromMs, toMs) {
+  const { rows } = await pool.query(
+    `SELECT p.user_id, u.email, p.paper,
+            COUNT(*)::int                                        AS trades,
+            COALESCE(SUM(p.pnl_sol), 0)                          AS pnl,
+            SUM(CASE WHEN p.pnl_sol > 0 THEN 1 ELSE 0 END)::int  AS wins
+       FROM positions p
+       JOIN users u ON u.id = p.user_id
+      WHERE p.status = 'closed' AND p.closed_at >= $1 AND p.closed_at < $2
+      GROUP BY p.user_id, u.email, p.paper
+      ORDER BY pnl DESC`,
+    [new Date(fromMs), new Date(toMs)]
+  );
+  if (!rows.length) return '\n\n👑 <b>All testers</b>\n   No closed trades across any account.';
+
+  const byUser = new Map();
+  let totTrades = 0, totPaper = 0, totLive = 0;
+  for (const r of rows) {
+    const pnl = Number(r.pnl) || 0;
+    const n = Number(r.trades) || 0;
+    totTrades += n;
+    if (r.paper) totPaper += pnl; else totLive += pnl;
+    const u = byUser.get(r.user_id) || { email: r.email, trades: 0, pnl: 0, wins: 0 };
+    u.trades += n; u.pnl += pnl; u.wins += Number(r.wins) || 0;
+    byUser.set(r.user_id, u);
+  }
+  const lines = [...byUser.values()]
+    .sort((a, b) => b.pnl - a.pnl)
+    .slice(0, 15)
+    .map(u => `   ${u.pnl >= 0 ? '🟢' : '🔴'} ${tgEscapeHtml(u.email)} — ${u.trades} trades, ${tgCmdFmtPnl(u.pnl)}`);
+
+  return `\n\n👑 <b>All testers</b> — ${byUser.size} active, ${totTrades} trades\n` +
+         `   Paper ${tgCmdFmtPnl(totPaper)} · Live ${tgCmdFmtPnl(totLive)}\n` +
+         lines.join('\n');
+}
+
+// Send, pin, and unpin the PREVIOUS report of the same kind. Unpinning matters:
+// without it the chat accumulates a pin per day and the pin bar stops being a
+// "current state" surface, which is the only reason to pin at all.
+//
+// Every step is individually non-fatal. A user who blocked the bot, or a pin
+// that Telegram refuses, must not abort the sweep for everyone after them.
+async function sendAndPinReport(chatId, userId, kind, text) {
+  let messageId = null;
+  try {
+    const res = await tgPostMessage({ channelId: chatId, text, disablePreview: true });
+    messageId = res && res.messageId;
+  } catch (err) {
+    console.warn(`[report] ${kind} send failed for chat ${chatId}:`, err && err.message);
+    return false;
+  }
+  if (!messageId) return true;   // sent, nothing to pin against
+
+  try {
+    const prev = await getAppState(reportPinKey(kind, userId));
+    if (prev) {
+      await tgBotApi('unpinChatMessage', { chat_id: chatId, message_id: Number(prev) })
+        .catch(err => console.warn(`[report] unpin ${prev} failed:`, err && err.message));
+    }
+    // disable_notification: the report message itself already pinged them; a
+    // second buzz for the pin of the message they just read is pure noise.
+    await tgBotApi('pinChatMessage', {
+      chat_id: chatId, message_id: messageId, disable_notification: true,
+    });
+    await setAppState(reportPinKey(kind, userId), String(messageId));
+  } catch (err) {
+    // Pin permissions can be revoked per-chat; the report still landed.
+    console.warn(`[report] ${kind} pin failed for chat ${chatId}:`, err && err.message);
+  }
+  return true;
+}
+
+// Window for a period key. Daily key is a YYYY-MM-DD date; weekly key is the
+// Monday of the week, matching lastCompletedWeekKey.
+function reportWindow(kind, periodKey) {
+  const from = Date.parse(`${periodKey}T00:00:00.000Z`);
+  if (!Number.isFinite(from)) return null;
+  const span = kind === REPORT_KINDS.weekly ? 7 * 86400000 : 86400000;
+  return { fromMs: from, toMs: from + span };
+}
+function reportPeriodLabel(kind, periodKey, fromMs, toMs) {
+  return kind === REPORT_KINDS.weekly
+    ? `Week of ${fmtDayUTC(fromMs)} – ${fmtDayUTC(toMs - 1)} (UTC)`
+    : `${fmtDayUTC(fromMs)} (UTC)`;
+}
+
+// Build the full text for one user, admin roll-up included when they're admin.
+async function composeReportFor(user, kind, periodKey) {
+  const win = reportWindow(kind, periodKey);
+  if (!win) return null;
+  const stats = await buildTradeReport(user.user_id, win.fromMs, win.toMs);
+  stats.fromMs = win.fromMs;
+  let text = formatTradeReport(kind, reportPeriodLabel(kind, periodKey, win.fromMs, win.toMs), stats);
+  if (ADMIN_EMAILS.has(String(user.email || '').toLowerCase())) {
+    text += await buildAdminReportBlock(win.fromMs, win.toMs);
+  }
+  return { text, stats };
+}
+
+// Every LINKED user — not getAutoTradeUsers(), which filters on
+// auto_trade_enabled. A user who hit /pause still traded yesterday and still
+// wants yesterday's numbers; suppressing their report the moment they pause
+// would hide exactly the period most worth reading.
+async function getReportRecipients() {
+  const { rows } = await pool.query(
+    `SELECT bs.user_id, bs.telegram_chat_id, u.email
+       FROM bot_settings bs
+       JOIN users u ON u.id = bs.user_id
+      WHERE bs.telegram_chat_id IS NOT NULL`
+  );
+  return rows;
+}
+
+// Hourly boundary check, same shape as maybeSendWeeklyReport: compare the
+// most-recently-completed period against a durable per-user marker.
+//
+// FIRST SIGHT IS SEEDED, NOT SENT. A user linked today has no marker, and
+// without this they'd immediately receive a report for a period they weren't
+// even using the bot in. /report exists for anyone who wants it now.
+async function maybeSendTradeReports() {
+  if (!callsDbReady) return;
+  if (String(process.env.TG_REPORTS_ENABLED || 'true').toLowerCase() === 'false') return;
+
+  const now = new Date();
+  const periods = [
+    [REPORT_KINDS.daily,  lastCompletedDayKey(now)],
+    [REPORT_KINDS.weekly, lastCompletedWeekKey(now)],
+  ];
+  const recipients = await getReportRecipients();
+
+  for (const user of recipients) {
+    for (const [kind, periodKey] of periods) {
+      try {
+        const markKey = reportMarkKey(kind, user.user_id);
+        const last = await getAppState(markKey);
+        if (last === periodKey) continue;              // already sent
+        if (!last) {                                    // first sight — seed only
+          await setAppState(markKey, periodKey);
+          continue;
+        }
+        const built = await composeReportFor(user, kind, periodKey);
+        if (!built) continue;
+        // Daily silence when there is genuinely nothing to say. A weekly report
+        // still goes out on a zero week: "we traded nothing" IS the signal, and
+        // it's the heartbeat that proves the scheduler is alive.
+        const idle = !built.stats.any && !built.stats.open.paper && !built.stats.open.live;
+        if (kind === REPORT_KINDS.daily && idle) {
+          await setAppState(markKey, periodKey);        // advance, don't retry hourly
+          continue;
+        }
+        await sendAndPinReport(user.telegram_chat_id, user.user_id, kind, built.text);
+        // Marker advances even on a failed send: retrying hourly for a user who
+        // blocked the bot would hammer Telegram all day for nothing.
+        await setAppState(markKey, periodKey);
+        console.log(`[report] ${kind} ${periodKey} → user ${user.user_id}`);
+      } catch (err) {
+        console.warn(`[report] ${kind} failed for user ${user.user_id}:`, err && err.message);
+      }
+    }
+  }
+}
+
+// "/report [week]" — the same report, on demand. Exists so a new user (whose
+// scheduled marker was just seeded) can see their numbers immediately instead of
+// waiting for the next UTC midnight, and so the founder can verify the format
+// without waiting a day. Manual runs do NOT pin: pinning is the scheduler's
+// "current state" surface, and a mid-day manual run would replace the pinned
+// end-of-day summary with a partial one.
+async function tgCmdReport(chatId, user, args) {
+  const wantWeek = /^(week|weekly|w)$/i.test(String(args[0] || ''));
+  const kind = wantWeek ? REPORT_KINDS.weekly : REPORT_KINDS.daily;
+  const now = new Date();
+  // Default to the period IN PROGRESS for a manual run — "how am I doing today"
+  // is the question being asked. The scheduled run reports the completed period.
+  const periodKey = wantWeek
+    ? isoDateUTC(mondayOfWeekUTC(now))
+    : isoDateUTC(now);
+
+  const built = await composeReportFor(user, kind, periodKey);
+  if (!built) { await tgCmdReply(chatId, '⚠️ Could not build that report.', TG_MENU_BACK); return; }
+  await tgCmdReply(chatId, `${built.text}\n\n<i>Live view — the ${kind} summary is pinned automatically after the period closes.</i>`, TG_MENU_BACK);
+}
+
 // "/link <email>" — FOUNDER BOOTSTRAP. The chicken-and-egg fix.
 //
 // /gencode is admin-gated through chat → bot_settings → users.email, so the
@@ -10093,6 +10437,7 @@ async function handleTgCommand(chatId, text) {
     case '/wallet':    await tgCmdWallet(chatId, user); break;
     case '/settings':  await tgCmdSettings(chatId, user, args); break;
     case '/positions': await tgCmdPositions(chatId, user); break;
+    case '/report':    await tgCmdReport(chatId, user, args); break;
     case '/withdraw':  await tgCmdWithdraw(chatId, user, args); break;
     case '/pause':     await tgCmdSetEnabled(chatId, user, false); break;
     case '/resume':    await tgCmdSetEnabled(chatId, user, true); break;
@@ -10172,6 +10517,16 @@ async function handleTgCallback(cbId, chatId, data, messageId) {
       case 'positions':
         await ack();
         await tgCmdPositions(chatId, user);
+        break;
+      // Read-only, like every other nav tap: it builds the same report /report
+      // builds and moves nothing. Bare args = today's numbers.
+      case 'report':
+        await ack();
+        await tgCmdReport(chatId, user, []);
+        break;
+      case 'reportweek':
+        await ack();
+        await tgCmdReport(chatId, user, ['week']);
         break;
       case 'settings':
         await ack();
@@ -10271,6 +10626,7 @@ async function tgCommandLoop() {
       commands: [
         { command: 'wallet',    description: '💰 Deposit address + balance' },
         { command: 'positions', description: '📊 Open + recent closed positions' },
+        { command: 'report',    description: '📈 PnL report (add "week" for weekly)' },
         { command: 'settings',  description: '⚙️ View/change buy size, TP, SL' },
         { command: 'resume',    description: '▶️ Re-arm auto-entries' },
         { command: 'pause',     description: '⏸️ Stop new auto-entries' },
@@ -10486,5 +10842,14 @@ module.exports._test = {
   // seed synthetic call records and assert the exact JSON the landing page gets,
   // without waiting on a real scan sweep or a grader cycle.
   buildLeaderboardPayload, callsIndex, LEADERBOARD_SOURCE,
+  // Daily/weekly trade reports. maybeSendTradeReports is the scheduler tick, so
+  // a harness can drive a whole period boundary (seed → fire → idempotent
+  // re-tick) without waiting for a real UTC midnight; buildTradeReport is the
+  // pure fold, asserted directly against seeded positions rows.
+  // getAppState/setAppState come along so a harness can rewind a report marker
+  // to simulate "a period just closed" — otherwise the only way to observe the
+  // second tick would be to wait for a real UTC midnight.
+  maybeSendTradeReports, buildTradeReport, composeReportFor, lastCompletedDayKey,
+  reportMarkKey, reportPinKey, getAppState, setAppState,
 };
 
