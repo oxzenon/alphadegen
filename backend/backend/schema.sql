@@ -280,3 +280,13 @@ ALTER TABLE positions ADD COLUMN IF NOT EXISTS pair_address       TEXT;
 -- The SOL-denominated entry, kept SEPARATE from entry_price_usd on purpose:
 -- priceNative and priceUsd are different units and conflating them is a ~200x error.
 ALTER TABLE positions ADD COLUMN IF NOT EXISTS entry_price_native NUMERIC(30,15);
+
+-- Quarantine marker for rows whose pnl_sol was produced by the pre-fix per-mint
+-- pricing above (entry read in one pool, exit in another). Set by repair-pnl.js.
+--
+-- A marker column, NOT just pnl_sol = NULL: buildTradeReport does
+-- `Number(r.pnl_sol) || 0`, so a bare NULL reads as 0.0 and the trade still
+-- counts toward trades/volume and lands in the "flat" bucket — quietly dragging
+-- ROI down instead of being excluded. Reports skip suspect rows entirely and
+-- print the count separately, so a quarantined trade is visible, not erased.
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS pnl_suspect BOOLEAN NOT NULL DEFAULT FALSE;

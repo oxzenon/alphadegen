@@ -55,6 +55,7 @@ node test-tgcmd-link.js        # /link founder bootstrap: admin-only, self-closi
 node test-tgcmd-buttons.js     # inline tap menus: callback routing + "buttons never move money"
 node test-tgcmd-report.js      # daily/weekly reports: paper≠live, window edges, seed-then-send, pin swap
 node test-autotrade-quote.js   # pool-pinned pricing: the inflated-PnL regression (1 SOL in → +5 SOL out)
+node test-repair-pnl.js       # repair-pnl.js: quarantines the corrupted rows, spares the correct ones
 ```
 
 `test-autotrade-quote.js` is the only auto-trade harness that is **fully offline** — it stubs `undici` so DexScreener is a lookup table, which is what lets it assert an *exact* PnL (the others force a gain % off a real live price and can only bound it). Prices in a fixture are exact by construction, so `+5 SOL` means +5 SOL.
@@ -178,7 +179,7 @@ Do not attempt devnet swap testing for this feature — it will produce false ne
 
 - `user_wallets` — `user_id`, `encrypted_privkey`, `public_key`, `sol_balance_cached`, `created_at`
 - `bot_settings` — `user_id`, `buy_amount_sol`, `tp_levels` (jsonb array, e.g. `[40, 50, 100]` = percent gain targets), `sl_percent` (e.g. `20` = percent loss trigger), `auto_trade_enabled`, `paper_mode`
-- `positions` — `user_id`, `token_address`, `entry_price`, `entry_mc`, `amount_bought_sol`, `status` (`open`/`closed`), `tp_levels_hit` (jsonb array tracking partial exits if TP is tiered), `exit_reason` (`tp`/`sl`/`manual`), `opened_at`, `closed_at`, plus `pair_address` + `entry_price_native` (**the entry pool — see "Pricing" below; without it a mint's many pools produce phantom PnL**)
+- `positions` — `user_id`, `token_address`, `entry_price`, `entry_mc`, `amount_bought_sol`, `status` (`open`/`closed`), `tp_levels_hit` (jsonb array tracking partial exits if TP is tiered), `exit_reason` (`tp`/`sl`/`manual`), `opened_at`, `closed_at`, plus `pair_address` + `entry_price_native` (**the entry pool — see "Pricing" below; without it a mint's many pools produce phantom PnL**), plus `pnl_suspect` (quarantine marker set by `repair-pnl.js`; every reader excludes these rows and shows a count)
 
 ### Execution flow
 
@@ -260,6 +261,20 @@ The fix, and why each part must stay:
 - **Legacy rows have `pair_address = NULL`** and are priced off the deepest pool with `pinned === false`, exactly as before. A fix that froze already-open positions would be worse than the bug it repairs.
 
 `node test-autotrade-quote.js` asserts all of the above, including the two fixtures that matter most: a 900x decoy pool with 50x the liquidity sitting next to the real one, and a 50x decoy that slips *under* the plausibility guard so only the pin can stop it. Both were verified to **fail** against the pre-fix per-mint pricing (the 50x fixture books +49 SOL where +5 is correct) — a regression test that doesn't fail against the old code proves nothing.
+
+### Repairing the rows the bug already wrote — `repair-pnl.js`
+
+The pinning fix stops new corruption; it does nothing about P&L already in the ledger, which the weekly report reads straight out of `positions` and would keep reporting as fact. `node repair-pnl.js` (in `backend/backend/`) quarantines it. **Dry run by default — `--apply` writes.** Other flags: `--user <id>`, `--overshoot <n>`, `--keep-balance`, `--reset-paper-balance`, `--unflag <ids>`.
+
+- **It flags, it does not null.** The marker is `positions.pnl_suspect`. A bare `pnl_sol = NULL` fails twice over: `buildTradeReport` does `Number(r.pnl_sol) || 0`, so NULL reads as `0.0` and the trade still counts toward `trades`/`volume` and lands in the "flat" bucket — quietly dragging ROI down instead of being excluded; and it's one-way, destroying the claimed number that is the evidence of the bug. Every reader (`buildTradeReport`, `buildAdminReportBlock`, `/positions`) now skips flagged rows and prints a count, so a quarantined trade is *visible, not erased*. `--unflag` reverses a false positive.
+- **Live rows are never eligible.** Live P&L is `lamportsToSol(Number(quote.outAmount))` — the SOL the Jupiter swap actually returned on-chain. It's ground truth and cannot be corrupted by a price-feed misread. `paper = TRUE` is in the SELECT *and* repeated in the UPDATE, so a live row stays unreachable even if the query above it is later edited.
+- **Detection never reads the price columns**, because `entry_price_usd`/`exit_price_usd` were written by the same broken read — checking `pnl_sol` against them is circular. It uses the *effective gain* (`pnl_sol / basis × 100`, which for paper P&L is exactly the price move the row implies) and compares it to `tp_levels_hit` — the trigger the monitor compared a live quote against when it decided to sell, and the one number on the row the pricing bug could not fabricate. Three rules: **A** physically impossible (loss exceeding the stake; gain past the 100x tick guard), **B** overshoot past the trigger that fired, **C** an implied SOL price outside $20–$2000 (catches the `priceNative`-as-`priceUsd` ~200x unit error).
+- **The overshoot default is 10x**, sitting in the empty space between the two populations measured in production: a correct exit lands at ~1.0x (ZECBALL, +4.9998 SOL on a +500% trigger) while the corrupted ones landed at 185x (CTO) and 34,918x (FRIES). Rule B is genuinely load-bearing, not redundant with A: on a +500% trigger, rule A only fires above 20x overshoot, so the 10x–20x band is B's alone — the same "too small to look impossible" case as the 50x decoy in `test-autotrade-quote.js`.
+- **A deep stop-loss is never flagged for depth.** A real rug gaps through the stop between ticks, and quarantining genuine losses would flatter the track record — the exact failure this whole exercise removes. Only an `sl` exit with *positive* P&L is flagged, as a flat contradiction.
+- **The balance replay mirrors the real bankroll mechanics**: a buy debits `amount_sol`, an exit credits *gross* proceeds (tranche basis + tranche P&L), so a closed position's net effect is exactly its `pnl_sol` and an open one sits at `realized − basis still deployed`. It assumes **`/paper reset` was never used** — that rewrites `paper_balance_sol` leaving no record, so a past reset can't be replayed; `--reset-paper-balance` is the escape hatch.
+- **Known gap:** a `manual` exit has no trigger to compare against, so only rules A and C apply there. An inflated manual close inside the guard survives.
+
+`node test-repair-pnl.js` asserts all of it against the real production numbers (CTO +926.9772, FRIES +174,590.9875, ZECBALL +4.9998). **ZECBALL is the important fixture** — it ran through the identical broken code path on the same day and came out correct only because its pools sat within 1.9x. A detector that flags it too is reading "this trade happened while the bug existed", not "this number is wrong", and would erase the real track record along with the fiction.
 
 ### Build order
 

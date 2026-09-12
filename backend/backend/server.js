@@ -732,6 +732,9 @@ async function ensureCallsSchema() {
   // address makes entry and exit two readings of ONE market.
   await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS pair_address TEXT`);
   await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS entry_price_native NUMERIC(30,15)`);
+  // Quarantine marker for PnL produced by the pre-fix per-mint pricing. Set by
+  // repair-pnl.js; reports exclude these rows and count them separately.
+  await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS pnl_suspect BOOLEAN NOT NULL DEFAULT FALSE`);
   // One ACTIVE position per (user, token) — 'pending' counts because live buys
   // reserve a pending row BEFORE signing, so two concurrent signals can never
   // both send a real transaction. Closed rows are unconstrained so a user can
@@ -9448,9 +9451,17 @@ async function tgCmdPositions(chatId, user) {
   if (closed.length) {
     text += `${text ? '\n\n' : ''}📉 <b>Recently closed</b>\n`;
     for (const p of closed) {
-      const emoji = Number(p.pnl_sol) >= 0 ? '🟢' : '🔴';
       const reason = p.exit_reason === 'tp' ? 'TP' : p.exit_reason === 'sl' ? 'SL' : (p.exit_reason || '—');
-      text += `\n${emoji} <b>${tgEscapeHtml(p.token_symbol || '?')}</b> [${reason}] $${tgCmdFmtUsd(p.entry_price_usd)} → $${tgCmdFmtUsd(p.exit_price_usd)} · ${tgCmdFmtPnl(p.pnl_sol)}`;
+      const prices = `$${tgCmdFmtUsd(p.entry_price_usd)} → $${tgCmdFmtUsd(p.exit_price_usd)}`;
+      // A quarantined row still lists (it happened) but never prints its P&L:
+      // showing "+926 SOL" here while the report excludes it just looks like a
+      // second bug. See repair-pnl.js.
+      if (p.pnl_suspect === true || p.pnl_suspect === 'true') {
+        text += `\n⚠️ <b>${tgEscapeHtml(p.token_symbol || '?')}</b> [${reason}] ${prices} · <i>P&L withdrawn (bad price data)</i>`;
+        continue;
+      }
+      const emoji = Number(p.pnl_sol) >= 0 ? '🟢' : '🔴';
+      text += `\n${emoji} <b>${tgEscapeHtml(p.token_symbol || '?')}</b> [${reason}] ${prices} · ${tgCmdFmtPnl(p.pnl_sol)}`;
     }
   }
   await tgCmdReply(chatId, text, TG_MENU_BACK);
@@ -10115,28 +10126,41 @@ function lastCompletedDayKey(now) {
 //
 // NUMERIC columns come back from pg as STRINGS. Every one is Number()'d here —
 // SUM-ing them as strings silently concatenates ("0.5" + "0.3" = "0.50.3").
+//
+// Rows with pnl_suspect = TRUE are counted but NOT summed: their PnL came from
+// the pre-fix per-mint pricing (entry priced in one pool, exit in another) and
+// is fiction. They can't just be filtered out in SQL either — a period that was
+// entirely suspect would render as "no trades", which reads like the bot sat
+// idle rather than like its numbers were withdrawn. See repair-pnl.js.
 async function buildTradeReport(userId, fromMs, toMs) {
   const { rows } = await pool.query(
-    `SELECT token_symbol, pnl_sol, amount_sol, paper, exit_reason, closed_at
+    `SELECT token_symbol, pnl_sol, amount_sol, paper, exit_reason, closed_at,
+            COALESCE(pnl_suspect, FALSE) AS pnl_suspect
        FROM positions
       WHERE user_id = $1 AND status = 'closed'
         AND closed_at >= $2 AND closed_at < $3
       ORDER BY closed_at ASC`,
     [userId, new Date(fromMs), new Date(toMs)]
   );
+  // CASE rather than SUM(...) FILTER: the aggregate FILTER clause is standard
+  // Postgres but the pg-mem harnesses don't parse it, and this runs identically.
   const { rows: openRows } = await pool.query(
-    `SELECT paper, COALESCE(SUM(pnl_sol), 0) AS realized, COUNT(*)::int AS n
+    `SELECT paper,
+            COALESCE(SUM(CASE WHEN COALESCE(pnl_suspect, FALSE) THEN 0 ELSE pnl_sol END), 0) AS realized,
+            COUNT(*)::int AS n
        FROM positions WHERE user_id = $1 AND status = 'open' GROUP BY paper`,
     [userId]
   );
 
   const blank = () => ({ trades: 0, wins: 0, losses: 0, flat: 0, pnl: 0, volume: 0,
-                         best: null, worst: null, tp: 0, sl: 0, byDay: new Map() });
+                         best: null, worst: null, tp: 0, sl: 0, suspect: 0, byDay: new Map() });
   const out = { paper: blank(), live: blank(), open: { paper: 0, live: 0 },
                 openRealized: { paper: 0, live: 0 }, any: rows.length > 0 };
 
   for (const r of rows) {
     const b = r.paper ? out.paper : out.live;
+    // Quarantined: it happened, so it's shown, but nothing it claims is summed.
+    if (r.pnl_suspect === true || r.pnl_suspect === 'true') { b.suspect++; continue; }
     const pnl = Number(r.pnl_sol) || 0;
     b.trades++;
     b.pnl += pnl;
@@ -10160,9 +10184,11 @@ async function buildTradeReport(userId, fromMs, toMs) {
 }
 
 // One track's block. Returns '' when the track saw no trades AND holds nothing,
-// so a paper-only tester never reads a wall of zeroed live stats.
+// so a paper-only tester never reads a wall of zeroed live stats. Quarantined
+// rows count as "saw something" — a period that was entirely suspect must not
+// render as silence.
 function formatReportTrack(label, emoji, b, openN, openRealized, showDays, fromMs) {
-  if (!b.trades && !openN) return '';
+  if (!b.trades && !openN && !b.suspect) return '';
   const lines = [`${emoji} <b>${label}</b>`];
   if (b.trades) {
     const decided = b.wins + b.losses;
@@ -10175,8 +10201,13 @@ function formatReportTrack(label, emoji, b, openN, openRealized, showDays, fromM
     if (b.tp || b.sl) lines.push(`   Exits: ${b.tp} TP · ${b.sl} SL`);
     if (b.best && b.best.pnl > 0)  lines.push(`   Best: ${tgEscapeHtml(b.best.sym)} ${tgCmdFmtPnl(b.best.pnl)}`);
     if (b.worst && b.worst.pnl < 0) lines.push(`   Worst: ${tgEscapeHtml(b.worst.sym)} ${tgCmdFmtPnl(b.worst.pnl)}`);
-  } else {
+  } else if (!b.suspect) {
     lines.push('   No closed trades this period.');
+  }
+  // Withdrawn, not deleted. These closed, but their P&L was priced across two
+  // different pools before the fix, so the number it produced means nothing.
+  if (b.suspect) {
+    lines.push(`   ⚠️ <i>${b.suspect} trade${b.suspect === 1 ? '' : 's'} excluded — bad price data (pre-fix)</i>`);
   }
   // The consistency view: one line per day beats a single weekly total, which
   // hides "one 5x carried six losing days".
@@ -10213,13 +10244,16 @@ function formatTradeReport(kind, periodLabel, stats) {
 }
 
 // All-testers roll-up, appended for ADMIN_EMAILS chats only. Paper and live stay
-// on separate lines for the same reason they do per-user.
+// on separate lines for the same reason they do per-user. Suspect rows are
+// excluded from every aggregate here as well — otherwise the one view meant to
+// show whether the bot works across accounts is the one still quoting fiction.
 async function buildAdminReportBlock(fromMs, toMs) {
   const { rows } = await pool.query(
     `SELECT p.user_id, u.email, p.paper,
             COUNT(*)::int                                        AS trades,
-            COALESCE(SUM(p.pnl_sol), 0)                          AS pnl,
-            SUM(CASE WHEN p.pnl_sol > 0 THEN 1 ELSE 0 END)::int  AS wins
+            SUM(CASE WHEN COALESCE(p.pnl_suspect, FALSE) THEN 1 ELSE 0 END)::int AS suspect,
+            COALESCE(SUM(CASE WHEN COALESCE(p.pnl_suspect, FALSE) THEN 0 ELSE p.pnl_sol END), 0) AS pnl,
+            SUM(CASE WHEN p.pnl_sol > 0 AND NOT COALESCE(p.pnl_suspect, FALSE) THEN 1 ELSE 0 END)::int  AS wins
        FROM positions p
        JOIN users u ON u.id = p.user_id
       WHERE p.status = 'closed' AND p.closed_at >= $1 AND p.closed_at < $2
@@ -10230,23 +10264,28 @@ async function buildAdminReportBlock(fromMs, toMs) {
   if (!rows.length) return '\n\n👑 <b>All testers</b>\n   No closed trades across any account.';
 
   const byUser = new Map();
-  let totTrades = 0, totPaper = 0, totLive = 0;
+  let totTrades = 0, totPaper = 0, totLive = 0, totSuspect = 0;
   for (const r of rows) {
     const pnl = Number(r.pnl) || 0;
+    const susp = Number(r.suspect) || 0;
+    // trades counts EVERY closed row; suspect ones just contribute no PnL.
     const n = Number(r.trades) || 0;
     totTrades += n;
+    totSuspect += susp;
     if (r.paper) totPaper += pnl; else totLive += pnl;
-    const u = byUser.get(r.user_id) || { email: r.email, trades: 0, pnl: 0, wins: 0 };
-    u.trades += n; u.pnl += pnl; u.wins += Number(r.wins) || 0;
+    const u = byUser.get(r.user_id) || { email: r.email, trades: 0, pnl: 0, wins: 0, suspect: 0 };
+    u.trades += n; u.pnl += pnl; u.wins += Number(r.wins) || 0; u.suspect += susp;
     byUser.set(r.user_id, u);
   }
   const lines = [...byUser.values()]
     .sort((a, b) => b.pnl - a.pnl)
     .slice(0, 15)
-    .map(u => `   ${u.pnl >= 0 ? '🟢' : '🔴'} ${tgEscapeHtml(u.email)} — ${u.trades} trades, ${tgCmdFmtPnl(u.pnl)}`);
+    .map(u => `   ${u.pnl >= 0 ? '🟢' : '🔴'} ${tgEscapeHtml(u.email)} — ${u.trades} trades, ${tgCmdFmtPnl(u.pnl)}` +
+              (u.suspect ? ` <i>(${u.suspect} excluded)</i>` : ''));
 
   return `\n\n👑 <b>All testers</b> — ${byUser.size} active, ${totTrades} trades\n` +
          `   Paper ${tgCmdFmtPnl(totPaper)} · Live ${tgCmdFmtPnl(totLive)}\n` +
+         (totSuspect ? `   ⚠️ ${totSuspect} excluded — bad price data (pre-fix)\n` : '') +
          lines.join('\n');
 }
 
@@ -11001,7 +11040,10 @@ module.exports._test = {
   // getAppState/setAppState come along so a harness can rewind a report marker
   // to simulate "a period just closed" — otherwise the only way to observe the
   // second tick would be to wait for a real UTC midnight.
-  maybeSendTradeReports, buildTradeReport, composeReportFor, lastCompletedDayKey,
-  reportMarkKey, reportPinKey, getAppState, setAppState,
+  // formatTradeReport is exported separately from composeReportFor because it is
+  // the only seam that renders arbitrary stats: composeReportFor derives its own
+  // window, so it can't be handed a synthetic fold (test-repair-pnl.js does).
+  maybeSendTradeReports, buildTradeReport, composeReportFor, formatTradeReport,
+  lastCompletedDayKey, reportMarkKey, reportPinKey, getAppState, setAppState,
 };
 
