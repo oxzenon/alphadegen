@@ -724,6 +724,14 @@ async function ensureCallsSchema() {
   await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS token_decimals INT`);
   await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS amount_tokens_raw NUMERIC(30,0)`);
   await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS fail_reason TEXT`);
+  // Which POOL the entry price came from. A Solana mint routinely has a dozen
+  // pools and their prices are not the same number — one real token measured
+  // 101x apart across its own pools. Re-resolving "the best pool" at exit is
+  // therefore not the same instrument it bought, and the difference was being
+  // booked as profit (a 1 SOL position "earning" +926 SOL). Storing the pair
+  // address makes entry and exit two readings of ONE market.
+  await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS pair_address TEXT`);
+  await pool.query(`ALTER TABLE positions ADD COLUMN IF NOT EXISTS entry_price_native NUMERIC(30,15)`);
   // One ACTIVE position per (user, token) — 'pending' counts because live buys
   // reserve a pending row BEFORE signing, so two concurrent signals can never
   // both send a real transaction. Closed rows are unconstrained so a user can
@@ -8140,20 +8148,17 @@ function liveTradingAuthorized(user) {
 }
 
 // Fetch a single token's live price + MC by mint via DexScreener (highest-liq
-// pair). Reuses the custom fetch wrapper. Returns null on any failure so callers
-// can skip a tick rather than crash the loop.
+// pair), normalized into the shape enrichToken/annotateToken expect. Shares
+// dexPairsForMint's cache with fetchTradingQuote — scoring a token calls both,
+// and they hit the identical URL, so without the shared cache every signal paid
+// two full handshakes (the fetch wrapper runs with no keep-alive by design).
+// Returns null on any failure so callers can skip a tick rather than crash.
 async function fetchTokenLive(mint) {
   try {
-    const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, {
-      timeout: 15000,
-      headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
-    });
-    if (!r.ok) return null;
-    const data = await r.json();
-    const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+    const pairs = await dexPairsForMint(mint);
     if (!pairs.length) return null;
-    pairs.sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
-    return normalizeDexPair(pairs[0]);   // { priceUsd, marketCap, symbol, ... }
+    const sorted = pairs.slice().sort((a, b) => Number(b.liquidity?.usd || 0) - Number(a.liquidity?.usd || 0));
+    return normalizeDexPair(sorted[0]);   // { priceUsd, marketCap, symbol, ... }
   } catch (err) {
     console.warn(`[auto-trade] fetchTokenLive(${mint.slice(0, 6)}…) failed:`, err && err.message);
     return null;
@@ -8168,7 +8173,11 @@ async function getSolPrice() {
   if (_solPriceCache.usd != null && (now - _solPriceCache.at) < SOL_PRICE_TTL_MS) {
     return _solPriceCache.usd;
   }
-  const live = await fetchTokenLive(WSOL_MINT);
+  // Was fetchTokenLive, which can fall back to the SOL-denominated priceNative
+  // when a pair has no priceUsd. Reading that as USD understates SOL by roughly
+  // seven orders of magnitude, and this one number scales every token quantity
+  // and every P&L in the system.
+  const live = await fetchTradingQuote(WSOL_MINT);
   const usd = live && Number(live.priceUsd) > 0 ? Number(live.priceUsd) : null;
   if (usd != null) _solPriceCache = { usd, at: now };
   // On a fetch miss, fall back to the last cached value (even if stale) rather
@@ -8176,19 +8185,112 @@ async function getSolPrice() {
   return usd != null ? usd : _solPriceCache.usd;
 }
 
+// ── Trading quote (auto-trade ONLY) ──────────────────────────────────────────
+// Deliberately SEPARATE from fetchTokenLive, which re-sorts every pair by
+// liquidity and returns the richest pool as "the" price. For a dashboard lookup
+// that is the right instinct; for a P&L calculation it is a bug, because a mint
+// trades in many pools at genuinely different prices (measured: 101x apart on a
+// single real token). Buying at one pool's price and grading against another's
+// is not a gain, it is two different instruments — and the gap was being
+// credited to the paper bankroll. So this resolver:
+//
+//   1. Never falls back to priceNative. That field is denominated in SOL while
+//      priceUsd is denominated in USD — reading one as the other is a ~200x
+//      unit error, and it was being written into entry_price_usd.
+//   2. Requires the pair's baseToken to BE the mint we asked for, so a symbol
+//      collision can't price us off someone else's token.
+//   3. Honours a pinned pair when one is given, so an open position is always
+//      read from the pool it actually entered.
+const DEX_PRICE_TTL_MS = 20000;
+const _dexQuoteCache = new Map();   // mint → { at, pairs }
+// The scanner scores a steady stream of new mints and each entry holds that
+// mint's full pair list, so an unbounded Map would grow for the life of the
+// process. Same sweep-on-overflow pattern as rugcheckCacheSet: only entries
+// past their TTL are dropped, so a hot mint is never evicted out from under an
+// in-flight monitor sweep.
+const DEX_QUOTE_CACHE_MAX = 2000;
+
+async function dexPairsForMint(mint) {
+  const now = Date.now();
+  const hit = _dexQuoteCache.get(mint);
+  if (hit && (now - hit.at) < DEX_PRICE_TTL_MS) return hit.pairs;
+  const r = await fetch(`https://api.dexscreener.com/latest/dex/tokens/${mint}`, {
+    timeout: 15000,
+    headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+  });
+  if (!r.ok) throw new Error(`dexscreener HTTP ${r.status}`);
+  const data = await r.json();
+  const pairs = Array.isArray(data.pairs) ? data.pairs : [];
+  _dexQuoteCache.set(mint, { at: now, pairs });
+  if (_dexQuoteCache.size > DEX_QUOTE_CACHE_MAX) {
+    for (const [k, v] of _dexQuoteCache) {
+      if ((now - v.at) >= DEX_PRICE_TTL_MS) _dexQuoteCache.delete(k);
+    }
+  }
+  return pairs;
+}
+
+async function fetchTradingQuote(mint, preferPair = null) {
+  let pairs;
+  try { pairs = await dexPairsForMint(mint); }
+  catch (err) {
+    console.warn(`[auto-trade] quote fetch failed for ${String(mint).slice(0, 6)}…:`, err && err.message);
+    return null;
+  }
+  // Only pairs whose baseToken IS this mint, and that actually have liquidity —
+  // a $0-liquidity ghost pool cannot be sold into, so its price is not a price.
+  const mine = pairs
+    .filter(p => p && p.baseToken && String(p.baseToken.address).toLowerCase() === String(mint).toLowerCase())
+    .filter(p => Number(p.liquidity && p.liquidity.usd || 0) > 0)
+    .filter(p => Number(p.priceUsd) > 0);
+
+  if (!mine.length) return null;
+  let chosen = preferPair
+    ? mine.find(p => String(p.pairAddress).toLowerCase() === String(preferPair).toLowerCase())
+    : null;
+  // Pinned pool vanished (delisted / drained) — fall back to the deepest pool,
+  // which is also what a real trader would route through.
+  const pinned = !!chosen;
+  if (!chosen) chosen = mine.slice().sort((a, b) =>
+    Number(b.liquidity && b.liquidity.usd || 0) - Number(a.liquidity && a.liquidity.usd || 0))[0];
+
+  return {
+    pairAddress: chosen.pairAddress || null,
+    priceUsd: Number(chosen.priceUsd),
+    priceNative: Number(chosen.priceNative) || null,
+    liquidityUsd: Number(chosen.liquidity && chosen.liquidity.usd || 0),
+    marketCap: Number(chosen.fdv || chosen.marketCap || 0) || 0,
+    symbol: (chosen.baseToken && chosen.baseToken.symbol) || '',
+    pinned,
+  };
+}
+
+// A price that moved more than this between two 60s ticks is not a price move,
+// it is a bad read (wrong pool, wrong token, wrong unit). Legit memecoins do
+// pump hard, but 100x in a minute means the quote is not describing the thing
+// we hold — so skip the tick rather than book fiction into the bankroll.
+const MAX_TICK_GAIN_X = 100;
+
 // Score a token for auto-trade eligibility. Reuses the SAME conviction + rug-risk
 // engines the website/premium channel use (annotateToken) — no second scoring
 // system. Thresholds are per-user (bot_settings.min_conviction / max_rug_risk).
 // Returns the annotated token + computed scores so the caller can reuse them.
 async function scoreTokenForAutoTrade(mint) {
+  // The pinned/validated trading quote, not fetchTokenLive — this price is about
+  // to become an entry basis that every later exit is measured against.
+  const quote = await fetchTradingQuote(mint);
+  if (!quote || !quote.priceUsd) return null;
   const live = await fetchTokenLive(mint);
-  if (!live || !live.priceUsd) return null;
+  if (!live) return null;
   const enriched = await enrichToken(live);
   const annotated = annotateToken(enriched);
   return {
-    priceUsd: Number(live.priceUsd),
+    priceUsd: Number(quote.priceUsd),
+    // Carried through to the position row so the exit reads the SAME pool.
+    pairAddress: quote.pairAddress,
+    priceNative: quote.priceNative,
     marketCap: Number(live.marketCap) || 0,
-    symbol: live.symbol || '',
+    symbol: quote.symbol || live.symbol || '',
     conviction: Number(annotated.score) || 0,
     rugRiskScore: Number(annotated.rugRiskScore) || 0,
   };
@@ -8312,12 +8414,14 @@ async function executePaperBuy(user, scored, signal, buySol) {
   const { rows } = await pool.query(
     `INSERT INTO positions
        (user_id, token_address, token_symbol, entry_price_usd, entry_mc,
-        amount_sol, amount_tokens, status, paper, tp_levels_hit, signal_source, signal_data)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,'open',TRUE,'[]'::jsonb,$8,$9::jsonb)
+        amount_sol, amount_tokens, status, paper, tp_levels_hit, signal_source, signal_data,
+        pair_address, entry_price_native)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,'open',TRUE,'[]'::jsonb,$8,$9::jsonb,$10,$11)
      ON CONFLICT (user_id, token_address) WHERE status IN ('open','pending') DO NOTHING
      RETURNING id`,
     [user.user_id, signal.ca, scored.symbol, scored.priceUsd, Math.round(scored.marketCap),
-     buySol, amountTokens, signal.source || 'gmgn', JSON.stringify(signal)]
+     buySol, amountTokens, signal.source || 'gmgn', JSON.stringify(signal),
+     scored.pairAddress || null, scored.priceNative || null]
   );
   if (!rows.length) {
     // Lost the one-open-per-token race (concurrent signal) — refund the debit so
@@ -8375,12 +8479,14 @@ async function executeLiveBuy(user, scored, signal, buySol) {
   const { rows } = await pool.query(
     `INSERT INTO positions
        (user_id, token_address, token_symbol, entry_price_usd, entry_mc,
-        amount_sol, amount_tokens, status, paper, tp_levels_hit, signal_source, signal_data)
-     VALUES ($1,$2,$3,$4,$5,$6,0,'pending',FALSE,'[]'::jsonb,$7,$8::jsonb)
+        amount_sol, amount_tokens, status, paper, tp_levels_hit, signal_source, signal_data,
+        pair_address, entry_price_native)
+     VALUES ($1,$2,$3,$4,$5,$6,0,'pending',FALSE,'[]'::jsonb,$7,$8::jsonb,$9,$10)
      ON CONFLICT (user_id, token_address) WHERE status IN ('open','pending') DO NOTHING
      RETURNING id`,
     [user.user_id, signal.ca, scored.symbol, scored.priceUsd, Math.round(scored.marketCap),
-     buySol, 'gmgn', JSON.stringify(signal)]
+     buySol, 'gmgn', JSON.stringify(signal),
+     scored.pairAddress || null, scored.priceNative || null]
   );
   if (!rows.length) return;   // already active or lost the race — costs nothing
   const posId = rows[0].id;
@@ -8429,9 +8535,11 @@ async function executeLiveBuy(user, scored, signal, buySol) {
       await pool.query(
         `UPDATE positions
             SET status='open', amount_tokens=$1, amount_tokens_raw=$2,
-                token_decimals=$3, entry_price_usd=$4, opened_at=NOW()
+                token_decimals=$3, entry_price_usd=$4, opened_at=NOW(),
+                pair_address=COALESCE(pair_address, $6), entry_price_native=COALESCE(entry_price_native, $7)
           WHERE id=$5`,
-        [uiTokens, rawOut, decimals, entryPriceUsd, posId]);
+        [uiTokens, rawOut, decimals, entryPriceUsd, posId,
+         scored.pairAddress || null, scored.priceNative || null]);
 
       await refreshWalletBalance(user.user_id);   // keep /wallet honest
 
@@ -8606,6 +8714,7 @@ async function monitorLivePosition(pos, ctx) {
 }
 
 const sellFailNotified = new Set();   // position ids DM'd about a failing exit (once per boot)
+const implausibleQuoteNotified = new Set();   // position ids DM'd about a bad quote (once per boot)
 
 // LIVE sell: clamp → quote → sign → send → confirm → same DB functions as
 // paper, with ACTUAL SOL received. On any non-confirmed outcome the position
@@ -8778,22 +8887,61 @@ async function monitorPositions() {
   const solPrice = await getSolPrice();
   if (!solPrice) return;
 
-  // One price fetch per distinct token, not per position.
-  const mints = [...new Set(open.map(p => p.token_address))];
-  const priceByMint = new Map();
-  for (const mint of mints) {
-    const live = await fetchTokenLive(mint);
-    if (live && Number(live.priceUsd) > 0) priceByMint.set(mint, Number(live.priceUsd));
+  // One price fetch per distinct token, not per position — but each position is
+  // priced against the POOL IT BOUGHT IN (pos.pair_address), not whatever pool
+  // happens to be deepest at this moment. That was the bug: a mint with several
+  // pools has several prices, so re-picking the best one at exit compared two
+  // different markets and credited the difference to the bankroll.
+  // Keyed by (mint, pool), NOT mint alone: two users can hold the same token
+  // from different pools, and collapsing them onto one price would recreate the
+  // very bug this fixes for the second user. Network cost stays flat because
+  // dexPairsForMint is cached per mint for DEX_PRICE_TTL_MS.
+  const quoteKey = (mint, pair) => `${mint}|${pair || ''}`;
+  const priceByPool = new Map();
+  for (const p of open) {
+    const prefer = p.pair_address || null;
+    const key = quoteKey(p.token_address, prefer);
+    if (priceByPool.has(key)) continue;
+    const quote = await fetchTradingQuote(p.token_address, prefer);
+    if (!quote || !(quote.priceUsd > 0)) continue;
+    if (prefer && !quote.pinned) {
+      // The pool we entered is gone. We can still exit via the deepest pool, but
+      // the two prices are not comparable, so say so rather than silently
+      // booking the gap as P&L.
+      console.warn(`[auto-trade] pinned pool ${String(prefer).slice(0, 8)}… gone for ${String(p.token_address).slice(0, 6)}… — re-priced on the deepest pool`);
+    }
+    priceByPool.set(key, quote.priceUsd);
   }
 
   for (const pos of open) {
     try {
-      const price = priceByMint.get(pos.token_address);
+      const price = priceByPool.get(quoteKey(pos.token_address, pos.pair_address || null));
       if (!price) continue;
       const entry = Number(pos.entry_price_usd);
       if (!(entry > 0)) continue;
 
-      const gainPct = (price / entry - 1) * 100;
+      // Refuse an impossible reading. A 100x move between two ticks is a data
+      // fault (wrong pool, wrong token, wrong unit) — booking it would mint SOL
+      // out of nothing, which is exactly how this surfaced. The position stays
+      // open and is retried next tick.
+      const ratio = price / entry;
+      if (ratio > MAX_TICK_GAIN_X || ratio < (1 / MAX_TICK_GAIN_X)) {
+        // Skipping quietly would strand a real position on a corrupt basis with
+        // nobody watching, so say it once per position per boot — the same
+        // pattern as sellFailNotified below.
+        if (!implausibleQuoteNotified.has(pos.id)) {
+          implausibleQuoteNotified.add(pos.id);
+          console.warn(`[auto-trade] implausible quote for ${pos.token_symbol} (${pos.token_address.slice(0, 6)}…): entry $${entry} → now $${price} (${ratio.toFixed(1)}x) — TP/SL suspended for this position`);
+          await notifyAutoTrade(await chatIdFor(pos.user_id),
+            `⚠️ <b>Pricing looks wrong</b> — ${tgEscapeHtml(pos.token_symbol || '')}\n` +
+            `Entry $${tgCmdFmtUsd(entry)} → now $${tgCmdFmtUsd(price)} (${ratio.toFixed(1)}x)\n` +
+            `TP/SL is paused for this position — that move is not real. ` +
+            `Use <code>/sell ${pos.token_symbol || pos.token_address}</code> to exit manually.`);
+        }
+        continue;
+      }
+
+      const gainPct = (ratio - 1) * 100;
       const slPct = Number(pos.sl_percent ?? await settingSlFor(pos.user_id));
       const tpLevels = await tpLevelsFor(pos.user_id);
       const hit = Array.isArray(pos.tp_levels_hit) ? pos.tp_levels_hit.slice() : [];
@@ -10832,6 +10980,10 @@ module.exports._test = {
   // functions against an in-memory DB. isDbReady reads the live callsDbReady
   // binding so a harness can await schema init before seeding.
   executeBuy, monitorPositions, getSolPrice, isDbReady: () => callsDbReady,
+  // TradingQuote is the pool-pinned replacement for fetchTokenLive in the trade
+  // path — exported so a harness can assert it never crosses pools, never reads
+  // priceNative as USD, and never returns a pair whose baseToken isn't the mint.
+  fetchTradingQuote, MAX_TICK_GAIN_X,
   // DM command dispatcher — lets a harness feed synthetic "/settings buy 0.05"
   // messages straight past the getUpdates loop (which tests can't reach).
   // handleTgCallback does the same for inline-button taps, and

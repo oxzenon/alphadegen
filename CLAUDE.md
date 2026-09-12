@@ -54,7 +54,10 @@ node test-tgcmd-redeem.js      # invite codes: /redeem + /gencode, single-use, r
 node test-tgcmd-link.js        # /link founder bootstrap: admin-only, self-closing, authorizes≠arms
 node test-tgcmd-buttons.js     # inline tap menus: callback routing + "buttons never move money"
 node test-tgcmd-report.js      # daily/weekly reports: paper≠live, window edges, seed-then-send, pin swap
+node test-autotrade-quote.js   # pool-pinned pricing: the inflated-PnL regression (1 SOL in → +5 SOL out)
 ```
+
+`test-autotrade-quote.js` is the only auto-trade harness that is **fully offline** — it stubs `undici` so DexScreener is a lookup table, which is what lets it assert an *exact* PnL (the others force a gain % off a real live price and can only bound it). Prices in a fixture are exact by construction, so `+5 SOL` means +5 SOL.
 
 `test-autotrade-paper.js`, `test-autotrade-live.js` and `test-tgcmd-buttons.js` make a **real DexScreener call** — they price a WSOL stand-in token to force a chosen gain % (buttons uses it to render a token preview). That call goes through the no-keepalive fetch wrapper, so it fails intermittently (the documented "premature close" issue). `no live SOL price for the WSOL stand-in token` is that flake, not a regression: re-run before investigating. The buttons harness degrades to a SKIP line instead of failing.
 
@@ -175,7 +178,7 @@ Do not attempt devnet swap testing for this feature — it will produce false ne
 
 - `user_wallets` — `user_id`, `encrypted_privkey`, `public_key`, `sol_balance_cached`, `created_at`
 - `bot_settings` — `user_id`, `buy_amount_sol`, `tp_levels` (jsonb array, e.g. `[40, 50, 100]` = percent gain targets), `sl_percent` (e.g. `20` = percent loss trigger), `auto_trade_enabled`, `paper_mode`
-- `positions` — `user_id`, `token_address`, `entry_price`, `entry_mc`, `amount_bought_sol`, `status` (`open`/`closed`), `tp_levels_hit` (jsonb array tracking partial exits if TP is tiered), `exit_reason` (`tp`/`sl`/`manual`), `opened_at`, `closed_at`
+- `positions` — `user_id`, `token_address`, `entry_price`, `entry_mc`, `amount_bought_sol`, `status` (`open`/`closed`), `tp_levels_hit` (jsonb array tracking partial exits if TP is tiered), `exit_reason` (`tp`/`sl`/`manual`), `opened_at`, `closed_at`, plus `pair_address` + `entry_price_native` (**the entry pool — see "Pricing" below; without it a mint's many pools produce phantom PnL**)
 
 ### Execution flow
 
@@ -239,6 +242,24 @@ The decisions worth not "simplifying" away:
 - Recipients are every **linked** user, not `getAutoTradeUsers()` — someone who hit `/pause` still traded yesterday, and suppressing their report the moment they pause hides exactly the period most worth reading. An `ADMIN_EMAILS` chat gets an all-testers roll-up appended, the only view that shows whether the bot works across accounts rather than on one lucky one.
 
 `node test-tgcmd-report.js` asserts all of the above. It stubs **undici in `require.cache`** as well as `./telegramBot`, because `tgBotApi` (which issues `pinChatMessage`/`unpinChatMessage`) goes through the module-local fetch wrapper and has no `telegramBot.js` seam.
+
+### Pricing — a position is priced in the POOL IT BOUGHT IN
+
+The load-bearing invariant behind every PnL number. **A Solana mint does not have "a price" — it has one price per pool, and they are not close.** Measured on production data while diagnosing this: FRIES had 15 pools spanning **101.6x**; the ticker "CTO" resolved to 18 pools across **11 distinct mints**, spanning 985x.
+
+The original trade path called `fetchTokenLive()` — *sort every pair by liquidity, take the richest* — once at entry and again at exit, **recording nothing about which pool it picked**. When the winner changed between those two calls, entry and exit were readings of two different markets and the gap was credited to the paper bankroll as profit. A 1 SOL position reported **+926.98 SOL** (CTO) and **+174,590.99 SOL** (FRIES), inflating a 85 SOL paper balance to 175,602 SOL, while a ZECBALL trade whose pools sat within 1.9x reported the correct **+4.9998 SOL**. The pool spread, not the position size, predicted the error.
+
+The fix, and why each part must stay:
+
+- **`positions.pair_address` is the entry pool**, persisted by all three write paths (paper buy, live reservation, live settlement via `COALESCE` so a reconciled fill can't clobber it). `monitorPositions` passes it back as `fetchTradingQuote(mint, preferPair)`, so entry and exit are two readings of **one** market.
+- **`fetchTradingQuote()` is deliberately separate from `fetchTokenLive()`.** `fetchTokenLive` still sorts by liquidity and takes `pairs[0]` — the right instinct for a *dashboard lookup*, where "the headline price" is what a human wants. It is wrong for a P&L calculation. Don't merge them.
+- It **never falls back to `priceNative`**. That field is SOL-denominated while `priceUsd` is USD-denominated, so reading one as the other is a ~200x unit error — and `normalizeDexPair`'s `priceUsd || priceNative` fallback was writing it into `entry_price_usd`. That fallback is **left alone** for the dashboard (other surfaces depend on it); only the trade path got the strict resolver. `getSolPrice()` was rerouted through it too, because that single number scales every token quantity and every P&L in the system.
+- It **requires `baseToken.address === mint`**, so a symbol collision can't price a position off someone else's token, and **skips `$0`-liquidity pools** — a ghost pool can't be sold into, so its printed price is not a price.
+- **The monitor's price map is keyed by `(mint, pool)`, not mint.** Two users can hold the same token from different pools; collapsing them onto one price recreates the bug for the second user. Network cost stays flat because `dexPairsForMint` caches per mint, and `fetchTokenLive` now shares that cache (scoring calls both, on the identical URL — and the fetch wrapper runs with no keep-alive by design, so a duplicate call is a full extra handshake). It `.slice()`s before sorting: the old in-place `pairs.sort()` would corrupt the shared cache.
+- **`MAX_TICK_GAIN_X` (100x) is belt-and-braces, not the fix.** A move that large between ticks is a bad read, so the tick is skipped, the position stays open for a later sane read, and the user gets one DM per position per boot pointing at manual `/sell`. It is deliberately symmetric (`1/100x` floor) but **must not swallow real losses** — a -50% move still fires the stop-loss. Note that the guard alone would *not* have caught this bug: a 50x pool spread inflates PnL tenfold while sitting comfortably inside the tolerance, which is why the pinning is what actually fixes it.
+- **Legacy rows have `pair_address = NULL`** and are priced off the deepest pool with `pinned === false`, exactly as before. A fix that froze already-open positions would be worse than the bug it repairs.
+
+`node test-autotrade-quote.js` asserts all of the above, including the two fixtures that matter most: a 900x decoy pool with 50x the liquidity sitting next to the real one, and a 50x decoy that slips *under* the plausibility guard so only the pin can stop it. Both were verified to **fail** against the pre-fix per-mint pricing (the 50x fixture books +49 SOL where +5 is correct) — a regression test that doesn't fail against the old code proves nothing.
 
 ### Build order
 

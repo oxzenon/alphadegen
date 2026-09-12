@@ -267,3 +267,16 @@ ALTER TABLE positions ADD COLUMN IF NOT EXISTS amount_tokens_raw NUMERIC(30,0);
 ALTER TABLE positions ADD COLUMN IF NOT EXISTS fail_reason       TEXT;
 -- Superseded by positions_one_active_idx above (adds 'pending' to the predicate).
 DROP INDEX IF EXISTS positions_one_open_idx;
+
+-- ── Pool-pinned pricing (idempotent, safe to re-run) ────────────────────────
+-- WHICH POOL the entry price came from. A Solana mint trades in many pools and
+-- their prices are genuinely different numbers (measured: 101x apart on one real
+-- token, 985x across a shared ticker). Re-resolving "the deepest pool" at exit
+-- therefore compares two different markets, and the gap was being booked as
+-- profit — a 1 SOL position reported +926 SOL. Storing the pair address makes
+-- entry and exit two readings of ONE market. See CLAUDE.md "Pricing".
+-- Existing rows stay NULL and fall back to the deepest pool, as before.
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS pair_address       TEXT;
+-- The SOL-denominated entry, kept SEPARATE from entry_price_usd on purpose:
+-- priceNative and priceUsd are different units and conflating them is a ~200x error.
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS entry_price_native NUMERIC(30,15);
